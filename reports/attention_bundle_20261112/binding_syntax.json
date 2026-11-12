@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "recorded_utc": "2026-11-12T11:51:43.922812+00:00",
+  "scope": "local Torch2.14 C++20 syntax only; not production C++17 extension build",
+  "host_compiler": "GNU C++ 13.3.0",
+  "local_torch": "2.14.0",
+  "local_torch_npu": "2.14.0",
+  "compiler_options": [
+    "-std=c++20",
+    "-fsyntax-only"
+  ],
+  "production_build_flags_changed": false,
+  "extension_link_performed": false,
+  "device_completion": "not_run",
+  "checks": [
+    {
+      "source": "csrc/official_perf_attention_bindings.cpp",
+      "returncode": 0,
+      "elapsed_seconds": 14.233143648947589,
+      "source_sha256": "4cf00118ab344a6f6bd8c4c389e33904278541253db022794f7e971c45899396",
+      "compiler_output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outcome": "passed"
+    },
+    {
+      "source": "csrc/torch_bindings.cpp",
+      "returncode": 0,
+      "elapsed_seconds": 14.576371069997549,
+      "source_sha256": "a828b7ff3b14f6fa5841a5b99dfe044a2c7809642fc3ad398a9cd7e38954b4e5",
+      "compiler_output_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "outcome": "passed"
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "recorded_utc": "2026-11-12T11:51:43.922812+00:00",
+  "soc": "ascend910b4",
+  "compile_jobs": 2,
+  "cann": "9.3.0",
+  "local_torch": "2.14.0",
+  "local_torch_npu": "2.14.0",
+  "production_cxx_standard": 17,
+  "production_kernel_library": "compiled_and_linked",
+  "production_extension": "blocked_by_local_torch_headers_requiring_cxx20",
+  "device_completion": "not_run",
+  "performance": "not_measured",
+  "compiler_environment": {
+    "host_compiler": "GNU C++ 13.3.0",
+    "device_compiler": "CANN 9.3.0 bisheng",
+    "standard_headers": "explicit GNU C++ 13 system include paths for local bisheng discovery",
+    "pybind11": "local cached 2.13.6 package"
+  },
+  "notes": [
+    "Production source/build flags unchanged.",
+    "The helper immediately removed the produced library for its clean retry; that retry was interrupted at 11 seconds. No reusable build artifact is claimed.",
+    "C++20 syntax checks are separate local compatibility evidence, not a production extension build."
+  ],
+  "source_sha256_at_receipt": {
+    "csrc/CMakeLists.txt": "e4984626f0875474309b2165ce36d5673de1a6a3dcb696fa61b32f5fb56f8468",
+    "csrc/torch_bindings.cpp": "a828b7ff3b14f6fa5841a5b99dfe044a2c7809642fc3ad398a9cd7e38954b4e5",
+    "csrc/official_perf_attention_bindings.cpp": "4cf00118ab344a6f6bd8c4c389e33904278541253db022794f7e971c45899396",
+    "csrc/merge_bf16_bindings.cpp": "f7fdb549cd7aaccd01af5fe36ce703c3a80905b268126da8a527f6d75eac82b1",
+    "csrc/kernels/attention_cv_official_perf_cluster4.cpp": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+    "csrc/kernels/attention_cv_official_perf_cluster16.cpp": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+    "csrc/kernels/merge_lse_bf16.cpp": "ab730d21c619646fe3b40ae5dbc6c72c71b2443b3c82f8b12c1232b1fe6ab864"
+  },
+  "primary_evidence": {
+    "kernel_library_link": "[ 73%] Built target oscar_ascend_kernels",
+    "raw_compile_log_sha256": "b3ef53252904e55c597582a468ecb5841d4ff52f4b33a7ff0477baefc2436a5e",
+    "kernel_library_link_line": 801,
+    "first_extension_error_line": 806
+  },
+  "schema_version": 1,
+  "full_production_extension_build_passed": false,
+  "reusable_artifact_available": false,
+  "first_extension_error": {
+    "header": "torch/csrc/api/include/torch/all.h",
+    "line": 5,
+    "column": 2,
+    "diagnostic": "error: #error C++20 or later compatible compiler is required to use PyTorch."
+  },
+  "artifact_lifecycle": {
+    "kernel_library_linked": true,
+    "library_removed_by_helper_clean_retry": true,
+    "retry_interrupted_after_seconds": 11.150725,
+    "retry_cleanup_complete": true
+  }
+}
