@@ -256,6 +256,9 @@ windows may contain mixed prefill/decode. Window selection does not establish
 equal request shapes. `--skip-trace` avoids expensive trace parsing; omit it
 to attempt target/draft correlation from available traces. Focus a report with
 `--section kernels`, `--section stages` or `--section host`.
+Comparisons show compact timing summaries for both sides first. Add `--pmu`
+to include detailed pipeline counters in terminal output; full counters remain
+in JSON regardless. Missing exports are reported as unavailable, not zero time.
 
 Full evidence is written to `profile-report.json` or `profile-comparison.json`
 in the input/candidate directory (its parent when passing managed `profiles`).
@@ -271,8 +274,15 @@ The candidate enables `experimental_compact_all_later_mtp`: eligible later eager
 MTP calls trim padding while retaining original CV split geometry. To compare
 the old policy, generate a candidate config, set this field false, and launch
 that config without `--variant` (which reapplies the preset).
-Production CANN sources and numerical contracts remain unchanged.
+This compaction policy does not change CANN kernels or numerical contracts.
 Hardware speed and model accuracy for the new compaction policy are unverified.
+
+The candidate also enables `experimental_cluster_finite_fastpath`, selecting
+separate C4/C16 kernels that batch eligible finite checks while retaining the
+original exceptional-value checks. The original kernels remain available by
+setting this flag false in a generated config and launching without `--variant`.
+See [BS4/BS8 bottleneck analysis](docs/profile_bottleneck_20261112.md) for the
+evidence and validation limits; the speed benefit is not yet measured on NPU.
 
 Standalone MTP analyzer accepts baseline vLLM service logs and OSCAR statistics journals.
 Run `python3 -m tools.analyze_mtp --help` for supported inputs; no service is started.
