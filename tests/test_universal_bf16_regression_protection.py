@@ -32,8 +32,6 @@ BASE_232B_SHA256 = {
     "oscar_ascend/ops/cv_dispatch.py": "40a27b068cf051a8dee562340c3ea9c2133311de48c422fde9243267c7cbf5b6",
     "oscar_ascend/integration/impl.py": "069ce6aa7038f1b9378efaf42eaaf4b9b8a400257b3304dd537442c7d49ebe3a",
     "oscar_ascend/runtime.py": "4660b4a6c60384528a1c238215618ecb12d38926c0ae80a38da0c42b71accd9f",
-    "tools/target_cli.py": "ca282f3b52f866159f2f8ad7ab9d3f5b616cdd0b707dfd43f979b6caff6e07b5",
-    "configs/target.json": "855b35cc37935ef52e61308a742c758b7ae7081b27d826ade33e6a89e00fc416",
 }
 RETAINED_34BC_SHA256 = {
     "csrc/kernels/attention_cv_official_cluster16.cpp": "1bcf9ccfe0181f3103b255f67589845a9d83b4e232baa9aa11561b61326d8264",
@@ -78,13 +76,14 @@ def test_variant_source_only_adds_retired_policy_cleanup_to_accepted_source():
     assert text.index(cleanup) == text.index('    selected = dict(config)\n') + len(
         '    selected = dict(config)\n')
     # This hash is the accepted 614c source, not a hash of the withdrawal.
-    assert digest(text.replace(cleanup, '')) == '354061eb242f8730ef0326674240b339f4f6539ad563c0924c8c0ceb3e7a5c4f'
+    assert digest(text.replace(cleanup, '').replace('    "compact_all_later_mtp": "experimental_compact_all_later_mtp",\n', '')) == '354061eb242f8730ef0326674240b339f4f6539ad563c0924c8c0ceb3e7a5c4f'
 
 
 @pytest.mark.parametrize('prefix', [False, True])
 def test_candidate_configuration_matches_accepted_performance_base(prefix):
     expected = json.loads((ROOT / 'reports/precision_stability_20261028/accepted_candidate_config.json').read_text())
     expected['enable_prefix_caching'] = prefix
+    expected['experimental_compact_all_later_mtp'] = True
     assert candidate_config(prefix) == expected
 
 

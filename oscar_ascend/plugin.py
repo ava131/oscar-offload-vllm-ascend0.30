@@ -45,6 +45,7 @@ _patches: list[_Patch] = []
 _finder = None
 _enabled = False
 _passive_only = False
+_stats_only = False
 _prefix_checkpoint_leases = WeakSet()
 
 
@@ -67,7 +68,7 @@ def _patch(owner: type, name: str, builder) -> None:
                 raise OscarHookConflictError(f"{owner.__name__}.{name} changed after OSCAR installation")
             return
     had_own = name in owner.__dict__
-    descriptor = next((base.__dict__[name] for base in owner.__mro__ if name in base.__dict__), None)
+    descriptor = next((base.__dict__[name] for base in getattr(owner, "__mro__", (owner,)) if name in base.__dict__), None)
     if descriptor is None:
         raise OscarHookConflictError(f"required native seam missing: {owner.__name__}.{name}")
     if isinstance(descriptor, classmethod):
@@ -349,6 +350,12 @@ def _patch_prefix_checkpoint_coordinator(cls):
 def _patch_scheduler(module):
     _patch_prefix_checkpoint_scheduler(module)
     _patch_request_window_scheduler(module)
+    _patch_stats_scheduler(module)
+
+
+def _patch_stats_scheduler(module):
+    from .integration.serving_stats import install
+    install(module, _patch)
 
 
 def _patch_attention_registration(module: ModuleType) -> None:
@@ -366,6 +373,26 @@ def _patch_attention_registration(module: ModuleType) -> None:
 
 def _patch_passive_runner(module: ModuleType) -> None:
     """Observe native runner boundaries without touching their arguments."""
+    if os.environ.get("OSCAR_FLIGHT_LOG_DIR"):
+        def flight_execute(original):
+            def wrapped(runner, scheduler_output, *args, **kwargs):
+                from .integration.flight_recorder import record
+                counts = getattr(scheduler_output, "num_scheduled_tokens", {})
+                metadata = getattr(scheduler_output, "kv_connector_metadata", None)
+                record("batch_begin", tokens=getattr(scheduler_output, "total_num_scheduled_tokens", None),
+                       batch_id=getattr(metadata, "batch_id", None),
+                       transfers=[job.event_id for job in getattr(metadata, "jobs", ())],
+                       requests=list(counts.items())[:128])
+                try:
+                    result = original(runner, scheduler_output, *args, **kwargs)
+                except BaseException as error:
+                    record("exception", site="execute_model", error=str(error)[:4096])
+                    raise
+                record("batch_return", device_completion=False)
+                return result
+            return wrapped
+        if not _observer_requested():
+            _patch(module.NPUModelRunner, "execute_model", flight_execute)
     if not _observer_requested():
         return
     cls = module.NPUModelRunner
@@ -374,6 +401,10 @@ def _patch_passive_runner(module: ModuleType) -> None:
         def wrapped(runner, scheduler_output, *args, **kwargs):
             timer = _observer_timer()
             timer.begin_step(scheduler_output)
+            if os.environ.get("OSCAR_PROFILE_CONTROL"):
+                from .serving_profile import ProfileMetadata
+                if isinstance(scheduler_output.kv_connector_metadata, ProfileMetadata):
+                    scheduler_output.kv_connector_metadata = None
             try:
                 result = original(runner, scheduler_output, *args, **kwargs)
             except BaseException as error:
@@ -409,7 +440,8 @@ def _patch_passive_runner(module: ModuleType) -> None:
                 return original(runner, *args, **kwargs)
         return wrapped
 
-    _patch(cls, "execute_model", execute)
+    _patch(cls, "execute_model", (lambda original: flight_execute(execute(original)))
+           if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else execute)
     _patch(cls, "sample_tokens", sample)
     _patch(cls, "_model_forward", forward)
     _patch(cls, "propose_draft_token_ids", draft)
@@ -430,7 +462,7 @@ def _patch_passive_runner(module: ModuleType) -> None:
 
 
 def _diagnostic_requested():
-    path = os.environ.get("OSCAR_TIMER_CONTROL")
+    path = os.environ.get("OSCAR_PROFILE_CONTROL") or os.environ.get("OSCAR_TIMER_CONTROL")
     return bool(path and Path(path).is_file())
 
 
@@ -440,6 +472,9 @@ def _observer_requested():
 
 def _observer_timer():
     # Installation checked the file once; hot scopes must not stat a file.
+    if os.environ.get("OSCAR_PROFILE_CONTROL"):
+        from . import serving_profile
+        return serving_profile
     if os.environ.get("OSCAR_TIMER_CONTROL"):
         from . import diagnostic_timer
         return diagnostic_timer
@@ -480,6 +515,19 @@ def _patch_mtp_forward(module: ModuleType) -> None:
 
 def _patch_gdn_prefill_classification(module: ModuleType) -> None:
     """#163/#174: preserve prompt state in none/align; GDN kernels stay native."""
+    def boolean_sort(original):
+        def wrapped(tensor):
+            import torch
+            if tensor.dtype == torch.bool:
+                return torch.argsort(tensor.to(torch.float32), stable=True)
+            return original(tensor)
+        return wrapped
+    if hasattr(module, "_stable_argsort_for_npu"):
+        before = len(_patches)
+        _patch(module, "_stable_argsort_for_npu", boolean_sort)
+        if len(_patches) > before:
+            print("[oscar] GDN_BOOLEAN_SORT dtype=float32 stable=true non_boolean=native", flush=True)
+
     def retain_prefill(original):
         def wrapped(builder, common_attn_metadata, spec_sequence_masks_cpu, num_accepted_tokens):
             from .integration.prefill_state_contract import keep_prefill_state
@@ -624,6 +672,30 @@ _callbacks = {
 
 
 def _patch_graph_evidence(module):
+    if os.environ.get("OSCAR_FLIGHT_LOG_DIR"):
+        def flight_graph(original):
+            def wrapped(wrapper, *args, **kwargs):
+                from .integration.flight_recorder import record
+                context = module.get_forward_context()
+                descriptor = context.batch_descriptor
+                active = context.cudagraph_runtime_mode == wrapper.runtime_mode
+                entry = wrapper.concrete_aclgraph_entries.get(descriptor) if active else None
+                replay = entry is not None and entry.aclgraph is not None
+                record("graph_submit", wrapper=id(wrapper), descriptor=str(descriptor)[:1024],
+                       active=active, replay=replay, device_completion=False)
+                try:
+                    result = original(wrapper, *args, **kwargs)
+                except BaseException as error:
+                    record("exception", site="acl_graph", error=str(error)[:4096])
+                    raise
+                if active:
+                    record("graph_replay_return" if replay else "graph_capture_return",
+                           wrapper=id(wrapper), descriptor=str(descriptor)[:1024],
+                           device_completion=False)
+                return result
+            return wrapped
+        if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
+            _patch(module.ACLGraphWrapper, "__call__", flight_graph)
     # Native acl_graph.py:138-257 owns the capture/replay branch. Hook only
     # when explicitly collecting probe evidence, not in performance runs.
     if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
@@ -643,7 +715,7 @@ def _patch_graph_evidence(module):
             from .integration.dummy_context import is_native_dummy_run
             if not is_native_dummy_run():
                 device_timing.refresh()
-            if active and not replay and os.environ.get("OSCAR_TIMER_CONTROL") and observer.active():
+            if active and not replay and (os.environ.get("OSCAR_TIMER_CONTROL") or os.environ.get("OSCAR_PROFILE_CONTROL")) and observer.active():
                 observer.note_graph_capture()
             if replay and observer.active():
                 with observer.phase("graph_replay", tokens=getattr(descriptor, "num_tokens", None),
@@ -674,17 +746,25 @@ def _patch_graph_evidence(module):
                                        device_completion="not_established_by_launch")
             return result
         return wrapped
-    _patch(module.ACLGraphWrapper,"__call__",observe)
+    _patch(module.ACLGraphWrapper,"__call__",
+           (lambda original: flight_graph(observe(original)))
+           if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else observe)
 
 
 _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 
 
 def _apply_callback(callback, module: ModuleType) -> None:
+    if _stats_only:
+        if callback is not _patch_scheduler:
+            return
+        callback = _patch_stats_scheduler
     if _passive_only:
-        if callback is _patch_runner:
+        if callback is _patch_scheduler and os.environ.get("OSCAR_PROFILE_CONTROL"):
+            callback = _patch_stats_scheduler
+        elif callback is _patch_runner:
             callback = _patch_passive_runner
-        elif callback not in {_patch_graph_evidence, _patch_mtp_forward,
+        elif callback not in {_patch_stats_scheduler, _patch_graph_evidence, _patch_mtp_forward,
                               _patch_native_attention, _patch_native_gdn}:
             return
     first = len(_patches)
@@ -754,11 +834,25 @@ def register() -> None:
     This function imports no torch, torch_npu, vllm, or vllm_ascend module.
     It also performs no operator loading or device initialization.
     """
-    global _enabled, _finder
+    global _enabled, _finder, _stats_only
     if os.environ.get("OSCAR_ENABLED") != "1":
         # Spawned native TP workers invoke this general-plugin entry point.
         # They must install only observation, never the OSCAR runtime factory.
-        if _diagnostic_requested():
+        if os.environ.get("OSCAR_PROFILE_CONTROL"):
+            register_passive_observer()
+        elif os.environ.get("OSCAR_SERVING_STATS") == "1" and not _enabled:
+            _stats_only = True
+            _enabled = True
+            _finder = _NativeSeamFinder()
+            sys.meta_path.insert(0, _finder)
+            try:
+                for name, callback in _callbacks.items():
+                    if name in sys.modules:
+                        _apply_callback(callback, sys.modules[name])
+            except BaseException:
+                unregister()
+                raise
+        elif _diagnostic_requested():
             register_passive_observer()
         return
     if _enabled:
@@ -804,7 +898,7 @@ def register_passive_observer() -> None:
 
 def unregister() -> None:
     """Restore exact original descriptors; refuse to erase another plugin."""
-    global _enabled, _finder, _passive_only
+    global _enabled, _finder, _passive_only, _stats_only
     for patch in _patches:
         if patch.owner.__dict__.get(patch.name) is not patch.replacement:
             raise OscarHookConflictError(f"cannot restore externally changed {patch.owner.__name__}.{patch.name}")
@@ -822,6 +916,7 @@ def unregister() -> None:
     _finder = None
     _enabled = False
     _passive_only = False
+    _stats_only = False
     _clear_loaded_selector_cache()
 
 

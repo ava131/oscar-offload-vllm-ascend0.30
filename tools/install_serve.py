@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_PHASES = ("build-dependencies", "install-plugin", "build-ops", "prepare-rotations")
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, serve=None, native=False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "configs/target.json")
     parser.add_argument("--plan", action="store_true", help="print commands without installing or touching an NPU")
@@ -37,8 +37,13 @@ def main(argv=None) -> int:
                         help="pass the native prefix-cache switch; disabled by default on aisbench-stable")
     parser.add_argument("--diagnose-trap", action="store_true",
                         help="attribute guard site/family/code with host sync and eager service; timings are invalid for performance")
+    parser.add_argument("--build-jobs", default="auto")
+    parser.add_argument("--rotation-workers", default="auto")
     add_model_arguments(parser)
     args = parser.parse_args(argv)
+    from .startup_threads import resolve_workers, serving_env
+    build_jobs = resolve_workers(args.build_jobs)
+    rotation_workers = resolve_workers(args.rotation_workers)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     log_dir = (args.log_dir or ROOT / "logs" / stamp).resolve()
     status = {"status": "running", "phases": [], "probes": "none"}
@@ -55,7 +60,7 @@ def main(argv=None) -> int:
             config["use_native_token_budget"] = True
         if args.diagnose_trap:
             config["diagnose_guard"] = True
-        config = variant_config(config, args.variant)
+        config = variant_config(config, "native" if native else args.variant)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
             # task's environment. Validate the supplied device config first.
@@ -69,7 +74,7 @@ def main(argv=None) -> int:
             atomic_json(log_dir / "status.json", status)
         raise
     enabled = config.get("experimental_history_reuse", False)
-    variant = "candidate" if enabled else "baseline"
+    variant = "native" if native else "candidate" if enabled else "baseline"
     # #128/#151/#155: explicit config flags can normalize scheduler/capacity
     # even without --variant. The command must read the same config we report.
     write_effective = (args.variant is not None or args.rear_cards or
@@ -84,10 +89,16 @@ def main(argv=None) -> int:
         # config and bind config-taking phases to the future effective file.
         if "--config" in command:
             command[command.index("--config") + 1] = str(effective_path)
+        if name == "build-ops":
+            command += ["--jobs", str(build_jobs)]
+        if name == "prepare-rotations":
+            command[3:3] = ["--workers", str(rotation_workers)]
         stages.append((name, command))
     if [name for name, _ in stages] != list(BUILD_PHASES):
         raise RuntimeError(f"deploy plan no longer provides the expected build phases {BUILD_PHASES}; refusing to improvise")
-    serve_command = [sys.executable, "-m", "tools.target_cli", "--config", str(effective_path)]
+    if native:
+        stages = [(name, command) for name, command in stages if name == "install-plugin"]
+    serve_command = [sys.executable, "-m", "tools.target_cli", "--config", str(effective_path)] + (["--native"] if native else [])
     status.update(variant=variant, original_config=str(args.config.resolve()),
                   effective_config=str(effective_path),
                   placement="rear" if args.rear_cards else "configured",
@@ -107,7 +118,7 @@ def main(argv=None) -> int:
                           "placement": status["placement"]}, indent=2))
         return 0
     try:
-        env = target_env(config)
+        env = serving_env(target_env(config))
     except (ValueError, KeyError) as exc:
         (log_dir / "config.log").write_text(f"FAILED phase=config: {exc}\n")
         status.update(status="failed", failed_phase="config", error=str(exc))
@@ -117,6 +128,9 @@ def main(argv=None) -> int:
         atomic_json(effective_path, config)
     env["OSCAR_TARGET_CONFIG"] = str(effective_path)
     env["PYTHONUNBUFFERED"] = "1"
+    env["OSCAR_SERVING_STATS_DIR"] = str(log_dir / "statistics")
+    print("[oscar] MTP_CONFIG " + json.dumps(config["speculative_config"], sort_keys=True), flush=True)
+    print(f"[oscar] statistics_dir={env['OSCAR_SERVING_STATS_DIR']}", flush=True)
     print(f"[oscar] SERVE_MODE variant={variant} C4={'on' if enabled else 'off'} "
           f"Q1={'on' if enabled else 'off'} FAST_UNPACK={'on' if config.get('experimental_fast_unpack', False) else 'off'} "
           f"STRIPED={'on' if config.get('experimental_striped_cache', False) else 'off'} "
@@ -129,6 +143,8 @@ def main(argv=None) -> int:
     rc = 0
     try:
         for name, command in stages:
+            if native and name in ("build-ops", "prepare-rotations"):
+                continue
             result = run_phase(name, command, cwd=ROOT, log_dir=log_dir,
                                timeout=config["phase_timeout_seconds"], env=env,
                                grace=config["shutdown_timeout_seconds"], heartbeat=60)
@@ -148,8 +164,23 @@ def main(argv=None) -> int:
     status["status"] = "serving"
     atomic_json(log_dir / "status.json", status)
     terminal_line("[oscar] build complete; starting formal service in the foreground (no probes)")
-    os.execvpe(sys.executable, serve_command, env)
-    return 127  # unreachable: execvpe replaces this process
+    if serve is not None:
+        try:
+            rc = serve(config, effective_path, env, log_dir)
+            status.update(status="stopped" if rc == 0 else "failed", service_returncode=rc)
+            return rc
+        except BaseException as error:
+            status.update(status="failed", error=str(error))
+            raise
+        finally:
+            atomic_json(log_dir / "status.json", status)
+    result = run_phase("serve", serve_command, cwd=ROOT, log_dir=log_dir,
+                       timeout=float("inf"), env=env,
+                       grace=config["shutdown_timeout_seconds"], heartbeat=60)
+    status.update(status="stopped" if result.returncode == 0 else "failed",
+                  service_returncode=result.returncode)
+    atomic_json(log_dir / "status.json", status)
+    return result.returncode
 
 
 if __name__ == "__main__":

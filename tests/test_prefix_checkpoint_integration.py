@@ -71,6 +71,7 @@ def test_real_hook_binds_once_preserves_geometry_and_restores(native_groups, mon
 
     monkeypatch.setattr(checkpoint, "policy_for_scheduler", counted)
     monkeypatch.setattr(plugin, "_request_windows_configured", lambda: False)
+    monkeypatch.setattr(plugin, "_patch_stats_scheduler", lambda module: None)
     module = NS(Scheduler=base)
     plugin._callbacks["vllm.v1.core.sched.scheduler"](module)
     installed = base.__init__, base._mamba_block_aligned_split
@@ -256,6 +257,8 @@ def test_candidate_entrypoints_keep_frozen_argv_for_both_prefix_modes(name, entr
     args = ["--variant", "candidate", "--plan"]
     if enabled:
         args.append("--enable-prefix-caching")
+    else:
+        args.append("--no-enable-prefix-caching")
     assert entry.main(args) == 0
     report = json.loads(capsys.readouterr().out)
     expected = FROZEN["cases"][f"{name}_prefix_{str(enabled).lower()}"]

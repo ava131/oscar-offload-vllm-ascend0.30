@@ -141,9 +141,25 @@ def local_covariance_sums(payload,*,testing=False):
     return _torch().stack((q_cov.sum(dim=0),v_cov.sum(dim=0)))
 
 
-def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fingerprint,
+# Archive #84/#166: CPU-only parallel fitting after capture shutdown.
+def fit_checkpoint_pair(*args, workers=1, **kwargs):
+    from concurrent.futures import ThreadPoolExecutor
+    from threadpoolctl import threadpool_limits
+    torch = _torch()
+    previous = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with threadpool_limits(limits=1, user_api='blas'):
+            with ThreadPoolExecutor(max_workers=workers, initializer=lambda: torch.set_num_threads(1)) as pool:
+                print(f"[oscar] ROTATION_WORKERS workers={workers} blas_threads=1", flush=True)
+                return _fit_checkpoint_pair(*args, _map=pool.map, **kwargs)
+    finally:
+        torch.set_num_threads(previous)
+
+
+def _fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fingerprint,
                         global_q_heads,global_kv_heads,tp_size,prompt_sha256,max_tokens,
-                        calibration_profile,model_revision=None,testing=False):
+                        calibration_profile,model_revision=None,testing=False,_map=map):
     from .rotations import _names
     torch=_torch();names=_names(layer_names);ids=[int(name.split('.')[2]) for name in names]
     profile=_validated_calibration_profile(calibration_profile,model_fingerprint)
@@ -161,6 +177,27 @@ def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fi
     if centered:
         head_cov=torch.empty((2,len(ids),global_kv_heads,head_dim,head_dim),dtype=torch.float64,device='cpu')
         means=torch.empty((len(ids),global_kv_heads,head_dim),dtype=torch.float64,device='cpu')
+    if any(set(rank["layers"]) != set(ids) for rank in rank_payloads):
+        raise ValueError("rank FULL layer coverage mismatch")
+    # Tasks own their scratch tensors; coordinator retains original reduction order.
+    payloads = [rank['layers'][layer] for rank in sorted(rank_payloads,key=lambda x:x['rank']) for layer in ids]
+    from tools.startup_threads import available_memory
+    from threading import BoundedSemaphore
+    memory = available_memory()
+    # Conservative live FP64 scratch allowance, derived from actual payload size.
+    scratch = max((sum(x.numel() * 8 for x in data.values() if torch.is_tensor(x)) * 4 for data in payloads), default=1)
+    slots = len(payloads) if memory is None else max(1, min(len(payloads), int(memory * 0.8) // max(1, scratch)))
+    semaphore = BoundedSemaphore(max(1, slots))
+    print(f"[oscar] ROTATION_MEMORY available_bytes={memory} covariance_slots={slots} scratch_bytes_per_task={scratch}", flush=True)
+    def covariance_unlocked(data):
+        if centered:
+            q, v = local_head_covariances(data, testing=testing)
+            return q, v, data['k'].to(torch.float64).mean(0)
+        return local_covariance_sums(data, testing=testing)
+    def covariance(data):
+        with semaphore:
+            return covariance_unlocked(data)
+    covariances = iter(_map(covariance, payloads))
     for rank in sorted(rank_payloads,key=lambda x:x['rank']):
         for key,want in [('tp_size',tp_size),('global_q_heads',global_q_heads),
                          ('global_kv_heads',global_kv_heads),('prompt_sha256',prompt_sha256),
@@ -173,12 +210,12 @@ def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fi
                 raise ValueError('rank/layer head geometry differs')
             if centered:
                 start=rank['rank']*local_hk
-                q_cov,v_cov=local_head_covariances(data,testing=testing)
+                q_cov,v_cov,mean=next(covariances)
                 head_cov[0,index,start:start+local_hk]=q_cov
                 head_cov[1,index,start:start+local_hk]=v_cov
-                means[index,start:start+local_hk]=data['k'].to(torch.float64).mean(0)
+                means[index,start:start+local_hk]=mean
             else:
-                sums[:,index].add_(local_covariance_sums(data,testing=testing))
+                sums[:,index].add_(next(covariances))
     if len(counts)!=1 or not 0<next(iter(counts))<=max_tokens:raise ValueError('inconsistent selected prompt token count')
     tokens=next(iter(counts));cov=head_cov if centered else sums/(global_kv_heads*replication)
     cov=(cov+cov.transpose(-1,-2))/2
@@ -189,7 +226,9 @@ def fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_fi
         # Official center uses unit_mean_eig(M_q), but leaves S_v unscaled.
         cov[0]=cov[0]/mean_eigenvalue[...,None,None]
     flat=cov.reshape(-1,head_dim,head_dim)
-    values,vectors=torch.linalg.eigh(flat)
+    eigenpairs=list(_map(torch.linalg.eigh, flat.unbind(0)))
+    values=torch.stack([pair[0] for pair in eigenpairs])
+    vectors=torch.stack([pair[1] for pair in eigenpairs])
     if not bool(torch.isfinite(values).all()&torch.isfinite(vectors).all()):raise ValueError('nonfinite FP64 eigensolver result')
     h=torch.ones((1,1),dtype=torch.float64,device='cpu')
     while h.shape[0]<head_dim:h=torch.cat((torch.cat((h,h),1),torch.cat((h,-h),1)),0)/math.sqrt(2)

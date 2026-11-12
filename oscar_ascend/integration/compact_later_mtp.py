@@ -22,10 +22,10 @@ _NATIVE_FALSE_FLAGS = (
     "olora_tp_enable", "matmul_allreduce_enable", "o_shard_enable")
 
 
-def should_compact_rows(tokens, requests):
-    """Unmeasured conservative policy: avoid changing the short decode path."""
+def should_compact_rows(tokens, requests, *, all_rows=False):
+    """Select padded eager rows; the all-row policy is hardware-unverified."""
     return (type(tokens) is int and type(requests) is int and 0 < requests <= tokens
-            and tokens >= 1024 and tokens >= 8 * requests)
+            and ((all_rows and tokens > requests) or (tokens >= 1024 and tokens >= 8 * requests)))
 
 
 def _fail(message):
@@ -115,12 +115,18 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
     if any(row.dummy_origin or row.capture_origin or not row.is_draft or row.draft_index == 0 for row in rows):
         return original(model, *args, **kwargs)
     ids = kwargs.get("input_ids")
-    if ids is not None and not should_compact_rows(ids.shape[0], rows[0].num_actual_tokens):
+    if ids is not None and not should_compact_rows(ids.shape[0], rows[0].num_actual_tokens, all_rows=getattr(provider, "config", {}).get("experimental_compact_all_later_mtp", False)):
         return original(model, *args, **kwargs)
     if (getattr(context, "is_draft_model", None) is not True or
             getattr(getattr(context, "cudagraph_runtime_mode", None), "name", None) != "NONE"):
         _fail("later compact execution requires the explicit eager draft context")
-    _validate_model(model, context, flags, groups)
+    try:
+        _validate_model(model, context, flags, groups)
+    except OscarReadinessError:
+        # New short-shape policy must not reject previously supported padded modes.
+        if ids is not None and not should_compact_rows(ids.shape[0], rows[0].num_actual_tokens):
+            return original(model, *args, **kwargs)
+        raise
     import torch
     if torch.compiler.is_compiling():
         _fail("cannot compact inputs while tracing a compiled model")

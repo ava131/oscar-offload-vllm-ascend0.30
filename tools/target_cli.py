@@ -22,6 +22,13 @@ def diagnose_guard_enabled(config: dict) -> bool:
 
 
 def serve_argv(config: dict) -> list[str]:
+    speculative = config.get("speculative_config")
+    if (not isinstance(speculative, dict)
+            or type(speculative.get("num_speculative_tokens")) is not int
+            or speculative["num_speculative_tokens"] not in (1, 2, 3)
+            or speculative.get("method") != "qwen3_5_mtp"
+            or speculative.get("enforce_eager") is not True):
+        raise ValueError("speculative_config requires qwen3_5_mtp, depth 1–3 and enforce_eager=true")
     config = apply_model_options(config)
     native_budget = config.get("use_native_token_budget", True)
     if type(native_budget) is not bool:
@@ -124,7 +131,11 @@ def main(argv=None) -> int:
 
 
 def _run_service(config: dict, config_path: Path, command: list[str], *, native: bool) -> int:
-    env = target_env(config)
+    from .startup_threads import serving_env, THREAD_ENV
+    env = serving_env(target_env(config))
+    for key in THREAD_ENV:
+        os.environ.pop(key, None)
+    print("[oscar] SERVING_THREADS native_default=1", flush=True)
     # Outer AOT lookup precedes the inner backend hash. Bind both namespaces
     # before plugin/torch/vLLM imports; keep the complete serving argv unchanged.
     from .compile_cache import select_compile_cache
@@ -140,7 +151,7 @@ def _run_service(config: dict, config_path: Path, command: list[str], *, native:
               "bug_fixed=not_established", flush=True)
     if native:
         os.environ["OSCAR_ENABLED"]="0"
-        if os.environ.get("OSCAR_PASSIVE_TIMING_CONTROL") or os.environ.get("OSCAR_TIMER_CONTROL"):
+        if os.environ.get("OSCAR_PROFILE_CONTROL") or os.environ.get("OSCAR_PASSIVE_TIMING_CONTROL") or os.environ.get("OSCAR_TIMER_CONTROL"):
             # Passive runner/graph timing only; platform/cache routing stays
             # native and no OSCAR runtime is installed.
             from oscar_ascend.plugin import register_passive_observer

@@ -122,3 +122,52 @@ bash scripts/validate_vm.sh
 默认旋转为论文明确支持的data-free Hadamard，在NPU生成、绑定模型/PR指纹，不能冒充样本校准。严格artifact加载、样本统计和旋转构造API另在 `rotations.py`；缺层不能静默identity，MTP draft采用档案#86的明确identity策略并告警。模型级质量容差仍须在目标实测前定义。
 
 详细状态：[检查清单](docs/checklist.md)、[全局设计](docs/design.md)、[原生接缝](docs/native_integration.md)、[运行时](docs/runtime_implementation.md)、[参考语义](docs/semantics.md)、[算子清单](docs/operator_inventory.md)、[服务探针](docs/service_probe.md)。`references/` 只读且不入新工程Git；目标部署不依赖它，本地完整native源码契约测试需要这些已提供的参考树。
+
+## Standalone performance and profiling branch
+
+Prefix caching reads `configs/target.json` (`enable_prefix_caching: true`).
+No memcache installation, offload connector or host/file cache configuration is required.
+
+```bash
+bash scripts/install_serve.sh --variant candidate
+bash scripts/profile_serve.sh --variant candidate
+# Native comparison:
+bash scripts/profile_serve.sh --native
+# In another terminal run your existing ais_bench command, then:
+bash scripts/profile_serve.sh --finish /path/to/profile-run
+```
+
+Profiling defaults to the external accuracy workload; `--scene accuracy` remains
+compatible. APC stays enabled as configured; observed hits are reported.
+Raw captures survive analysis failures. Reuse them without another service run:
+
+```bash
+python3 -m tools.profile_report /path/to/run --analyze --rank 0 --skip-trace
+python3 -m tools.profile_report /path/to/oscar-run --compare-baseline /path/to/native-run --rank 0 --window decode --skip-trace --top 3
+python3 -m tools.analyze_mtp --help
+python3 -m tools.analyze_cache_reuse --help
+```
+
+The comparison retains full evidence in `profile-comparison.json`; terminal
+output is bounded. Trace attribution is optional; missing or ambiguous matches
+remain unknown. Pipeline counters are overlapping measurements, not wall time.
+MTP analysis is offline only. `OSCAR_FLIGHT_LOG_DIR` enables optional bounded
+host-only crash context.
+
+The candidate enables `experimental_compact_all_later_mtp`: eligible later eager
+MTP calls trim padding while retaining original CV split geometry. To compare
+the old policy, generate a candidate config, set this field false, and launch
+that config without `--variant` (which reapplies the preset).
+Production CANN sources and numerical contracts remain unchanged.
+Hardware speed and model accuracy for the new compaction policy are unverified.
+
+Standalone MTP analyzer accepts baseline vLLM service logs and OSCAR statistics journals.
+Run `python3 -m tools.analyze_mtp --help` for supported inputs; no service is started.
+
+```bash
+python3 -m tools.analyze_mtp --log /path/to/service.log
+python3 -m tools.analyze_mtp --baseline /path/to/native.log --candidate /path/to/oscar.log --output mtp-comparison.json
+```
+Use either vLLM SpecDecoding log lines or the recorded statistics journal.
+Acceptance is accepted/drafted tokens; mean acceptance length includes the
+non-draft token. Missing intervals remain missing, not zero acceptance.

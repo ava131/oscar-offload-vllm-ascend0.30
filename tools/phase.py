@@ -120,6 +120,8 @@ def _compact_should_mirror(line: str, state: dict[str, int]) -> bool:
     # Worker_TP prefix. Preserve that exact marker without mirroring INFO spam.
     if "[oscar] MTP_DISCARD_BRIDGE " in line:
         return True
+    if "[oscar-offload] " in line:
+        return True
     return bool(_COMPACT_ALERT.search(line))
 
 

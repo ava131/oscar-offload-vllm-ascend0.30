@@ -23,7 +23,7 @@ def plan(config_path: Path, log_dir: Path) -> list[tuple[str, list[str]]]:
     cfg = str(config_path.resolve())
     config = json.loads(config_path.read_text())
     return [
-        ("build-dependencies", [python,"-m","pip","install","setuptools>=69","wheel","pybind11>=3","cmake>=3.26","ninja","pytest"]),
+        ("build-dependencies", [python,"-m","pip","install","setuptools>=69","wheel","pybind11>=3","cmake>=3.26","ninja","pytest","threadpoolctl>=3"]),
         ("install-plugin", [python, "-m", "pip", "install", "--no-deps", "--no-build-isolation", "-e", str(ROOT)]),
         ("build-ops", [python, "-m", "tools.build_ops", "--soc", config.get("soc_version", "ascend910b4"),
                        "--log-dir", str(log_dir / "build")]),

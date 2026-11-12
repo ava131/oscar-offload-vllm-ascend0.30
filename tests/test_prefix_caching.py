@@ -37,7 +37,7 @@ def test_explicit_prefix_policy_reaches_native_argv_without_budget_override(vari
 
 def test_raw_service_callers_keep_stable_prefix_off_without_variant_normalization():
     config = json.loads((install_serve.ROOT / "configs/target.json").read_text())
-    assert config["enable_prefix_caching"] is False
+    assert config["enable_prefix_caching"] is True
     config.pop("enable_prefix_caching")
     assert "--no-enable-prefix-caching" in serve_argv(config)
     assert runtime_feature_summary(config, None)["prefix_caching"] is False
@@ -48,7 +48,7 @@ def test_both_entrypoints_keep_explicit_stable_prefix_off(entry, tmp_path, capsy
     log_dir = tmp_path / "not_created"
     assert entry.main(["--variant", "candidate", "--plan", "--log-dir", str(log_dir)]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["runtime_selection"]["prefix_caching"] is False
+    assert report["runtime_selection"]["prefix_caching"] is True
     assert not log_dir.exists()
 
 

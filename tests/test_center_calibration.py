@@ -136,3 +136,28 @@ def test_center_requires_disjoint_kv_head_shards():
         fit_checkpoint_pair([{'rank':i} for i in range(4)],layer_names=[NAME],head_dim=8,
             model_path='/model',model_fingerprint='model',global_q_heads=8,global_kv_heads=2,
             tp_size=4,prompt_sha256='prompt',max_tokens=128,calibration_profile=profile(),testing=True)
+
+
+def test_parallel_fit_matches_serial_and_restores_threads():
+    data = ranks()
+    options = dict(layer_names=[NAME], head_dim=8, model_path='/model',
+        model_fingerprint='model', global_q_heads=8, global_kv_heads=4,
+        tp_size=2, prompt_sha256='prompt', max_tokens=128,
+        calibration_profile=profile(True), testing=True)
+    before = torch.get_num_threads()
+    serial = fit_checkpoint_pair(data, workers=1, **options)
+    parallel = fit_checkpoint_pair(data, workers=4, **options)
+    def compare(a, b):
+        if torch.is_tensor(a):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        elif isinstance(a, dict):
+            for key in a:
+                if key not in {'generation', 'created_at', 'created_utc', 'timestamp'}:
+                    compare(a[key], b[key])
+        elif isinstance(a, (list, tuple)):
+            for x, y in zip(a, b): compare(x, y)
+    compare(serial, parallel)
+    assert torch.get_num_threads() == before
+    with pytest.raises(ValueError):
+        fit_checkpoint_pair([], workers=4, **options)
+    assert torch.get_num_threads() == before

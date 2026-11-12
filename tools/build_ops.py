@@ -75,12 +75,12 @@ def reusable_build(build_dir: Path, signature: str) -> dict | None:
 
 
 def build(log_dir: Path, timeout: float, soc: str | None = None, *, jobs: int | None = None) -> dict:
-    # Local compiler VMs can have many logical CPUs but insufficient memory
-    # for eight simultaneous Torch C++ translation units. This only limits
-    # build concurrency; target code, numerics and runtime flags stay intact.
+    # Auto uses all container CPU slots; explicit jobs supports low-memory hosts.
     if jobs is not None and (type(jobs) is not int or jobs <= 0):
         raise ValueError("build jobs must be a positive integer")
-    compile_jobs = min(os.cpu_count() or 1, 8) if jobs is None else jobs
+    from .startup_threads import resolve_workers
+    compile_jobs = resolve_workers(jobs)
+    print(f"[oscar] BUILD_PARALLEL jobs={compile_jobs}", flush=True)
     env = os.environ.copy()
     cann = cann_root(env)
     npu_spec = importlib.util.find_spec("torch_npu")

@@ -911,9 +911,9 @@ def run_service(config_path, *, output, log_dir, serve=False, correctness_only=F
         if config.get("compilation_config", {}).get("cudagraph_mode") != "FULL_DECODE_ONLY":
             raise ServiceProbeError("target graph mode must remain FULL_DECODE_ONLY")
         speculative = config.get("speculative_config", {})
-        if (speculative.get("num_speculative_tokens") != 3 or speculative.get("method") != "qwen3_5_mtp"
+        if (type(speculative.get("num_speculative_tokens")) is not int or speculative.get("num_speculative_tokens") not in (1, 2, 3) or speculative.get("method") != "qwen3_5_mtp"
                 or speculative.get("enforce_eager") is not True):
-            raise ServiceProbeError("target MTP must retain three speculative tokens")
+            raise ServiceProbeError("target MTP requires depth 1–3 and eager drafting")
         duration = _positive_time(config, "phase_timeout_seconds", 1800)
         deadline = started + duration
         lengths = (PROBE_LENGTHS[0],) if serve or correctness_only else PROBE_LENGTHS

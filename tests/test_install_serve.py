@@ -60,6 +60,9 @@ def test_all_phases_and_exec_share_selected_config_without_mutating_original(
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "8,9,10,11")
     seen = []
     def run_phase(name, command, *, env, **kwargs):
+        if name == "serve":
+            assert kwargs["timeout"] == float("inf")
+            return launch(command[0], command, env)
         seen.append(name)
         selected = json.loads(open(env["OSCAR_TARGET_CONFIG"]).read())
         assert selected["experimental_history_reuse"] is enabled

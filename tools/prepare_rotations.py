@@ -103,7 +103,7 @@ def _retained_capture(config, profile, fingerprint, layers, dim, *, testing):
 
 
 def prepare(config, *, config_path=None, output=None, import_pair=None, capture_runner=None,
-            testing=False):
+            testing=False, workers=1):
     from oscar_ascend.rotations import (rotation_artifact_path,calibration_cache_identity,
         build_hadamard_artifact,load_artifact,save_artifact,validate_artifact,load_active_artifact)
     from oscar_ascend.rotation_calibration import (OFFICIAL_COMMIT,K_FILENAME,V_FILENAME,
@@ -187,7 +187,7 @@ def prepare(config, *, config_path=None, output=None, import_pair=None, capture_
             global_q_heads=model['num_attention_heads'],global_kv_heads=model['num_key_value_heads'],
             tp_size=config['tensor_parallel_size'],prompt_sha256=capture['prompt_sha256'],
             max_tokens=profile['max_tokens'],calibration_profile=profile,
-            model_revision=config.get('revision'),testing=testing)
+            model_revision=config.get('revision'),testing=testing,workers=workers)
         if kstate['calibration']['tokens']!=capture['token_count']:raise ValueError('captured prompt row budget differs')
         artifact=checkpoint_pair_artifact(kstate,vstate,layer_names=layers,head_dim=dim,
             model_fingerprint=fingerprint,calibration_profile=profile,testing=testing)
@@ -218,7 +218,10 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--import-k", type=Path)
     parser.add_argument("--import-v", type=Path)
+    parser.add_argument("--workers", default="auto")
     args = parser.parse_args(argv)
+    from .startup_threads import resolve_workers
+    workers = resolve_workers(args.workers)
     from .model_config import apply_model_options
     # The standalone prepare command can receive raw "auto" configuration;
     # bind the same resolved weights mode that the capture child will execute.
@@ -229,7 +232,7 @@ def main(argv=None) -> int:
     # Do not initialize a parent NPU context before the native model child.
     # Matrix validation lazily imports torch_npu after that child has exited.
     pair=(args.import_k,args.import_v) if args.import_k else None
-    print(json.dumps(prepare(config,config_path=args.config,output=args.output,import_pair=pair)),flush=True)
+    print(json.dumps(prepare(config,config_path=args.config,output=args.output,import_pair=pair,workers=workers)),flush=True)
     return 0
 
 

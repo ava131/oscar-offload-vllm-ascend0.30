@@ -8,6 +8,7 @@ OSCAR scheduling override. No native default is guessed here.
 """
 
 FEATURE_FLAGS = {
+    "compact_all_later_mtp": "experimental_compact_all_later_mtp",
     "official_math": "experimental_official_math",
     "c16_tuned": "experimental_c16_tuned",
     "aligned_math": "experimental_aligned_math",

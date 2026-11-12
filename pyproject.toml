@@ -12,7 +12,7 @@ dependencies = []
 
 [project.optional-dependencies]
 test = ["pytest>=8", "torch>=2.10"]
-build = ["cmake>=3.26", "pybind11>=3", "ninja"]
+build = ["cmake>=3.26", "pybind11>=3", "ninja", "threadpoolctl>=3"]
 
 [project.entry-points."vllm.general_plugins"]
 oscar_ascend = "oscar_ascend.plugin:register"

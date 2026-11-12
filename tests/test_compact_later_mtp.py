@@ -270,3 +270,24 @@ def test_small_decode_uses_original_call_without_guards_or_context_change(monkey
     monkeypatch.setattr(compact,"_tail_slot_guard",lambda *a:pytest.fail("small decode must not run compact slot guard"))
     assert compact._compact_call(lambda *a,**k:marker,model,(),values,None,ctx,{},()) is marker
     assert vars(ctx)==before and not seen
+
+@pytest.mark.parametrize("n,b", [(4,1),(8,2),(16,2),(128,2)])
+def test_all_rows_compacts_small_native_calls(monkeypatch,n,b):
+    model,ctx,values,original,seen=_case(monkeypatch)
+    from dataclasses import replace
+    row=ctx.attn_metadata["mtp"]
+    ctx.attn_metadata={"mtp":replace(row,query_start_loc=torch.arange(b+1,dtype=torch.int32),
+        seq_lens=row.seq_lens[:b],block_tables=row.block_tables[:b],
+        slot_mapping=torch.tensor([504]*b+[-1]*(n-b)),num_reqs=b,num_actual_tokens=b,num_input_tokens=n)}
+    ctx.num_tokens=n;ctx.num_accept_tokens=b
+    values={**values,"input_ids":values["input_ids"][:n],"hidden_states":values["hidden_states"][:n],
+            "positions":values["positions"][...,:n]}
+    ctx.skip_compiled=True
+    expected=original(model,**values)[:b].clone()
+    ctx.skip_compiled=False
+    before=dict(vars(ctx));seen.clear()
+    provider=SimpleNamespace(config={"experimental_compact_all_later_mtp":True})
+    actual=compact._compact_call(original,model,(),values,provider,ctx,FLAGS,(1,1,4))
+    assert torch.equal(actual,expected)
+    assert seen[0][0]==b and seen[0][3]==n
+    assert vars(ctx)==before

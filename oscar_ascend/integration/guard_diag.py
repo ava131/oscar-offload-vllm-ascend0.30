@@ -30,6 +30,10 @@ def run_status_guard(ops, site: str, segments, *, capture: bool = False) -> None
     1..5 and their complement cover every nonzero int32 value on device. It
     never reads status contents back to the host, even in diagnostic mode.
     """
+    from .flight_recorder import record
+    record("guard_submit", site=site, capture=capture,
+           families=[dict(name=name, shape=list(tensor.shape), numel=tensor.numel())
+                     for name, tensor in segments], device_completion=False)
     if not guard_diag_enabled() or capture:
         ops.status_guard(*[tensor for _, tensor in segments])
         return

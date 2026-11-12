@@ -14,7 +14,7 @@ def test_install_and_probe_plans_select_the_same_bundle(variant, enabled, capsys
     assert observe_serve.main(["--variant", variant, "--plan"]) == 0
     probe = json.loads(capsys.readouterr().out)
     assert install["optimizations"] == probe["optimizations"] == {
-        "history_cluster4": enabled, "later_mtp_q1": enabled,
+        "compact_all_later_mtp": enabled, "history_cluster4": enabled, "later_mtp_q1": enabled,
         "fast_unpack": enabled, "mixed_cv": enabled,
         "striped_cache": enabled, "quantization_bundle": enabled, "current_only": enabled,
         "first_mtp_current_fia": enabled, "compact_later_mtp": enabled,
