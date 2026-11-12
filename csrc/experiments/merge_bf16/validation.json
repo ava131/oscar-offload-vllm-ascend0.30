@@ -1,0 +1,44 @@
+{
+  "date": "2026-11-12",
+  "toolkit": "CANN 9.3.0",
+  "soc": "ascend910b4",
+  "device_compilation": "passed",
+  "host_binding_syntax": "passed (C++20 local Torch headers)",
+  "cpu_debug": {
+    "status": "passed",
+    "control": "unchanged production merge_lse + separate CANN RNE cast",
+    "criterion": "raw BF16/FP32/int32 bit equality; unchanged input bytes/canaries",
+    "case_count": 12,
+    "verdicts": [
+      "MERGE_BF16_CPU D=64 splits=1 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=64 splits=3 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=64 splits=6 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=64 splits=128 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=128 splits=1 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=128 splits=3 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=128 splits=6 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=128 splits=128 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=256 splits=1 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=256 splits=3 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=256 splits=6 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged",
+      "MERGE_BF16_CPU D=256 splits=128 rows=17 output_lse_status=bitwise_equal canaries=unchanged inputs=unchanged"
+    ]
+  },
+  "host_tests": {
+    "status": "passed",
+    "command": "python -m pytest -q tests/test_merge_bf16_output.py",
+    "passed": 14
+  },
+  "native_copy_bit_parity": "not_run",
+  "npu_graph_capture": "not_run",
+  "npu_graph_replay": "not_run",
+  "model_quality": "not_run",
+  "performance": "not_run",
+  "sha256": {
+    "csrc/kernels/merge_lse.cpp": "8b32602f0efa94e5e1ec23ec03471e17b53c94fb4b45b867aca7e4f1c9af1723",
+    "csrc/kernels/merge_lse_bf16.cpp": "ab730d21c619646fe3b40ae5dbc6c72c71b2443b3c82f8b12c1232b1fe6ab864",
+    "csrc/kernels/attention_bf16_cast.h": "a83070f6737096c864a6be9f603a45dfbc8cfeb06dd1a0bb3e306b238fc5740f",
+    "csrc/kernels/status_guard.cpp": "01cbbcfdf99d41daf0ac1372e2ebaa8549380d543bc7c29b426814c96eb593ab",
+    "csrc/experiments/merge_bf16/merge_bf16_cpu.cpp": "714f4a44276a494e1d54c3b625ee20ee476544c8a117e574262e7546bafad8e0"
+  }
+}

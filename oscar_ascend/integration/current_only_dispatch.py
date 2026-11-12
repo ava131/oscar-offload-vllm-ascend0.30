@@ -111,7 +111,8 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
             from .official_math import finalize_output
             workspace.lse[:fresh].copy_(lse.squeeze(-1))
             finalize_output(ops,state,current.view(fresh,h,d),workspace.lse[:fresh],
-                            output[cut:actual])
+                            output[cut:actual],copy_elision=impl.provider.config.get(
+                                "experimental_inverse_copy_elision",False))
         else:
             current_nd=workspace.query_input[:fresh]
             current_nd.copy_(current)

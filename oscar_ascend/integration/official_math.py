@@ -78,20 +78,53 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
         k_clip, float(config.get("v_clip_ratio", .92)))
 
 
-def finalize_output(ops, state, rotated_output, lse, output):
+def finalize_rounded_output(ops, state, rounded, lse, output):
+    """Consume the sole post-merge BF16 round without another tensor copy.
+
+    Archive #145/#164 and D.4: the inverse and its validation still run in the
+    original order using the fixed workspace. This accepts only a disjoint
+    BF16 input; it never changes the inverse output address during replay.
+    """
     import torch
-    n, h, dim = rotated_output.shape
+    n, h, dim = rounded.shape
     workspace = state.workspace
     if workspace.final_status is None or workspace.query_rot_bf16.shape[0] < n:
         raise OscarReadinessError("official final inverse buffers were not budgeted")
-    # Q and all attention reads have finished. Reuse the current Q-copy arena
-    # for the sole post-merge BF16 round, without aliasing the FP32 input.
-    rounded = workspace.query_input[:n]
-    rounded.copy_(rotated_output)
     inverse = workspace.query_rot_bf16[:n]
+    if not _direct_inverse_input(rounded, inverse, torch):
+        raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
     torch.matmul(rounded, _matrix(state, "rotation_v_bf16", dim, torch).T, out=inverse)
     ops.copy_validate_current_out(inverse, lse.view(n, h, 1), output.view(n, h, dim),
                                   workspace.final_lse[:n], workspace.final_status[:n])
+
+
+def _direct_inverse_input(value, inverse, torch):
+    if (value.dtype != torch.bfloat16 or not value.is_contiguous()
+            or value.device != inverse.device or value.shape != inverse.shape):
+        return False
+    # Metadata-only interval check. Native current attention normally returns
+    # fresh storage, but a view overlapping the inverse arena must keep the
+    # original scratch copy. No tensor value read or synchronization is added.
+    start, end = value.data_ptr(), value.data_ptr() + value.numel() * value.element_size()
+    other, other_end = inverse.data_ptr(), inverse.data_ptr() + inverse.numel() * inverse.element_size()
+    return end <= other or other_end <= start
+
+
+def finalize_output(ops, state, rotated_output, lse, output, *, copy_elision=False):
+    import torch
+    n = rotated_output.shape[0]
+    workspace = state.workspace
+    if workspace.final_status is None or workspace.query_rot_bf16.shape[0] < n:
+        raise OscarReadinessError("official final inverse buffers were not budgeted")
+    inverse = workspace.query_rot_bf16[:n]
+    if copy_elision and _direct_inverse_input(rotated_output, inverse, torch):
+        rounded = rotated_output
+    else:
+        # Q and all attention reads have finished. Reuse the current Q-copy
+        # arena for the sole post-merge BF16 round. FP32 always takes this path.
+        rounded = workspace.query_input[:n]
+        rounded.copy_(rotated_output)
+    finalize_rounded_output(ops, state, rounded, lse, output)
 
 
 def guard_final_output(ops, state, tokens, *, capture=False):
