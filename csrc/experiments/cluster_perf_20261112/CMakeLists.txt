@@ -1,0 +1,31 @@
+# Archive #92/#126/#145/#148/#164/#172: actual CANN CPU-debug, no NPU/timing.
+cmake_minimum_required(VERSION 3.18)
+project(oscar_cluster_perf_pair LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+if(NOT ASCEND_HOME_PATH)
+  message(FATAL_ERROR "ASCEND_HOME_PATH must name the local CANN toolkit")
+endif()
+find_package(tikicpulib REQUIRED PATHS "${ASCEND_HOME_PATH}/tools/tikicpulib/lib/cmake" NO_DEFAULT_PATH)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../official_math_20261021/cluster_probe.cpp" probe)
+string(REPLACE "if(At<int32_t>(status.ptr,id*2+lane)!=expected)" "if(badQr!=-2 && At<int32_t>(status.ptr,id*2+lane)!=expected)" probe "${probe}")
+foreach(family control candidate)
+  set(body "${probe}")
+  if(family STREQUAL candidate)
+    set(suffix official_perf)
+    string(REPLACE "#include <cstdint>" "#include <cstdint>\n#include <cstdlib>" body "${body}")
+    string(REPLACE "int64_t,float,int32_t\nextern" "int64_t,float,int32_t,int32_t\nextern" body "${body}")
+    string(REPLACE "    const float scale=" "    const char* maskText=std::getenv(\"OSCAR_TEST_OPT_MASK\");\n    const int32_t optimizationMask=maskText?std::stoi(maskText):15;\n    if(optimizationMask<0 || optimizationMask>15)throw std::runtime_error(\"invalid test mask\");\n    const float scale=" body "${body}")
+    string(REPLACE "splits,scale,dequantMode)" "splits,scale,dequantMode,optimizationMask)" body "${body}")
+  else()
+    set(suffix official_finite)
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cluster_${family}.cpp" "${body}")
+  add_executable(oscar_cluster_perf_${family} "${CMAKE_CURRENT_BINARY_DIR}/cluster_${family}.cpp"
+    ../../kernels/attention_cv_${suffix}_cluster4.cpp ../../kernels/attention_cv_${suffix}_cluster16.cpp
+    ../../kernels/attention_official_tasks.cpp ../../kernels/merge_lse.cpp)
+  target_link_libraries(oscar_cluster_perf_${family} PRIVATE tikicpulib::Ascend910B4)
+  target_compile_options(oscar_cluster_perf_${family} PRIVATE -O0 -g)
+  target_compile_definitions(oscar_cluster_perf_${family} PRIVATE
+    oscar_attention_cv_official_cluster4_kernel=oscar_attention_cv_${suffix}_cluster4_kernel
+    oscar_attention_cv_official_cluster16_kernel=oscar_attention_cv_${suffix}_cluster16_kernel)
+endforeach()
