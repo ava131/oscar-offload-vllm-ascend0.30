@@ -71,6 +71,27 @@ def test_all_four_v4_reader_abis_receive_rotated_inputs_and_explicit_mode(family
     assert len(args)==(27 if probe.CLUSTER[family]>1 else 26)
 
 
+@pytest.mark.parametrize('family',('c4','c16'))
+@pytest.mark.parametrize('mask',range(16))
+def test_probe_passes_selected_cluster_mask_after_cores(family,mask):
+    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS
+    calls=[]
+    class Ops:
+        def __getattr__(self,name):return lambda *args:calls.append((name,args))
+    config={'experimental_cluster_finite_fastpath':True,
+            **{flag:bool(mask&bit) for flag,bit in CLUSTER_PERF_FLAGS.items()}}
+    operator=probe.operators_for_config(config)[family]
+    tensors={name:object() for name in ('q','qr','ck','cv','rv','raw','table','wk','wv','tags')}
+    buffers={name:object() for name in ('tasks','partial','lse','status','workspace','cluster_stats')}
+    fixture={'spec':SimpleNamespace(recent_tokens=256,splits=1),'blocks':2,'stride':512*144,'scale':1/16}
+    probe.launch(Ops(),family,tensors,fixture,buffers,7,dequant_mode=0,merge=False,
+                 operator=operator,optimization_mask=mask)
+    name,args=calls[0]
+    assert name==operator
+    assert args[-3:]==(0,7,mask) if mask else args[-3:]==(1/16,0,7)
+    assert len(args)==(28 if mask else 27)
+
+
 @pytest.mark.parametrize('mode',(0,1))
 def test_fixture_all_sources_share_rotated_frame_and_preserve_original_runtime_inputs(mode):
     fixture,tasks=fixture_and_tasks()
@@ -252,6 +273,28 @@ def test_v3_or_incomplete_success_receipts_cannot_certify_v4(failure):
     elif failure=='old_graph_oracle':report['cases'][0]['graph']['states'][0].pop('v4_oracle')
     elif failure=='missing_copy_graph':report['cases'][0]['graph'].pop('final_copy_and_guard')
     assert probe.validate_evidence(report)
+
+
+@pytest.mark.parametrize('fault',('mask','merge_flag','parity_missing','parity_duplicate','case_mask'))
+def test_bundle_receipt_binds_actual_mask_and_complete_merge_gate(fault):
+    from tools.serving_variants import variant_config
+    config=variant_config({},'candidate')
+    report=complete_receipt()
+    report['runtime_precision']=probe.runtime_precision(config)
+    report['operator_families']=probe.operators_for_config(config)
+    report['attention_bundle']={'optimization_mask':15,'merge_bf16_output':True,'inverse_copy_elision':True}
+    report['merge_bf16_parity']={'status':'passed','cases':[
+        {'dim':dim,'splits':splits,'native_copy_bit_parity':'passed','graph_replay':'passed'}
+        for dim in (64,128,256) for splits in (1,3,6,128)]}
+    for row in report['cases']:
+        row.update(operator=report['operator_families'][row['family']],optimization_mask=15,merge_bf16_output=True)
+    assert probe.validate_evidence(report,config)==[]
+    if fault=='mask':report['attention_bundle']['optimization_mask']=0
+    elif fault=='merge_flag':report['attention_bundle']['merge_bf16_output']=False
+    elif fault=='parity_missing':report.pop('merge_bf16_parity')
+    elif fault=='parity_duplicate':report['merge_bf16_parity']['cases'][-1]=report['merge_bf16_parity']['cases'][0]
+    else:report['cases'][0]['optimization_mask']=0
+    assert probe.validate_evidence(report,config)
 
 
 def test_writer_gate_stores_rotated_exact_windows_and_replays_fresh_inputs():

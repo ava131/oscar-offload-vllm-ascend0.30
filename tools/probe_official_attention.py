@@ -21,14 +21,18 @@ OPERATORS = {'q4': 'attention_cv_official_decode_out', 'q1': 'attention_cv_offic
 
 def operators_for_config(config=None):
     # The same reversible C4/C16 selection is used in serving and this gate.
-    from oscar_ascend.ops.cv_dispatch import CLUSTER_FINITE_CV_MAP
-    if config and config.get('experimental_cluster_finite_fastpath', False):
-        return {family: CLUSTER_FINITE_CV_MAP.get(op, op) for family, op in OPERATORS.items()}
-    return dict(OPERATORS)
+    from oscar_ascend.ops.cv_dispatch import official_cv_operator
+    return {family: official_cv_operator(op, config or {}) for family, op in OPERATORS.items()}
 WRITER = 'store_aligned_int2_out'
 QUERY_COPY = 'copy_validate_bf16_query_out'
 PREPARE = 'prepare_official_attention_tasks_out'
 SOURCE_PATHS = (
+ 'csrc/kernels/attention_cv_official_perf_cluster4.cpp',
+ 'csrc/kernels/attention_cv_official_perf_cluster16.cpp',
+ 'csrc/include/oscar_official_perf_cluster_launch.h', 'csrc/official_perf_attention_bindings.cpp',
+ 'tools/generate_cluster_perf_attention.py', 'csrc/kernels/merge_lse_bf16.cpp',
+ 'csrc/include/oscar_merge_bf16_launch.h', 'csrc/merge_bf16_bindings.cpp',
+ 'tools/probe_merge_bf16.py',
  'csrc/kernels/attention_cv_official_finite_cluster4.cpp',
  'csrc/kernels/attention_cv_official_finite_cluster16.cpp',
  'csrc/include/oscar_official_finite_cluster_launch.h', 'csrc/official_finite_attention_bindings.cpp',
@@ -162,7 +166,8 @@ def poison(torch, buffers):
     buffers['final_status'].fill_(-99)
 
 
-def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge=True, operator=None):
+def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge=True, operator=None,
+           optimization_mask=0, merge_bf16_output=False):
     from . import probe_history_reuse as reuse
     if dequant_mode not in (0, 1):
         raise ValueError('explicit prefill0/decode1 dequant_mode required')
@@ -174,12 +179,20 @@ def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge
     args += [reuse.BLOCK_TOKENS, fixture['blocks'], reuse.PREFIX, fixture['stride'],
              reuse.SINK, spec.recent_tokens, reuse.SPECULATIVE, spec.splits,
              fixture['scale'], dequant_mode, cores]
-    getattr(ops, operator or OPERATORS[family])(*args)
+    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_CV_OPS
+    selected = operator or OPERATORS[family]
+    if selected in CLUSTER_PERF_CV_OPS:
+        args.append(optimization_mask)
+    getattr(ops, selected)(*args)
     if merge:
         n, h, d, s = fixture['tokens'], spec.heads, spec.dim, 3 * spec.splits
-        ops.merge_lse_out(buffers['partial'].view(n*h, s, d), buffers['lse'].view(n*h, s),
-                          buffers['output'], buffers['output_lse'], buffers['merge_status'])
-        buffers['pre_inverse'].copy_(buffers['output'])
+        if merge_bf16_output:
+            ops.merge_lse_bf16_out(buffers['partial'].view(n*h, s, d), buffers['lse'].view(n*h, s),
+                                  buffers['pre_inverse'], buffers['output_lse'], buffers['merge_status'])
+        else:
+            ops.merge_lse_out(buffers['partial'].view(n*h, s, d), buffers['lse'].view(n*h, s),
+                              buffers['output'], buffers['output_lse'], buffers['merge_status'])
+            buffers['pre_inverse'].copy_(buffers['output'])
         import torch
         torch.matmul(buffers['pre_inverse'], tensors['rv'].T, out=buffers['inverse_result'])
         ops.copy_validate_current_out(buffers['inverse_result'].view(n,h,d),
@@ -214,7 +227,7 @@ def expected_fault_status(torch, fixture, tasks, family):
     return rows
 
 
-def check_outputs(torch, fixture, buffers, golden, tasks, family):
+def check_outputs(torch, fixture, buffers, golden, tasks, family, *, merge_bf16_output=False):
     from .official_reference import error_metrics
     if not torch.equal(buffers['tasks'].cpu(), tasks):
         raise RuntimeError('official reader modified prepared tasks')
@@ -246,11 +259,13 @@ def check_outputs(torch, fixture, buffers, golden, tasks, family):
     for name, field in (('partial','partial'), ('lse','lse'), ('output','merged_rotated'),
                         ('output_lse','output_lse'), ('pre_inverse','pre_inverse_bf16'),
                         ('inverse_result','output'), ('final_lse','output_lse'), ('bf16','output')):
+        if merge_bf16_output and name == 'output':
+            continue  # BF16 ABI: the independent golden is pre_inverse_bf16.
         actual = buffers[name].cpu(); want = golden[field].reshape_as(actual)
         details[name] = error_metrics(actual, want)
         if not details[name]['passed']:
             raise RuntimeError('independent official v4 oracle mismatch ' + name + ': ' + str(details[name]))
-    if not torch.equal(buffers['pre_inverse'], buffers['output'].to(torch.bfloat16)):
+    if not merge_bf16_output and not torch.equal(buffers['pre_inverse'], buffers['output'].to(torch.bfloat16)):
         raise RuntimeError('pre-inverse BF16 operand differs from actual FP32 merge cast')
     dead = fixture['cpu']['slots'] < 0
     if bool(dead.any()) and (bool(buffers['partial'].cpu()[dead].view(torch.int32).ne(0).any()) or
@@ -258,6 +273,8 @@ def check_outputs(torch, fixture, buffers, golden, tasks, family):
         raise RuntimeError('official padded output/LSE not exactly initialized')
     if bool(dead.any()):
         for name in ('output','pre_inverse','inverse_result','bf16'):
+            if merge_bf16_output and name == 'output':
+                continue
             padded = buffers[name].cpu().reshape(fixture['tokens'],spec.heads,spec.dim)[dead]
             bits = torch.int32 if padded.dtype == torch.float32 else torch.int16
             if bool(padded.view(bits).ne(0).any()):
@@ -278,6 +295,7 @@ def run_case(torch, ops, case, device, cores):
     from .probe_striped_cache import _store_bits_equal
     family, mode = case['family'], case['dequant_mode']
     operator = case.get('operator', OPERATORS[family])
+    merge_bf16 = case.get('merge_bf16_output', False)
     fixture = make_fixture(torch, case['shape'])
     tensors = {name: value.to(device) for name, value in fixture['cpu'].items()}
     buffers = allocate(torch, fixture, device, cores, family)
@@ -286,9 +304,10 @@ def run_case(torch, ops, case, device, cores):
     golden = None if invalid else fixture_tasks_reference(fixture, tasks, mode)
     before = {name: value.clone() for name, value in tensors.items()}
     def execute():
-        launch(ops, family, tensors, fixture, buffers, cores, dequant_mode=mode, merge=not invalid, operator=operator)
+        launch(ops, family, tensors, fixture, buffers, cores, dequant_mode=mode, merge=not invalid,
+               operator=operator, optimization_mask=case.get('optimization_mask', 0), merge_bf16_output=merge_bf16)
     poison(torch, buffers); execute(); torch.npu.synchronize()
-    check = check_outputs(torch, fixture, buffers, golden, tasks, family)
+    check = check_outputs(torch, fixture, buffers, golden, tasks, family, merge_bf16_output=merge_bf16)
     if not all(_store_bits_equal(torch, before[name], value) for name, value in tensors.items()):
         raise RuntimeError('official reader mutated an input')
     if not invalid and CLUSTER[family] > 1:
@@ -317,7 +336,7 @@ def run_case(torch, ops, case, device, cores):
                 prepare(torch, ops, tensors, fixture, buffers); tasks = buffers['tasks'].cpu()
             golden = fixture_tasks_reference(fixture, tasks, mode)
             poison(torch, buffers); graph.replay(); torch.npu.synchronize()
-            check_outputs(torch, fixture, buffers, golden, tasks, family)
+            check_outputs(torch, fixture, buffers, golden, tasks, family, merge_bf16_output=merge_bf16)
             snapshot = mdl.snapshot(buffers)
             snapshot.update({name:buffers[name].clone()
                              for name in ('pre_inverse','inverse_result','final_lse','final_status')})
@@ -331,6 +350,7 @@ def run_case(torch, ops, case, device, cores):
         graph_report = {'capture': 'passed', 'replay': 'passed', 'same_addresses': True,
                         'final_copy_and_guard': 'passed', 'states': states}
     return {'case': case['shape'].name, 'family': family, 'operator': operator, 'prepare_operator': PREPARE,
+            'optimization_mask': case.get('optimization_mask', 0), 'merge_bf16_output': merge_bf16,
             'dequant_mode': mode, 'status': 'passed', 'all_tasks': tasks.shape[0],
             'check': check, 'graph': graph_report, 'timing': None}
 
@@ -441,6 +461,7 @@ def runtime_precision(config):
 
 
 def validate_evidence(report, config=None):
+    from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask
     operators = operators_for_config(config)
     required = {'status': 'passed', 'contract': CONTRACT, 'cache_format': CACHE_FORMAT,
                 'slot_bytes': 144, 'device_completion': 'passed', 'precision': 'passed',
@@ -449,6 +470,20 @@ def validate_evidence(report, config=None):
     bad = [k for k, v in required.items() if report.get(k) != v]
     if config is not None and report.get('runtime_precision') != runtime_precision(config):
         bad.append('runtime_precision')
+    if config is not None and report.get('attention_bundle') != {
+            'optimization_mask':cluster_optimization_mask(config),
+            'merge_bf16_output':config.get('experimental_merge_bf16_output',False),
+            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False)}:
+        bad.append('attention_bundle')
+    if config is not None and config.get('experimental_merge_bf16_output',False):
+        parity = report.get('merge_bf16_parity',{})
+        cases = parity.get('cases',[])
+        if (parity.get('status') != 'passed' or len(cases) != 12 or
+                {(row.get('dim'),row.get('splits')) for row in cases} !=
+                {(dim,splits) for dim in (64,128,256) for splits in (1,3,6,128)} or
+                any(row.get('native_copy_bit_parity') != 'passed' or row.get('graph_replay') != 'passed'
+                    for row in cases)):
+            bad.append('merge_bf16_parity')
     for field, path in (('acceptance_sha256', 'configs/acceptance_official_bf16.json'),
                         ('oracle_sha256', 'tools/official_reference.py'), ('probe_sha256', 'tools/probe_official_attention.py')):
         if report.get(field) != digest(ROOT / path):
@@ -464,6 +499,9 @@ def validate_evidence(report, config=None):
     rows, plan = report.get('cases', []), case_plan()
     if len(rows) != len(plan): return bad + ['complete_case_plan']
     for row, case in zip(rows, plan):
+        if config is not None and (row.get('optimization_mask') != cluster_optimization_mask(config)
+                or row.get('merge_bf16_output') != config.get('experimental_merge_bf16_output',False)):
+            bad.append(case['shape'].name + '.attention_bundle')
         if any(row.get(k) != v for k, v in {'case': case['shape'].name, 'family': case['family'],
                 'operator': operators[case['family']], 'prepare_operator':PREPARE,
                 'dequant_mode': case['dequant_mode'], 'status': 'passed'}.items()):
@@ -486,6 +524,10 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
     from . import probe_history_reuse as reuse
     from .official_reference import load_acceptance, ACCEPTANCE
     load_acceptance(); config_path = Path(config_path).resolve(); config = json.loads(config_path.read_text())
+    from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask, validate_attention_bundle
+    validate_attention_bundle(config)
+    mask = cluster_optimization_mask(config)
+    merge_bf16 = config.get('experimental_merge_bf16_output', False)
     operators = operators_for_config(config)
     if (config.get('experimental_official_math') is not True or config.get('experimental_aligned_math') is not True
             or config.get('experimental_bf16_attention') is not True):
@@ -498,19 +540,27 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
     from oscar_ascend.ops.loader import validate_build_artifacts, require_capabilities
     manifest = validate_build_artifacts(ROOT / 'build/ascendc/build_manifest.json')
     require_capabilities(set(operators.values()) | {WRITER, QUERY_COPY, PREPARE,
-        'merge_lse_out', 'copy_validate_current_out', 'status_guard'})
+        'merge_lse_bf16_out' if merge_bf16 else 'merge_lse_out', 'copy_validate_current_out', 'status_guard'})
     bindings, config_hash = source_binding(), digest(config_path)
+    merge_parity = None
+    if merge_bf16:
+        from .probe_merge_bf16 import probe as merge_probe
+        merge_parity = merge_probe()
     cores = reuse._core_count(torch, config); device = torch.device('npu:0')
     writer = writer_rotation_gate(torch, torch.ops.oscar_ascend_ops, device, cores)
     rows = []
     for case in case_plan():
-        case = {**case, 'operator': operators[case['family']]}
+        case = {**case, 'operator': operators[case['family']], 'optimization_mask':mask,
+                'merge_bf16_output':merge_bf16}
         row = run_case(torch, torch.ops.oscar_ascend_ops, case, device, cores); rows.append(row)
         print('OFFICIAL_PROBE ' + json.dumps({'case': row['case'], 'status': row['status']}), flush=True)
         gc.collect(); torch.npu.empty_cache()
     if bindings != source_binding() or digest(config_path) != config_hash:
         raise RuntimeError('official source/config changed during device gate')
     report = {'status': 'passed', 'contract': CONTRACT, 'cache_format': CACHE_FORMAT, 'slot_bytes': 144,
+        'merge_bf16_parity':merge_parity,
+        'attention_bundle':{'optimization_mask':mask, 'merge_bf16_output':merge_bf16,
+                            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False)},
         'runtime_precision': runtime_precision(config),
         'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': operators,
         'acceptance_sha256': digest(ACCEPTANCE), 'oracle_sha256': digest(ROOT / 'tools/official_reference.py'),

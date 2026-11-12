@@ -328,7 +328,7 @@ def test_online_forward_contains_no_host_request_loop_or_tensor_readback():
     (4, True, False, False), (16, True, True, False),
     (16, True, True, True)])
 @pytest.mark.parametrize("later_draft", [False, True])
-def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capacity, cube_cores, expected_splits, n, cluster_size, later_draft, fast_unpack, mixed_cv, striped_cache, _rotation_variant=None, _member_pipeline=False, _mdl_variant=None, _mdl_target=False, _c16_l1=False, _bf16_expected=None, _bf16_rv="valid", _aligned=False, _c16_tuned=None, _official=False):
+def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capacity, cube_cores, expected_splits, n, cluster_size, later_draft, fast_unpack, mixed_cv, striped_cache, _rotation_variant=None, _member_pipeline=False, _mdl_variant=None, _mdl_target=False, _c16_l1=False, _bf16_expected=None, _bf16_rv="valid", _aligned=False, _c16_tuned=None, _official=False, _bundle=None):
     """Host ABI exercise only: fake ops establish ordering, never accuracy."""
     if n == 8192 and (cluster_size != 16 or later_draft):
         pytest.skip("large FULL host route is needed once for C16")
@@ -568,6 +568,14 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         def attention_cv_official_finite_cluster4_out(self,*args):self._official_attention("attention_cv_official_finite_cluster4_out",True,args)
         def attention_cv_official_finite_cluster16_out(self,*args):self._official_attention("attention_cv_official_finite_cluster16_out",True,args)
 
+        def _perf_attention(self,name,args):
+            from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask
+            assert _bundle is not None and args[-1] == cluster_optimization_mask(_bundle)
+            self._official_attention(name,True,args[:-1])
+
+        def attention_cv_official_perf_cluster4_out(self,*args):self._perf_attention("attention_cv_official_perf_cluster4_out",args)
+        def attention_cv_official_perf_cluster16_out(self,*args):self._perf_attention("attention_cv_official_perf_cluster16_out",args)
+
         def copy_validate_current_out(self,values,lse,out,out_lse,status):
             assert _official and values.data_ptr()==w.query_rot_bf16.data_ptr()
             assert lse.data_ptr()==w.lse.data_ptr() and out_lse.data_ptr()==w.final_lse.data_ptr()
@@ -583,11 +591,20 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
             calls.append("aligned_store");args[10].zero_()
 
         def merge_lse_out(self, partial, lse, output, output_lse, status):
+            assert output.dtype == torch.float32 and output.data_ptr() == w.output.data_ptr()
             calls.append("merge")
             assert partial.shape == (n * h, 3 * expected_splits, d)
             output.copy_(partial[:, 0])
             output_lse.zero_()
             status.zero_()
+
+        def merge_lse_bf16_out(self, partial, lse, output, output_lse, status):
+            assert _bundle and _bundle['experimental_merge_bf16_output']
+            assert output.dtype == torch.bfloat16 and output.data_ptr() == w.query_input.data_ptr()
+            assert partial.dtype == lse.dtype == torch.float32
+            assert partial.shape == (n * h, 3 * expected_splits, d)
+            calls.append("merge")
+            output.copy_(partial[:,0]);output_lse.zero_();status.zero_()
 
         def rotate_clip_store_out(self, *args):
             calls.append("store")
@@ -635,6 +652,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_aligned_math"]=False
         selected["experimental_official_math"]=False
         selected["experimental_cluster_finite_fastpath"]=False
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
+        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS)})
         selected["experimental_c16_tuned"]=False
         provider=AscendRuntimeProvider(selected)
         assert provider.config==selected
@@ -650,6 +669,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_aligned_math"] = False
         selected["experimental_official_math"] = False
         selected["experimental_cluster_finite_fastpath"] = False
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
+        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS)})
         selected["experimental_c16_tuned"] = False
         assert selected["experimental_mdl_decode"] is True
         provider = AscendRuntimeProvider(selected)
@@ -663,6 +684,10 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_aligned_math"] = _aligned
         selected["experimental_official_math"] = _official
         selected["experimental_cluster_finite_fastpath"] = _official
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
+        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS)})
+        if _bundle is not None:
+            selected.update(_bundle)
         selected["experimental_c16_tuned"] = _aligned if _c16_tuned is None else _c16_tuned
         assert selected["experimental_bf16_attention"] is True
         provider = AscendRuntimeProvider(selected)

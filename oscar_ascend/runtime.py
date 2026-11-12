@@ -363,6 +363,11 @@ class AscendRuntimeProvider:
             raise OscarReadinessError("official math requires the aligned BF16 codec")
         if self.config.get("experimental_cluster_finite_fastpath",False) and not self.config.get("experimental_official_math",False):
             raise OscarReadinessError("cluster finite fastpath requires official BF16 math")
+        from .ops.cv_dispatch import validate_attention_bundle
+        try:
+            validate_attention_bundle(self.config)
+        except ValueError as error:
+            raise OscarReadinessError(str(error)) from error
         self._cache_format = ("striped_rotated_fp32_v3" if self.config.get("experimental_official_math",False) else "striped_fp32_v2" if self.config.get("experimental_aligned_math",False) else "striped_v1" if self.config.get("experimental_striped_cache", False)
                               else "canonical_v1")
         if self.config.get("experimental_decode_bundle", False) and self._cache_format not in ("striped_v1", "striped_fp32_v2", "striped_rotated_fp32_v3"):
@@ -447,6 +452,11 @@ class AscendRuntimeProvider:
         if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != expected:
             raise OscarReadinessError("visible NPU selection does not match the current target configuration")
         require_production_ops()
+        from .ops.cv_dispatch import cluster_optimization_mask, CLUSTER_PERF_CV_OPS
+        if cluster_optimization_mask(self.config):
+            require_capabilities(CLUSTER_PERF_CV_OPS)
+        if self.config.get("experimental_merge_bf16_output", False):
+            require_capabilities({"merge_lse_bf16_out"})
         if self.config.get("experimental_cluster_finite_fastpath", False):
             from .ops.cv_dispatch import CLUSTER_FINITE_CV_OPS
             require_capabilities(CLUSTER_FINITE_CV_OPS)

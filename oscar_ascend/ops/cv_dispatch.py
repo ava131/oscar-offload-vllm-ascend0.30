@@ -37,6 +37,51 @@ OFFICIAL_CV_MAP = {name: name.replace("_bf16_", "_official_") for name in BF16_C
 CLUSTER_FINITE_CV_MAP = {f"attention_cv_official_cluster{size}_out":
                        f"attention_cv_official_finite_cluster{size}_out" for size in (4, 16)}
 CLUSTER_FINITE_CV_OPS = frozenset(CLUSTER_FINITE_CV_MAP.values())
+CLUSTER_PERF_CV_MAP = {f"attention_cv_official_cluster{size}_out":
+                     f"attention_cv_official_perf_cluster{size}_out" for size in (4, 16)}
+CLUSTER_PERF_CV_OPS = frozenset(CLUSTER_PERF_CV_MAP.values())
+CLUSTER_PERF_FLAGS = {
+    "experimental_cluster_resident_stats": 1,
+    "experimental_cluster_cached_softmax_tiling": 2,
+    "experimental_cluster_query_batch": 4,
+    "experimental_cluster_publish_batch": 8,
+}
+OFFICIAL_FUSION_FLAGS = ("experimental_merge_bf16_output", "experimental_inverse_copy_elision")
+
+
+def cluster_optimization_mask(config):
+    """Immutable launch scalar shared by serving, startup summaries and probes."""
+    mask = 0
+    for flag, bit in CLUSTER_PERF_FLAGS.items():
+        value = config.get(flag, False)
+        if type(value) is not bool:
+            raise ValueError(f"{flag} must be an explicit boolean")
+        if value:
+            mask |= bit
+    return mask
+
+
+def validate_attention_bundle(config):
+    mask = cluster_optimization_mask(config)
+    if mask and not config.get("experimental_cluster_finite_fastpath", False):
+        raise ValueError("cluster optimizations require cluster finite fastpath")
+    for flag in OFFICIAL_FUSION_FLAGS:
+        value = config.get(flag, False)
+        if type(value) is not bool:
+            raise ValueError(f"{flag} must be an explicit boolean")
+        if value and not config.get("experimental_official_math", False):
+            raise ValueError(f"{flag} requires official BF16 math")
+
+
+def official_cv_operator(name, config):
+    """Preserve q4/q1 and existing shape eligibility; choose cluster implementation only."""
+    if cluster_optimization_mask(config):
+        return CLUSTER_PERF_CV_MAP.get(name, name)
+    if config.get("experimental_cluster_finite_fastpath", False):
+        return CLUSTER_FINITE_CV_MAP.get(name, name)
+    return name
+
+
 OFFICIAL_CV_OPS = frozenset(OFFICIAL_CV_MAP.values())
 CONTROL_C16_CV_OP = "attention_cv_aligned_cluster16_control_out"
 ALIGNED_CV_OPS = frozenset(ALIGNED_CV_MAP.values()) | {CONTROL_C16_CV_OP}
@@ -59,7 +104,7 @@ CLUSTER_CV_OPS = frozenset({CLUSTER4_CV_OP, FAST_CLUSTER4_CV_OP,
                             C16_L1_REUSE_CV_OP, BF16_C4_CV_OP, BF16_C16_CV_OP,
                             "attention_cv_aligned_cluster4_out", "attention_cv_aligned_cluster16_out",
                             "attention_cv_official_cluster4_out", "attention_cv_official_cluster16_out",
-                            CONTROL_C16_CV_OP}) | CLUSTER_FINITE_CV_OPS
+                            CONTROL_C16_CV_OP}) | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS
 FAST_CV_OPS = frozenset({FAST_CV_OP, FAST_Q1_CV_OP, FAST_CLUSTER4_CV_OP})
 MIXED_CV_OPS = frozenset({FAST_BALANCED_CV_OP, FAST_CLUSTER16_CV_OP})
 STRIPED_CV_OPS = frozenset({STRIPED_CV_OP, STRIPED_Q1_CV_OP,

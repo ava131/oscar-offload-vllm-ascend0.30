@@ -14,6 +14,9 @@ def test_install_and_probe_plans_select_the_same_bundle(variant, enabled, capsys
     assert observe_serve.main(["--variant", variant, "--plan"]) == 0
     probe = json.loads(capsys.readouterr().out)
     assert install["optimizations"] == probe["optimizations"] == {
+        "cluster_resident_stats": enabled, "cluster_cached_softmax_tiling": enabled,
+        "cluster_query_batch": enabled, "cluster_publish_batch": enabled,
+        "merge_bf16_output": enabled, "inverse_copy_elision": enabled,
         "cluster_finite_fastpath": enabled,
         "compact_all_later_mtp": enabled, "history_cluster4": enabled, "later_mtp_q1": enabled,
         "fast_unpack": enabled, "mixed_cv": enabled,

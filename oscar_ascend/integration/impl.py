@@ -256,10 +256,8 @@ class OscarAttentionImpl(AttentionImpl):
                               hybrid_l1_decode=self.provider.config.get("experimental_hybrid_l1_decode", False),
                               bf16_attention=self.provider.config.get("experimental_bf16_attention", False))
         if official_math:
-            from ..ops.cv_dispatch import OFFICIAL_CV_MAP, CLUSTER_FINITE_CV_MAP
-            cv_name = OFFICIAL_CV_MAP[cv_name]
-            if self.provider.config.get("experimental_cluster_finite_fastpath", False):
-                cv_name = CLUSTER_FINITE_CV_MAP.get(cv_name, cv_name)
+            from ..ops.cv_dispatch import OFFICIAL_CV_MAP, official_cv_operator
+            cv_name = official_cv_operator(OFFICIAL_CV_MAP[cv_name], self.provider.config)
         elif aligned_math:
             from ..ops.cv_dispatch import ALIGNED_CV_MAP
             cv_name = ALIGNED_CV_MAP[cv_name]
@@ -267,9 +265,10 @@ class OscarAttentionImpl(AttentionImpl):
                     and not self.provider.config.get("experimental_c16_tuned", False)):
                 cv_name = "attention_cv_aligned_cluster16_control_out"
         cv_name = storage_reader(state, cv_name)
-        from ..ops.cv_dispatch import HYBRID_L1_DECODE_CV_OP, BF16_CV_OPS, ALIGNED_CV_OPS, OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS
+        from ..ops.cv_dispatch import (HYBRID_L1_DECODE_CV_OP, BF16_CV_OPS, ALIGNED_CV_OPS,
+            OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS, CLUSTER_PERF_CV_OPS, cluster_optimization_mask)
         rotation_v = state.rotation_v
-        if cv_name in BF16_CV_OPS | ALIGNED_CV_OPS | OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS:
+        if cv_name in BF16_CV_OPS | ALIGNED_CV_OPS | OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS:
             rotation_v = getattr(state, "rotation_v_bf16", None)
             if rotation_v is None or rotation_v.dtype != torch.bfloat16:
                 raise OscarReadinessError("BF16 attention requires its preallocated natural BF16 V rotation")
@@ -306,7 +305,8 @@ class OscarAttentionImpl(AttentionImpl):
                 state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
                 state.snapshots.sink_tokens, state.snapshots.recent_tokens,
                 state.snapshots.speculative_tokens, source_splits, self.scale, *mode_args, g.cube_cores,
-                *request_attrs)
+                *request_attrs, *((cluster_optimization_mask(self.provider.config),)
+                                  if cv_name in CLUSTER_PERF_CV_OPS else ()))
         if native_current:
             active = attn_metadata.num_actual_tokens
             if type(active) is not int or not 0 < active <= n:
@@ -326,13 +326,19 @@ class OscarAttentionImpl(AttentionImpl):
                                       active, source_splits)
         with phase("merge", layer=layer.layer_name, tokens=n, splits=splits,
                    requests=attn_metadata.num_reqs, **timing_fields):
-            ops.merge_lse_out(
+            merged_bf16 = official_math and self.provider.config.get("experimental_merge_bf16_output", False)
+            merge_output = workspace.query_input[:n] if merged_bf16 else workspace.output[:n]
+            merge_op = ops.merge_lse_bf16_out if merged_bf16 else ops.merge_lse_out
+            merge_op(
                 partial.view(n * h, splits, d), partial_lse.view(n * h, splits),
-                workspace.output[:n].view(n * h, d), workspace.lse[:n].view(n * h),
+                merge_output.view(n * h, d), workspace.lse[:n].view(n * h),
                 workspace.merge_status[:n].view(n * h))
             if official_math:
-                from .official_math import finalize_output
-                finalize_output(ops,state,workspace.output[:n],workspace.lse[:n],output)
+                from .official_math import finalize_output, finalize_rounded_output
+                if merged_bf16:
+                    finalize_rounded_output(ops,state,merge_output,workspace.lse[:n],output)
+                else:
+                    finalize_output(ops,state,merge_output,workspace.lse[:n],output)
             else:
                 output.view(n, h, d).copy_(workspace.output[:n])
         # Read before write is essential for a chunk longer than the ring:

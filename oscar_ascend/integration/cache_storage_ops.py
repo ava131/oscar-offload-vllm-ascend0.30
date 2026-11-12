@@ -25,8 +25,8 @@ REQUEST_CLUSTER_READERS = frozenset({
 
 def storage_reader(state, original):
     if state.cache_format == "striped_rotated_fp32_v3":
-        from ..ops.cv_dispatch import OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS
-        if original not in OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS:
+        from ..ops.cv_dispatch import OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS, CLUSTER_PERF_CV_OPS
+        if original not in OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS:
             raise OscarReadinessError("rotated-window cache requires its official-domain reader")
         return original
     if state.cache_format == REQUEST_FORMAT:

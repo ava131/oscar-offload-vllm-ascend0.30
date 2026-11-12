@@ -8,6 +8,12 @@ OSCAR scheduling override. No native default is guessed here.
 """
 
 FEATURE_FLAGS = {
+    "cluster_resident_stats": "experimental_cluster_resident_stats",
+    "cluster_cached_softmax_tiling": "experimental_cluster_cached_softmax_tiling",
+    "cluster_query_batch": "experimental_cluster_query_batch",
+    "cluster_publish_batch": "experimental_cluster_publish_batch",
+    "merge_bf16_output": "experimental_merge_bf16_output",
+    "inverse_copy_elision": "experimental_inverse_copy_elision",
     "cluster_finite_fastpath": "experimental_cluster_finite_fastpath",
     "compact_all_later_mtp": "experimental_compact_all_later_mtp",
     "official_math": "experimental_official_math",
@@ -174,6 +180,8 @@ def variant_config(config: dict, variant: str | None) -> dict:
         raise ValueError("official math requires the aligned BF16 codec")
     if selected.get("experimental_cluster_finite_fastpath", False) and not selected.get("experimental_official_math", False):
         raise ValueError("cluster finite fastpath requires official BF16 math")
+    from oscar_ascend.ops.cv_dispatch import validate_attention_bundle
+    validate_attention_bundle(selected)
     if selected.get("experimental_c16_tuned", False) and not selected.get("experimental_aligned_math", False):
         raise ValueError("timer-directed C16 requires aligned BF16 attention")
     if selected.get("experimental_bf16_attention", False) and not (
@@ -228,11 +236,19 @@ def variant_features(config: dict) -> dict:
 
 def runtime_feature_summary(config: dict, variant: str | None) -> dict:
     """One compact startup line shows the actual effective feature selection."""
+    from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask, official_cv_operator
+    cluster_mask = cluster_optimization_mask(config)
     return {"variant":variant,"optimizations":variant_features(config),
+            "cluster_optimization_mask": cluster_mask,
+            **({"cluster_operators": [official_cv_operator(f"attention_cv_official_cluster{size}_out", config)
+                                      for size in (4, 16)]}
+               if config.get("experimental_official_math", False) else {}),
+            "merge_operator": "merge_lse_bf16_out" if config.get("experimental_merge_bf16_output", False) else "merge_lse_out",
+            "bf16_inverse_input_copy_elision": config.get("experimental_inverse_copy_elision", False),
             **({"cluster_finite_operators": ["attention_cv_official_finite_cluster4_out",
                                              "attention_cv_official_finite_cluster16_out"]}
-               if config.get("experimental_cluster_finite_fastpath", False) else {}),
-            **({"aligned_c16_operator": ("attention_cv_official_finite_cluster16_out" if config.get("experimental_cluster_finite_fastpath",False) else "attention_cv_official_cluster16_out" if config.get("experimental_official_math",False) else "attention_cv_aligned_cluster16_out"
+               if config.get("experimental_cluster_finite_fastpath", False) and not cluster_mask else {}),
+            **({"aligned_c16_operator": (official_cv_operator("attention_cv_official_cluster16_out", config) if config.get("experimental_official_math",False) else "attention_cv_aligned_cluster16_out"
                                         if config.get("experimental_c16_tuned", False)
                                         else "attention_cv_aligned_cluster16_control_out")}
                if config.get("experimental_aligned_math", False) else {}),

@@ -44,7 +44,8 @@ def math_contract(target):
 
 def selected_operators(target):
     if official_enabled(target):
-        return {family: name.replace("_aligned_", "_official_") for family, name in ALIGNED_OPERATORS.items()}
+        from .probe_official_attention import operators_for_config
+        return operators_for_config(target.get('attention_bundle',target))
     return ALIGNED_OPERATORS if target.get("experimental_aligned_math", target.get("aligned_math", False)) else BF16_OPERATORS
 
 
@@ -70,6 +71,9 @@ def precision_fields(target):
         fields.update(aligned_math=True, cache_format="striped_fp32_v2")
     if official_enabled(target):
         fields.update(official_math=True, cache_format="striped_rotated_fp32_v3")
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
+        fields['attention_bundle'] = {flag:target.get(flag,False) for flag in
+            (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS,'experimental_cluster_finite_fastpath')}
     return fields
 
 
@@ -564,6 +568,7 @@ def probe(config_path, acceptance_path):
     manifest=validate_build_artifacts(manifest_path)
     require_capabilities(STRIPED_CV_OPS|{"copy_validate_current_out",selected_prepare(target),
         "rotate_out","merge_lse_out","status_guard",selected_writer(target)}|
+        ({'merge_lse_bf16_out'} if target.get('experimental_merge_bf16_output',False) else set())|
         (set(selected_operators(target).values()) | ({'copy_validate_bf16_query_out'} if target.get('experimental_aligned_math',False) else set())
          if target.get("experimental_bf16_attention",False) else set()),manifest_path)
     cores=reuse._core_count(torch,target);device=torch.device("npu:0")
