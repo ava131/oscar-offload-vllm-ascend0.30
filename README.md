@@ -312,16 +312,25 @@ host-only crash context.
 The candidate enables `experimental_compact_all_later_mtp`: eligible later eager
 MTP calls trim padding while retaining original CV split geometry. To compare
 the old policy, generate a candidate config, set this field false, and launch
-that config without `--variant` (which reapplies the preset).
+that config using `python3 -m tools.target_cli --config /path/to/effective-target.json`
+without `--variant` (which reapplies the preset). The installer itself defaults
+to candidate, so omitting its variant argument does not preserve overrides.
 This compaction policy does not change CANN kernels or numerical contracts.
 Hardware speed and model accuracy for the new compaction policy are unverified.
 
 The candidate also enables `experimental_cluster_finite_fastpath`, selecting
 separate C4/C16 kernels that batch eligible finite checks while retaining the
 original exceptional-value checks. The original kernels remain available by
-setting this flag false in a generated config and launching without `--variant`.
+setting this flag false in a generated config and launching through `target_cli`
+without `--variant`. Disable dependent cluster performance flags as well.
 See [BS4/BS8 bottleneck analysis](docs/profile_bottleneck_20261112.md) for the
 evidence and validation limits; the speed benefit is not yet measured on NPU.
+
+The combined attention bundle adds resident softmax statistics, cached SDK
+tiling, batched query staging/publication, merge-to-BF16 fusion and qualified
+current-only BF16-copy elimination. The candidate enables the bundle; each
+feature has an independent control. See [combined attention bundle](docs/attention_bundle_20261112.md)
+for configuration fields, rollback commands and validation boundaries.
 
 Standalone MTP analyzer accepts baseline vLLM service logs and OSCAR statistics journals.
 Run `python3 -m tools.analyze_mtp --help` for supported inputs; no service is started.
