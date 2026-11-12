@@ -128,29 +128,142 @@ bash scripts/validate_vm.sh
 Prefix caching reads `configs/target.json` (`enable_prefix_caching: true`).
 No memcache installation, offload connector or host/file cache configuration is required.
 
+### Method 1: repository-managed profiling (OSCAR and native)
+
+Use `codex/oscar-perf-profile`, from the repository root in the prepared
+Python/CANN environment. Stop any existing service first. Remove
+`profiler_config` from the selected configuration, or set it to `null`: do not
+run this profiler together with native HTTP profiling or `--diagnose-trap`.
+The script prepares and starts its own service; no separate `install_serve.sh`
+launch is needed. Use fresh log-directory names for every trial.
+
+Terminal 1, OSCAR:
+
 ```bash
-bash scripts/install_serve.sh --variant candidate
-bash scripts/profile_serve.sh --variant candidate
-# Native comparison:
-bash scripts/profile_serve.sh --native
-# In another terminal run your existing ais_bench command, then:
-bash scripts/profile_serve.sh --finish /path/to/profile-run
+bash scripts/profile_serve.sh --variant candidate --log-dir logs/profile-oscar-new
+```
+
+After `READY`, terminal 2 (configure AISBench to use the printed service port
+and served model):
+
+```bash
+ais_bench --models vllm_api_stream_chat --datasets longbenchv2_gen --debug
+# After AISBench completes:
+bash scripts/profile_serve.sh --finish logs/profile-oscar-new
+```
+
+Wait for terminal 1 to finish request draining, profiler finalization, service
+shutdown, device release and analysis. Then repeat sequentially for native:
+
+```bash
+# Terminal 1:
+bash scripts/profile_serve.sh --native --log-dir logs/profile-native-new
+# Terminal 2, after READY:
+ais_bench --models vllm_api_stream_chat --datasets longbenchv2_gen --debug
+bash scripts/profile_serve.sh --finish logs/profile-native-new
 ```
 
 Profiling defaults to the external accuracy workload; `--scene accuracy` remains
 compatible. APC stays enabled as configured; observed hits are reported.
+Both commands accept `--config /path/to/config.json`; model, devices, port, MTP,
+token budget and prefix caching follow that config or explicit overrides.
+`--variant baseline` is historical OSCAR, **not native vLLM**: use `--native`.
+APC means this is not a guaranteed cold-cache/pure-prefill test. Default quick
+analysis processes rank 0 without traces; `--report-mode full` processes all
+ranks and traces and takes longer. `--decode-steps` defaults to 30.
+
+### Method 2: native vLLM HTTP-controlled profiling (OSCAR and native)
+
+This method also works on `codex/oscar-bf16-attention`. Its existing captures
+can be analyzed with the tools on `codex/oscar-perf-profile` without recollection.
+Add the following **top-level field** to the selected JSON config, inserting
+a comma between adjacent fields as needed:
+
+```json
+"profiler_config": {
+  "profiler": "torch",
+  "torch_profiler_dir": "./vllm_profile_oscar",
+  "torch_profiler_with_stack": false
+}
+```
+
+The JSON field uses an underscore (`profiler_config`), while the vLLM CLI flag
+uses a hyphen (`--profiler-config`). Nested keys start with **torch**, not
+`touch`. Use separate output directories for each service and trial. Relative
+paths use the service working directory; absolute paths avoid ambiguity.
+
+Launch OSCAR:
+
+```bash
+bash scripts/install_serve.sh --variant candidate --config configs/target.json
+```
+
+The launcher forwards the JSON field; it does **not** accept `--profiler-config`
+directly as a shell argument. Inspect the generated argv without starting NPU work:
+
+```bash
+python3 -m tools.target_cli --config configs/target.json --print-command
+```
+
+For native vLLM, stop OSCAR and make a separate copy of the same config with
+`torch_profiler_dir` set to `./vllm_profile_native`. In the already prepared
+environment, start native computation with:
+
+```bash
+python3 -m tools.target_cli --native --config /path/to/native-profile.json
+```
+
+This command does not install dependencies or compile OSCAR. If using your own
+direct `vllm serve` command instead, retain the same model/serving arguments
+and append this flag:
+
+```bash
+--profiler-config '{"profiler":"torch","torch_profiler_dir":"./vllm_profile_native","torch_profiler_with_stack":false}'
+```
+
+For **each** service, wait for readiness, then in another terminal:
+
+```bash
+# Replace 9090 with the actual port printed by the service.
+PROFILE_URL=http://127.0.0.1:9090
+curl --fail-with-body -X POST "$PROFILE_URL/start_profile"
+ais_bench --models vllm_api_stream_chat --datasets longbenchv2_gen --debug
+curl --fail-with-body -X POST "$PROFILE_URL/stop_profile"
+```
+
+Wait for stop/export to complete. Endpoints are **POST `/start_profile` and
+`/stop_profile`, without `/v1`**. Do not use `profile_serve.sh --finish` for this
+method. Long recording intervals generate large captures and slow exports.
+Profiling itself adds overhead; these timings are not unprofiled benchmarks.
+
+### Analyze managed captures
+
 Raw captures survive analysis failures. Reuse them without another service run:
 
 ```bash
-python3 -m tools.profile_report /path/to/run --analyze --rank 0 --skip-trace
-python3 -m tools.profile_report /path/to/oscar-run --compare-baseline /path/to/native-run --rank 0 --window decode --skip-trace --top 3
-python3 -m tools.analyze_mtp --help
-python3 -m tools.analyze_cache_reuse --help
+# Fast reports from existing exports:
+python3 -m tools.profile_report logs/profile-oscar-new --rank 0 --skip-trace --top 5
+python3 -m tools.profile_report logs/profile-native-new --rank 0 --skip-trace --top 5
+# Recover SDK exports if necessary, after service cleanup:
+python3 -m tools.profile_report logs/profile-oscar-new --analyze --rank 0 --skip-trace --analysis-timeout 1800
+python3 -m tools.profile_report logs/profile-native-new --analyze --rank 0 --skip-trace --analysis-timeout 1800
+# Compare already exported decode windows:
+python3 -m tools.profile_report logs/profile-oscar-new --compare-baseline logs/profile-native-new --rank 0 --window decode --skip-trace --top 3
 ```
 
-The comparison retains full evidence in `profile-comparison.json`; terminal
-output is bounded. Trace attribution is optional; missing or ambiguous matches
-remain unknown. Pipeline counters are overlapping measurements, not wall time.
+Use `--window early` or `--window all` for other comparison windows; early
+windows may contain mixed prefill/decode. Window selection does not establish
+equal request shapes. `--skip-trace` avoids expensive trace parsing; omit it
+to attempt target/draft correlation from available traces. Focus a report with
+`--section kernels`, `--section stages` or `--section host`.
+
+Full evidence is written to `profile-report.json` or `profile-comparison.json`
+in the input/candidate directory (its parent when passing managed `profiles`).
+Terminal output is bounded. Paste the text between `OSCAR_PROFILE_SUMMARY_BEGIN`
+and `OSCAR_PROFILE_SUMMARY_END`, or `OSCAR_PROFILE_COMPARISON_BEGIN` and
+`OSCAR_PROFILE_COMPARISON_END`; no file transfer is required.
+Missing or ambiguous matches remain unknown. Pipeline counters overlap and are
+not wall time; do not sum rank costs into end-to-end latency.
 MTP analysis is offline only. `OSCAR_FLIGHT_LOG_DIR` enables optional bounded
 host-only crash context.
 
@@ -172,7 +285,7 @@ Use either vLLM SpecDecoding log lines or the recorded statistics journal.
 Acceptance is accepted/drafted tokens; mean acceptance length includes the
 non-draft token. Missing intervals remain missing, not zero acceptance.
 
-### Existing native vLLM profiler captures
+### Analyze HTTP-controlled captures
 
 Captures collected with `--profiler-config` and `torch_profiler_dir` can be
 read directly, without rerunning the benchmark:
@@ -181,6 +294,10 @@ read directly, without rerunning the benchmark:
 python3 -m tools.profile_report ./vllm_profile --skip-trace --top 5
 # If kernel_details.csv has not been exported, stop/finalize profiling first:
 python3 -m tools.profile_report ./vllm_profile --analyze --skip-trace --analysis-timeout 1800
+# Export each side separately before comparing HTTP-controlled runs:
+python3 -m tools.profile_report ./vllm_profile_oscar --analyze --skip-trace --analysis-timeout 1800
+python3 -m tools.profile_report ./vllm_profile_native --analyze --skip-trace --analysis-timeout 1800
+python3 -m tools.profile_report ./vllm_profile_oscar --compare-baseline ./vllm_profile_native --rank 0 --skip-trace --top 3
 # Compare existing captures (rank must be recorded in profiler_info_<rank>.json):
 python3 -m tools.profile_report logs/profile-oscar-new --compare-baseline ./vllm_profile --rank 0 --skip-trace --top 3
 ```
@@ -189,11 +306,36 @@ The parent profiler directory, a single `*_ascend_pt` capture, or its
 `ASCEND_PROFILER_OUTPUT` directory are accepted. Analysis requires the target
 machine's torch_npu SDK; reading exported CSVs does not. Raw data is preserved,
 exports are reused when complete, and analysis has a timeout per capture.
+`--compare-baseline` cannot be combined with `--analyze`; export each side first.
 Each session/device is reported separately. Rank is never inferred from a PID
 or physical device ID; omit `--rank` if rank metadata is absent.
 
-Native captures lack OSCAR workload, cache, MTP, step-shape and host-scope
-metadata. They are labeled `native`/`PARTIAL`, even when `--window decode` is
+HTTP-controlled captures lack OSCAR workload, cache, MTP, step-shape and host-scope
+metadata. They are labeled `native`/`PARTIAL` even for OSCAR computation: this
+label identifies the capture format, not the model implementation. This remains
+true when `--window decode` is
 requested for comparison. Operator counts and timing distributions are usable,
 but whole-capture totals are not a matched decode comparison or an end-to-end
 speedup. No automatic family deltas are computed for native intervals.
+
+### Troubleshooting
+
+- **404 from start_profile:** use the actual service port and `/start_profile`,
+  not `/v1/start_profile`. Check that printed argv includes `--profiler-config`
+  and restart the service after editing its config. An ordinary launch without
+  profiling does not register that route.
+- **Unexpected keyword argument:** use `torch_profiler_dir` and
+  `torch_profiler_with_stack`, not `touch_*`; keep `profiler_config` top-level.
+- **Rank unknown:** omit `--rank` for a standalone report if rank metadata is
+  absent. Rank-filtered comparison requires verified rank metadata.
+- **Analysis timeout:** retain raw captures, stop/finalize profiling, and rerun
+  analysis with a larger `--analysis-timeout`. Start with `--skip-trace` and a
+  single verified rank. Managed recovery requires recorded service cleanup and
+  device-memory release; do not modify records to bypass that check.
+- **Missing PMU/stage/shape data:** `PARTIAL` means incomplete evidence, not
+  zero cost. Analysis cannot reconstruct counters that were never captured.
+
+The standalone MTP commands above analyze vLLM service logs or OSCAR statistics
+journals, not profiler kernel CSVs. Preserve each service log for acceptance-rate
+comparisons. For cache-reuse inputs, run `python3 -m tools.analyze_cache_reuse --help`
+and see [serving statistics](docs/serving_statistics.md).
