@@ -4,6 +4,7 @@ Real SDK CPU pairs separately check bytes, finite/error domain and guards.
 These tests protect the exact edit boundary, ABI, reversible routing and build.
 """
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,19 @@ from oscar_ascend.ops.cv_dispatch import CLUSTER_FINITE_CV_MAP, CLUSTER_FINITE_C
 from oscar_ascend.integration.cache_storage_ops import storage_reader
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_all_exported_capabilities_match_manifest_and_python_contract():
+    from oscar_ascend.ops.contracts import SOURCE_CAPABILITIES
+    binding = (ROOT / 'csrc/torch_bindings.cpp').read_text()
+    body = binding.split('m.def("capabilities",', 1)[1].split('};});', 1)[0]
+    exported = re.findall(r'"([a-z0-9_]+)"', body)
+    cmake = (ROOT / 'csrc/CMakeLists.txt').read_text().replace('\\"', '"')
+    manifest = re.search(r'"source_capabilities":\s*\[([^]]+)\]', cmake).group(1)
+    declared = re.findall(r'"([a-z0-9_]+)"', manifest)
+    assert len(exported) == len(set(exported))
+    assert len(declared) == len(set(declared))
+    assert set(exported) == set(declared) == SOURCE_CAPABILITIES
 
 
 @pytest.mark.parametrize('size', [4, 16])

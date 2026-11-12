@@ -188,6 +188,17 @@ def test_changed_source_fails_before_backend_import_or_preload(native_loader):
     assert fixture.events == []
 
 
+def test_capability_mismatch_names_missing_and_extra_symbols(native_loader):
+    fixture = native_loader
+    missing = 'attention_cv_official_finite_cluster4_out'
+    fixture.module.capabilities = lambda: sorted((SOURCE_CAPABILITIES - {missing}) | {'unexpected_op'})
+    with pytest.raises(loader.OperatorUnavailable) as exc:
+        loader.load_extension(fixture.manifest)
+    assert f"missing_in_extension=['{missing}']" in str(exc.value)
+    assert "extra_in_extension=['unexpected_op']" in str(exc.value)
+    assert loader._loaded is None
+
+
 def test_second_build_in_same_process_cannot_replace_loaded_device_code(native_loader):
     fixture = native_loader
     loader.load_extension(fixture.manifest)

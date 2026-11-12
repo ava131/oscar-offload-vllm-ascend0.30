@@ -130,8 +130,13 @@ def load_extension(manifest_path=None):
     spec.loader.exec_module(module)
     if module.abi_version() != ABI_VERSION:
         raise OperatorUnavailable("Loaded extension ABI differs from manifest")
-    if set(module.capabilities()) != set(manifest["source_capabilities"]):
-        raise OperatorUnavailable("Extension capabilities differ from build manifest")
+    exported = set(module.capabilities())
+    declared = set(manifest["source_capabilities"])
+    if exported != declared:
+        raise OperatorUnavailable(
+            "Extension capabilities differ from build manifest: "
+            f"missing_in_extension={sorted(declared - exported)}, "
+            f"extra_in_extension={sorted(exported - declared)}; rebuild the extension")
     from .meta import register_meta
     register_meta()
     sys.modules["_oscar_ascend_ops"] = module

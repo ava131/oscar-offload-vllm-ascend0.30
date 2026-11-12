@@ -28875,3 +28875,14 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 **根因边界**：#173的旋转往返反例只证明局部有限精度差异，不能证明模型收益；本次反馈不支持继续以它作为默认改动的交付依据。没有逐层激活、设备相位或同轮对照，不将单轮分数与耗时全部归因到某个算子，也不以RPS差异解释结果。后续代码审计与合成协议反例必须单列本地证据，不写成本条已确认的现场根因。
 
 **回归检查**：撤下验证固定current-only完整源码身份、candidate配置与614c快照一致、旧配置残留不能重新启用退役policy；保留原q4/q1/C4/C16源码与原路由门。具体主机结果见本轮withdrawal_validation.json；不将恢复源码或主机通过写成新的NPU/质量/性能验收。
+
+
+## [175] 真机条目（2026-11-12）· finite C4/C16 扩展能力漏登记导致直启失败
+
+**现场事实**：用户回传09:15:44、PID707377，target_cli → require_runtime → assert_ready → require_production_ops → load_extension，最终报 `OperatorUnavailable: Extension capabilities differ from build manifest`。前置有 `LD_PRELOAD detected` 警告；无证据将警告当作本次根因。未进入服务或算子执行。
+
+**源码确定根因（同族#153）**：性能分支fc85df4新增的 `attention_cv_official_finite_cluster4_out` / `attention_cv_official_finite_cluster16_out` 已登记CMake清单、Python合同、schema和meta，却漏登 `csrc/torch_bindings.cpp` 的pybind `capabilities()`。即使重新编译，扩展仍少报这两个能力，严格集合检查必然拒绝。先前局部源码/CPU/CANN通过不覆盖完整扩展自报表；既有完整能力对拍测试未包含于该次精选套件，这是交付验证遗漏。
+
+**修复**：补齐C++自报表；loader保持集合严格相等，错误追加missing/extra符号差集。新增候选完整表对拍及loader错误消息回归，并执行原有op_contracts/meta/build-reuse回归。不关闭校验，不归因为用户环境，不修改CANN核、精度或调度。绑定源码改变会使构建签名失效，同一直启命令重新编译；无需清缓存或重新采集profiling。
+
+**验收边界**：51项本地测试及4项subtests通过。未连接真机；修复后现场启动、NPU执行与性能仍待实际运行确认。
