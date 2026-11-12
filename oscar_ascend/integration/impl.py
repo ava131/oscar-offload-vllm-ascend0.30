@@ -256,8 +256,10 @@ class OscarAttentionImpl(AttentionImpl):
                               hybrid_l1_decode=self.provider.config.get("experimental_hybrid_l1_decode", False),
                               bf16_attention=self.provider.config.get("experimental_bf16_attention", False))
         if official_math:
-            from ..ops.cv_dispatch import OFFICIAL_CV_MAP
+            from ..ops.cv_dispatch import OFFICIAL_CV_MAP, CLUSTER_FINITE_CV_MAP
             cv_name = OFFICIAL_CV_MAP[cv_name]
+            if self.provider.config.get("experimental_cluster_finite_fastpath", False):
+                cv_name = CLUSTER_FINITE_CV_MAP.get(cv_name, cv_name)
         elif aligned_math:
             from ..ops.cv_dispatch import ALIGNED_CV_MAP
             cv_name = ALIGNED_CV_MAP[cv_name]
@@ -265,9 +267,9 @@ class OscarAttentionImpl(AttentionImpl):
                     and not self.provider.config.get("experimental_c16_tuned", False)):
                 cv_name = "attention_cv_aligned_cluster16_control_out"
         cv_name = storage_reader(state, cv_name)
-        from ..ops.cv_dispatch import HYBRID_L1_DECODE_CV_OP, BF16_CV_OPS, ALIGNED_CV_OPS, OFFICIAL_CV_OPS
+        from ..ops.cv_dispatch import HYBRID_L1_DECODE_CV_OP, BF16_CV_OPS, ALIGNED_CV_OPS, OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS
         rotation_v = state.rotation_v
-        if cv_name in BF16_CV_OPS | ALIGNED_CV_OPS | OFFICIAL_CV_OPS:
+        if cv_name in BF16_CV_OPS | ALIGNED_CV_OPS | OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS:
             rotation_v = getattr(state, "rotation_v_bf16", None)
             if rotation_v is None or rotation_v.dtype != torch.bfloat16:
                 raise OscarReadinessError("BF16 attention requires its preallocated natural BF16 V rotation")

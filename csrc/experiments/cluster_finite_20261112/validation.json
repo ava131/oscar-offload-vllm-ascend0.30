@@ -1,0 +1,473 @@
+{
+  "date": "2026-11-12",
+  "scope": "local functional checks only; unchanged kernels versus isolated finite-check candidates",
+  "NPU": "not_run",
+  "model_accuracy": "not_run",
+  "performance": "not_run",
+  "target_CANN_version_qualification": "not_run",
+  "host_regressions": {
+    "status": "passed",
+    "count": 130,
+    "command": "python -m pytest -q tests/test_cluster_finite_attention.py tests/test_official_attention_generation.py tests/test_universal_bf16_regression_protection.py tests/test_serving_variants.py tests/test_official_finite_transform.py tests/test_official_softmax_visibility_transform.py tests/test_probe_official_attention.py tests/test_official_runtime.py tests/test_official_lifecycle_probes.py"
+  },
+  "generator_check": "passed",
+  "legacy_runtime_suite": {
+    "status": "passed",
+    "passed": 77,
+    "skipped": 8,
+    "skip_reason": "duplicate large FULL host-route combinations; C16 is exercised separately",
+    "command": "python -m pytest -q tests/test_runtime.py tests/test_official_runtime.py"
+  },
+  "independent_review": {
+    "scope": "local source review, CANN compilation, host binding syntax and CPU-debug helper validation",
+    "NPU": "not_run",
+    "performance": "not_run",
+    "cann_root": "/home/luxinliang/Ascend/cann-9.3.0",
+    "soc": "ascend910b4",
+    "candidate_device_build": "passed",
+    "device_library": "/tmp/oscar-cluster-finite-review/device/lib/liboscar_cluster_finite_review.so",
+    "device_library_sha256": "336aa2b4aaada73644bcfc47cfe6cb6f09bd0debb5752061d7659a7a2f2d2299",
+    "cluster4_source_sha256": "edc9e4d223d5c03853aba8d4c48e4a586b39318726e86dea10c89e43c7afbdab",
+    "cluster16_source_sha256": "b7cc7e2ec995362ce65cfef6f2ca500f8e33b35523eef50df645f5290eef71ba",
+    "finite_helper_sha256": "776e507213aba7e7089dcc5c4706944859f4916929e9ad1688a22b90d1abd695",
+    "host_binding_syntax": "passed_C++20_local_torch_headers",
+    "environment_adjustments": {
+      "device_CPLUS_INCLUDE_PATH": "/usr/include/c++/13:/usr/include/x86_64-linux-gnu/c++/13:/usr/include/c++/13/backward",
+      "CPU_CMAKE_CXX_FLAGS": "-idirafter /home/luxinliang/Ascend/cann-9.3.0/x86_64-linux/asc/include"
+    },
+    "helper_CPU_debug": {
+      "status": "passed",
+      "cases": 1507,
+      "engine": "official_CANN_CPU_debug",
+      "score_bytes": "unchanged",
+      "guards": "passed",
+      "performance": "not_run",
+      "NPU": "not_run"
+    },
+    "helper_prior_attempt": "aggregate_process_timeout_180s_no_numerical_failure_seen",
+    "helper_current_aggregate_deadline_s": 600,
+    "tracked_source_edits_by_reviewer": false,
+    "review_blocking_findings": []
+  },
+  "paired_CPU_debug": {
+    "status": "passed",
+    "count": 8,
+    "cases": [
+      {
+        "case": "c4:0",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "official_expected_lse.bin",
+          "official_expected_output.bin",
+          "official_expected_output_lse.bin",
+          "official_expected_partial.bin",
+          "official_final_output.bin",
+          "output.bin",
+          "output_lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": true,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0.00055027,
+            "lse_max_abs": 9.53674e-07,
+            "output_max_abs": 0.000324726,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": true,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0.00055027,
+            "lse_max_abs": 9.53674e-07,
+            "output_max_abs": 0.000324726,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          }
+        }
+      },
+      {
+        "case": "c4:0:full",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "official_expected_lse.bin",
+          "official_expected_output.bin",
+          "official_expected_output_lse.bin",
+          "official_expected_partial.bin",
+          "official_final_output.bin",
+          "output.bin",
+          "output_lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": true,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0.000387641,
+            "lse_max_abs": 9.53674e-07,
+            "output_max_abs": 9.88469e-05,
+            "eligible_clusters": 8,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 32,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 2028
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": true,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0.000387641,
+            "lse_max_abs": 9.53674e-07,
+            "output_max_abs": 9.88469e-05,
+            "eligible_clusters": 8,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 32,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 2028
+          }
+        }
+      },
+      {
+        "case": "c16:0:full",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "official_expected_lse.bin",
+          "official_expected_output.bin",
+          "official_expected_output_lse.bin",
+          "official_expected_partial.bin",
+          "official_final_output.bin",
+          "output.bin",
+          "output_lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c16",
+            "oracle": true,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0.000178218,
+            "lse_max_abs": 9.53674e-07,
+            "output_max_abs": 6.86981e-05,
+            "eligible_clusters": 1,
+            "independent_tail_leaders": 1,
+            "dequant_mode": 0,
+            "members": 16,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 1014
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c16",
+            "oracle": true,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0.000178218,
+            "lse_max_abs": 9.53674e-07,
+            "output_max_abs": 6.86981e-05,
+            "eligible_clusters": 1,
+            "independent_tail_leaders": 1,
+            "dequant_mode": 0,
+            "members": 16,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 1014
+          }
+        }
+      },
+      {
+        "case": "c4:0:key",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          }
+        }
+      },
+      {
+        "case": "c4:0:value",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 0,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          }
+        }
+      },
+      {
+        "case": "c16:0:both",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c16",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 1,
+            "independent_tail_leaders": 1,
+            "dequant_mode": 0,
+            "members": 16,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 1014
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c16",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 1,
+            "independent_tail_leaders": 1,
+            "dequant_mode": 0,
+            "members": 16,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 1014
+          }
+        }
+      },
+      {
+        "case": "c4:1:metadata",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 1,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c4",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 2,
+            "independent_tail_leaders": 2,
+            "dequant_mode": 1,
+            "members": 8,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 516
+          }
+        }
+      },
+      {
+        "case": "c16:1:metadata",
+        "status": "passed",
+        "byte_equal": [
+          "cluster_stats.bin",
+          "lse.bin",
+          "partial.bin",
+          "rv_bf16.bin",
+          "status.bin",
+          "tasks.bin"
+        ],
+        "kernel_receipts": {
+          "old": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c16",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 1,
+            "independent_tail_leaders": 1,
+            "dequant_mode": 1,
+            "members": 16,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 1014
+          },
+          "candidate": {
+            "backend": "ascendc_cpu_debug",
+            "status": "passed",
+            "mode": "c16",
+            "oracle": false,
+            "includes_bf16_rv": false,
+            "partial_max_abs": 0,
+            "lse_max_abs": 0,
+            "output_max_abs": 0,
+            "eligible_clusters": 1,
+            "independent_tail_leaders": 1,
+            "dequant_mode": 1,
+            "members": 16,
+            "gm_guards": true,
+            "inputs_immutable": true,
+            "task_count": 1014
+          }
+        }
+      }
+    ]
+  },
+  "setup_attempts": [
+    "Initial two-core run stopped after passing c4:0 pair to increase CPU-debug parallelism; incomplete c16 attempt not counted.",
+    "Extra current-key fixture initially expected downstream NaN errors in the non-loading AIV; unchanged old kernel contradicted that assumption. Corrected independent guarantee to load-owner error2 plus unaffected-source checks, retaining complete status/output byte comparison. Failed setup attempt not counted.",
+    "After c4:0:full and c16:0:full completed, remaining duplicate full-mode1 work was stopped; mode1 is covered by metadata cases in the separate completed run."
+  ],
+  "limitations": [
+    "CANN9.3 local CPU-debug/compile do not qualify another CANN version.",
+    "No NPU completion, graph replay, end-to-end accuracy or throughput result is inferred.",
+    "CPU-debug elapsed times are excluded; they are not device performance measurements."
+  ]
+}

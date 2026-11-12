@@ -15,8 +15,8 @@ from oscar_ascend.runtime import GraphWorkspace, WorkspaceGeometry
 @pytest.mark.parametrize('n,later,name',[
     (8,False,'attention_cv_official_decode_out'),
     (8,True,'attention_cv_official_decode_q1_out'),
-    (256,False,'attention_cv_official_cluster4_out'),
-    (8192,False,'attention_cv_official_cluster16_out'),
+    (256,False,'attention_cv_official_finite_cluster4_out'),
+    (8192,False,'attention_cv_official_finite_cluster16_out'),
 ])
 def test_actual_candidate_forward_uses_rotated_sources_and_one_final_inverse(n,later,name):
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order

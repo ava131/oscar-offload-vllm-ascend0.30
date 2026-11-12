@@ -17,10 +17,23 @@ CONTRACT = 'oscar_bf16_attention_v4'
 CACHE_FORMAT = 'striped_rotated_fp32_v3'
 OPERATORS = {'q4': 'attention_cv_official_decode_out', 'q1': 'attention_cv_official_decode_q1_out',
              'c4': 'attention_cv_official_cluster4_out', 'c16': 'attention_cv_official_cluster16_out'}
+
+
+def operators_for_config(config=None):
+    # The same reversible C4/C16 selection is used in serving and this gate.
+    from oscar_ascend.ops.cv_dispatch import CLUSTER_FINITE_CV_MAP
+    if config and config.get('experimental_cluster_finite_fastpath', False):
+        return {family: CLUSTER_FINITE_CV_MAP.get(op, op) for family, op in OPERATORS.items()}
+    return dict(OPERATORS)
 WRITER = 'store_aligned_int2_out'
 QUERY_COPY = 'copy_validate_bf16_query_out'
 PREPARE = 'prepare_official_attention_tasks_out'
 SOURCE_PATHS = (
+ 'csrc/kernels/attention_cv_official_finite_cluster4.cpp',
+ 'csrc/kernels/attention_cv_official_finite_cluster16.cpp',
+ 'csrc/include/oscar_official_finite_cluster_launch.h', 'csrc/official_finite_attention_bindings.cpp',
+ 'tools/generate_cluster_finite_attention.py', 'csrc/kernels/attention_official_finite.h',
+ 'csrc/kernels/attention_c16_softmax_helpers.h', 'csrc/kernels/attention_c16_cast.h',
  'csrc/kernels/attention_cv_official_decode.cpp', 'csrc/kernels/attention_cv_official_cluster4.cpp',
  'csrc/kernels/attention_cv_official_cluster16.cpp', 'csrc/kernels/attention_aligned_unpack.h',
  'csrc/kernels/store_aligned_int2.cpp', 'csrc/include/oscar_official_decode_launch.h',
@@ -149,7 +162,7 @@ def poison(torch, buffers):
     buffers['final_status'].fill_(-99)
 
 
-def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge=True):
+def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge=True, operator=None):
     from . import probe_history_reuse as reuse
     if dequant_mode not in (0, 1):
         raise ValueError('explicit prefill0/decode1 dequant_mode required')
@@ -161,7 +174,7 @@ def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge
     args += [reuse.BLOCK_TOKENS, fixture['blocks'], reuse.PREFIX, fixture['stride'],
              reuse.SINK, spec.recent_tokens, reuse.SPECULATIVE, spec.splits,
              fixture['scale'], dequant_mode, cores]
-    getattr(ops, OPERATORS[family])(*args)
+    getattr(ops, operator or OPERATORS[family])(*args)
     if merge:
         n, h, d, s = fixture['tokens'], spec.heads, spec.dim, 3 * spec.splits
         ops.merge_lse_out(buffers['partial'].view(n*h, s, d), buffers['lse'].view(n*h, s),
@@ -264,6 +277,7 @@ def run_case(torch, ops, case, device, cores):
     from .official_reference import fixture_tasks_reference
     from .probe_striped_cache import _store_bits_equal
     family, mode = case['family'], case['dequant_mode']
+    operator = case.get('operator', OPERATORS[family])
     fixture = make_fixture(torch, case['shape'])
     tensors = {name: value.to(device) for name, value in fixture['cpu'].items()}
     buffers = allocate(torch, fixture, device, cores, family)
@@ -272,7 +286,7 @@ def run_case(torch, ops, case, device, cores):
     golden = None if invalid else fixture_tasks_reference(fixture, tasks, mode)
     before = {name: value.clone() for name, value in tensors.items()}
     def execute():
-        launch(ops, family, tensors, fixture, buffers, cores, dequant_mode=mode, merge=not invalid)
+        launch(ops, family, tensors, fixture, buffers, cores, dequant_mode=mode, merge=not invalid, operator=operator)
     poison(torch, buffers); execute(); torch.npu.synchronize()
     check = check_outputs(torch, fixture, buffers, golden, tasks, family)
     if not all(_store_bits_equal(torch, before[name], value) for name, value in tensors.items()):
@@ -316,7 +330,7 @@ def run_case(torch, ops, case, device, cores):
             raise RuntimeError('official graph input/workspace address changed')
         graph_report = {'capture': 'passed', 'replay': 'passed', 'same_addresses': True,
                         'final_copy_and_guard': 'passed', 'states': states}
-    return {'case': case['shape'].name, 'family': family, 'operator': OPERATORS[family], 'prepare_operator': PREPARE,
+    return {'case': case['shape'].name, 'family': family, 'operator': operator, 'prepare_operator': PREPARE,
             'dequant_mode': mode, 'status': 'passed', 'all_tasks': tasks.shape[0],
             'check': check, 'graph': graph_report, 'timing': None}
 
@@ -427,6 +441,7 @@ def runtime_precision(config):
 
 
 def validate_evidence(report, config=None):
+    operators = operators_for_config(config)
     required = {'status': 'passed', 'contract': CONTRACT, 'cache_format': CACHE_FORMAT,
                 'slot_bytes': 144, 'device_completion': 'passed', 'precision': 'passed',
                 'error_domain': 'passed', 'graph_capture': 'passed', 'graph_replay': 'passed',
@@ -439,7 +454,7 @@ def validate_evidence(report, config=None):
         if report.get(field) != digest(ROOT / path):
             bad.append(field)
     if report.get('source_binding') != source_binding(): bad.append('source_binding')
-    if report.get('operator_families') != OPERATORS: bad.append('operator_families')
+    if report.get('operator_families') != operators: bad.append('operator_families')
     writer = report.get('writer_rotation', {})
     for key, value in {'status': 'passed', 'writer': WRITER, 'query_copy': QUERY_COPY,
                        'codec_bytes': 'exact', 'rotated_windows': 'exact', 'canaries': 'exact',
@@ -450,7 +465,7 @@ def validate_evidence(report, config=None):
     if len(rows) != len(plan): return bad + ['complete_case_plan']
     for row, case in zip(rows, plan):
         if any(row.get(k) != v for k, v in {'case': case['shape'].name, 'family': case['family'],
-                'operator': OPERATORS[case['family']], 'prepare_operator':PREPARE,
+                'operator': operators[case['family']], 'prepare_operator':PREPARE,
                 'dequant_mode': case['dequant_mode'], 'status': 'passed'}.items()):
             bad.append(case['shape'].name + '.identity')
         tasks = (case['shape'].padded_tokens or sum(case['shape'].qlens)) * case['shape'].kv_heads * 3 * case['shape'].splits
@@ -471,6 +486,7 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
     from . import probe_history_reuse as reuse
     from .official_reference import load_acceptance, ACCEPTANCE
     load_acceptance(); config_path = Path(config_path).resolve(); config = json.loads(config_path.read_text())
+    operators = operators_for_config(config)
     if (config.get('experimental_official_math') is not True or config.get('experimental_aligned_math') is not True
             or config.get('experimental_bf16_attention') is not True):
         raise RuntimeError('official gate requires experimental_official_math=True, experimental_aligned_math=True and experimental_bf16_attention=True')
@@ -481,13 +497,14 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         raise RuntimeError('official target SoC differs from compiled contract')
     from oscar_ascend.ops.loader import validate_build_artifacts, require_capabilities
     manifest = validate_build_artifacts(ROOT / 'build/ascendc/build_manifest.json')
-    require_capabilities(set(OPERATORS.values()) | {WRITER, QUERY_COPY, PREPARE,
+    require_capabilities(set(operators.values()) | {WRITER, QUERY_COPY, PREPARE,
         'merge_lse_out', 'copy_validate_current_out', 'status_guard'})
     bindings, config_hash = source_binding(), digest(config_path)
     cores = reuse._core_count(torch, config); device = torch.device('npu:0')
     writer = writer_rotation_gate(torch, torch.ops.oscar_ascend_ops, device, cores)
     rows = []
     for case in case_plan():
+        case = {**case, 'operator': operators[case['family']]}
         row = run_case(torch, torch.ops.oscar_ascend_ops, case, device, cores); rows.append(row)
         print('OFFICIAL_PROBE ' + json.dumps({'case': row['case'], 'status': row['status']}), flush=True)
         gc.collect(); torch.npu.empty_cache()
@@ -495,7 +512,7 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         raise RuntimeError('official source/config changed during device gate')
     report = {'status': 'passed', 'contract': CONTRACT, 'cache_format': CACHE_FORMAT, 'slot_bytes': 144,
         'runtime_precision': runtime_precision(config),
-        'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': OPERATORS,
+        'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': operators,
         'acceptance_sha256': digest(ACCEPTANCE), 'oracle_sha256': digest(ROOT / 'tools/official_reference.py'),
         'probe_sha256': digest(__file__), 'artifact_signature': manifest['signature'], 'artifact_sha256': manifest['sha256'],
         'writer_rotation': writer, 'cases': rows, 'device_completion': 'passed', 'precision': 'passed',

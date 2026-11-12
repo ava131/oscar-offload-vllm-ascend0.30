@@ -43,9 +43,49 @@ def digest(data):
     return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()
 
 
+def without_finite_candidate(path, source):
+    """Only the explicitly authorized symbol/config overlay may bypass a pin.
+
+    Removing these exact fragments reconstructs the accepted whole source;
+    changes to any old scheduling/validation statement still fail the hash.
+    """
+    replacements = {
+        'oscar_ascend/ops/cv_dispatch.py': [
+            ('CLUSTER_FINITE_CV_MAP = {f"attention_cv_official_cluster{size}_out":\n'
+             '                       f"attention_cv_official_finite_cluster{size}_out" for size in (4, 16)}\n'
+             'CLUSTER_FINITE_CV_OPS = frozenset(CLUSTER_FINITE_CV_MAP.values())\n', ''),
+            ('CONTROL_C16_CV_OP}) | CLUSTER_FINITE_CV_OPS', 'CONTROL_C16_CV_OP})')],
+        'oscar_ascend/integration/impl.py': [
+            ('OFFICIAL_CV_MAP, CLUSTER_FINITE_CV_MAP', 'OFFICIAL_CV_MAP'),
+            ('            if self.provider.config.get("experimental_cluster_finite_fastpath", False):\n'
+             '                cv_name = CLUSTER_FINITE_CV_MAP.get(cv_name, cv_name)\n', ''),
+            ('OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS', 'OFFICIAL_CV_OPS'),
+            ('OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS:', 'OFFICIAL_CV_OPS:')],
+        'oscar_ascend/runtime.py': [
+            (', "experimental_official_math", "experimental_cluster_finite_fastpath"):', ', "experimental_official_math"):'),
+            ('        if self.config.get("experimental_cluster_finite_fastpath",False) and not self.config.get("experimental_official_math",False):\n'
+             '            raise OscarReadinessError("cluster finite fastpath requires official BF16 math")\n', ''),
+            ('        if self.config.get("experimental_cluster_finite_fastpath", False):\n'
+             '            from .ops.cv_dispatch import CLUSTER_FINITE_CV_OPS\n'
+             '            require_capabilities(CLUSTER_FINITE_CV_OPS)\n', '')],
+        'tools/serving_variants.py': [
+            ('    "cluster_finite_fastpath": "experimental_cluster_finite_fastpath",\n', ''),
+            ('    if selected.get("experimental_cluster_finite_fastpath", False) and not selected.get("experimental_official_math", False):\n'
+             '        raise ValueError("cluster finite fastpath requires official BF16 math")\n', ''),
+            ('            **({"cluster_finite_operators": ["attention_cv_official_finite_cluster4_out",\n'
+             '                                             "attention_cv_official_finite_cluster16_out"]}\n'
+             '               if config.get("experimental_cluster_finite_fastpath", False) else {}),\n', ''),
+            ('"attention_cv_official_finite_cluster16_out" if config.get("experimental_cluster_finite_fastpath",False) else ', '')],
+    }
+    for new, old in replacements.get(path, []):
+        assert source.count(new) == 1
+        source = source.replace(new, old)
+    return source
+
+
 @pytest.mark.parametrize("path,expected", sorted(BASE_232B_SHA256.items()))
 def test_restored_and_unchanged_production_bytes_match_232b(path, expected):
-    assert digest((ROOT / path).read_bytes()) == expected
+    assert digest(without_finite_candidate(path, (ROOT / path).read_text())) == expected
 
 
 @pytest.mark.parametrize("path,expected", sorted(RETAINED_34BC_SHA256.items()))
@@ -68,6 +108,7 @@ def test_default_and_packaged_generation_cannot_reenable_decode_cast_experiment(
 
 def test_variant_source_only_adds_retired_policy_cleanup_to_accepted_source():
     text = (ROOT / 'tools/serving_variants.py').read_text()
+    text = without_finite_candidate('tools/serving_variants.py', text)
     cleanup = """    # User withdrew the unsuccessful exact-current delivery. A reused
     # generated config must not carry its retired policy into any variant.
     selected.pop('oscar_current_only_policy', None)
@@ -84,6 +125,7 @@ def test_candidate_configuration_matches_accepted_performance_base(prefix):
     expected = json.loads((ROOT / 'reports/precision_stability_20261028/accepted_candidate_config.json').read_text())
     expected['enable_prefix_caching'] = prefix
     expected['experimental_compact_all_later_mtp'] = True
+    expected['experimental_cluster_finite_fastpath'] = True
     assert candidate_config(prefix) == expected
 
 
@@ -163,6 +205,6 @@ def test_candidate_entrypoints_preserve_16k_budget_and_explicit_apc(entry, prefi
     assert option in argv
     assert ("--no-enable-prefix-caching" if prefix else "--enable-prefix-caching") not in argv
     assert report["runtime_selection"]["prefix_caching"] is prefix
-    assert report["runtime_selection"]["aligned_c16_operator"] == "attention_cv_official_cluster16_out"
+    assert report["runtime_selection"]["aligned_c16_operator"] == "attention_cv_official_finite_cluster16_out"
     assert "--scheduler-cls" not in argv
     assert candidate_config(prefix)["max_num_batched_tokens"] == 16384

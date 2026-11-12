@@ -336,7 +336,7 @@ class AscendRuntimeProvider:
                      "experimental_quantization_bundle", "experimental_c4_member_pipeline",
                      "experimental_mdl_decode", "experimental_hybrid_l1_decode",
                      "experimental_c16_member_pipeline", "experimental_c16_l1_reuse",
-                     "experimental_prepare_reuse", "experimental_bf16_attention", "experimental_aligned_math", "experimental_c16_tuned", "experimental_official_math"):
+                     "experimental_prepare_reuse", "experimental_bf16_attention", "experimental_aligned_math", "experimental_c16_tuned", "experimental_official_math", "experimental_cluster_finite_fastpath"):
             if type(self.config.get(flag, False)) is not bool:
                 raise OscarReadinessError(f"{flag} must be an explicit boolean")
         if self.config.get("experimental_fast_unpack", False) and not self.config.get("experimental_history_reuse", False):
@@ -361,6 +361,8 @@ class AscendRuntimeProvider:
             raise OscarReadinessError("timer-directed C16 requires aligned BF16 attention")
         if self.config.get("experimental_official_math",False) and not self.config.get("experimental_aligned_math",False):
             raise OscarReadinessError("official math requires the aligned BF16 codec")
+        if self.config.get("experimental_cluster_finite_fastpath",False) and not self.config.get("experimental_official_math",False):
+            raise OscarReadinessError("cluster finite fastpath requires official BF16 math")
         self._cache_format = ("striped_rotated_fp32_v3" if self.config.get("experimental_official_math",False) else "striped_fp32_v2" if self.config.get("experimental_aligned_math",False) else "striped_v1" if self.config.get("experimental_striped_cache", False)
                               else "canonical_v1")
         if self.config.get("experimental_decode_bundle", False) and self._cache_format not in ("striped_v1", "striped_fp32_v2", "striped_rotated_fp32_v3"):
@@ -445,6 +447,9 @@ class AscendRuntimeProvider:
         if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != expected:
             raise OscarReadinessError("visible NPU selection does not match the current target configuration")
         require_production_ops()
+        if self.config.get("experimental_cluster_finite_fastpath", False):
+            from .ops.cv_dispatch import CLUSTER_FINITE_CV_OPS
+            require_capabilities(CLUSTER_FINITE_CV_OPS)
         if self.config.get("experimental_official_math", False):
             from .ops.cv_dispatch import OFFICIAL_CV_OPS
             require_capabilities(OFFICIAL_CV_OPS | {"prepare_official_attention_tasks_out", "copy_validate_current_out"})

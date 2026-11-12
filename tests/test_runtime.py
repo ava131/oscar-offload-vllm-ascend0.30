@@ -565,6 +565,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         def attention_cv_official_decode_q1_out(self,*args):self._official_attention("attention_cv_official_decode_q1_out",False,args)
         def attention_cv_official_cluster4_out(self,*args):self._official_attention("attention_cv_official_cluster4_out",True,args)
         def attention_cv_official_cluster16_out(self,*args):self._official_attention("attention_cv_official_cluster16_out",True,args)
+        def attention_cv_official_finite_cluster4_out(self,*args):self._official_attention("attention_cv_official_finite_cluster4_out",True,args)
+        def attention_cv_official_finite_cluster16_out(self,*args):self._official_attention("attention_cv_official_finite_cluster16_out",True,args)
 
         def copy_validate_current_out(self,values,lse,out,out_lse,status):
             assert _official and values.data_ptr()==w.query_rot_bf16.data_ptr()
@@ -632,6 +634,7 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected=variant_config({"devices":[0,1,2,3],"port":8989},_rotation_variant)
         selected["experimental_aligned_math"]=False
         selected["experimental_official_math"]=False
+        selected["experimental_cluster_finite_fastpath"]=False
         selected["experimental_c16_tuned"]=False
         provider=AscendRuntimeProvider(selected)
         assert provider.config==selected
@@ -646,6 +649,7 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_bf16_attention"] = False
         selected["experimental_aligned_math"] = False
         selected["experimental_official_math"] = False
+        selected["experimental_cluster_finite_fastpath"] = False
         selected["experimental_c16_tuned"] = False
         assert selected["experimental_mdl_decode"] is True
         provider = AscendRuntimeProvider(selected)
@@ -658,6 +662,7 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected = variant_config({"devices": [0,1,2,3], "port":8989}, "candidate")
         selected["experimental_aligned_math"] = _aligned
         selected["experimental_official_math"] = _official
+        selected["experimental_cluster_finite_fastpath"] = _official
         selected["experimental_c16_tuned"] = _aligned if _c16_tuned is None else _c16_tuned
         assert selected["experimental_bf16_attention"] is True
         provider = AscendRuntimeProvider(selected)
