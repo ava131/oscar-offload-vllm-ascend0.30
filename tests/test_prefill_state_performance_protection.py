@@ -97,7 +97,7 @@ def test_full_production_cann_tree_is_identical_to_accepted_performance_base():
     paths = subprocess.check_output(['git','ls-tree','-r','--name-only',ACCEPTED,'--',
         'csrc/kernels','csrc/include','csrc','cmake'],cwd=ROOT,text=True).splitlines()
     paths = [p for p in paths if p.startswith(('csrc/kernels/','csrc/include/','cmake/'))
-             or (p.startswith('csrc/') and p.count('/') == 1 and
+             or (p.startswith('csrc/') and
                  (p.endswith('.cpp') or p == 'csrc/CMakeLists.txt'))]
     for path in paths:
         original = subprocess.check_output(['git','show',f'{ACCEPTED}:{path}'],cwd=ROOT)
