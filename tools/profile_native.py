@@ -91,7 +91,7 @@ def evidence(root, rank=None, skip_trace=False, window=None):
                 families[task['phase']] += task['duration_ms']
             result['windows'].append(dict(rank=identity, device_id=device, source=str(source),
                 window='native', status='PARTIAL', batches=[], steps=None, decode_steps=None,
-                task_sum_ms=sum(t['duration_ms'] for t in rows),
+                task_sum_ms=sum(t['duration_ms'] for t in rows) if rows else None,
                 busy_union_ms=_union(intervals) if complete else None,
                 kernels=dict(kernels), families=dict(families), kernel_stats=kernel_stats(rows),
                 shape=shapes([]), attribution=attribution, stages=stages,

@@ -100,3 +100,19 @@ def test_native_export_timeout_retains_raw(tmp_path, monkeypatch):
         profile_recovery.export_capture(source, source / 'analysis.log', 1)
     assert killed
     assert (source / 'ASCEND_PROFILER_OUTPUT/kernel_details.csv').exists()
+
+
+def test_missing_export_is_unknown_not_zero_and_not_a_performance_headline(tmp_path):
+    good = capture(tmp_path)
+    empty = tmp_path / 'nested' / 'rank0_unexported_ascend_pt'
+    (empty / 'FRAMEWORK').mkdir(parents=True)
+    (empty / 'profiler_info_0.json').write_text('{}')
+    rows = evidence(tmp_path, 0, True)['windows']
+    missing, = [w for w in rows if w['source'] == str(empty)]
+    assert missing['task_sum_ms'] is None and missing['busy_union_ms'] is None
+    text = compare(tmp_path, tmp_path, skip_trace=True)
+    assert 'MISSING_CAPTURE baseline' in text and str(empty) in text
+    assert text.count('HEADLINE baseline') == text.count('HEADLINE oscar') == 1
+    assert 'task_ms=0.000' not in text
+    assert str(good) in report(tmp_path, skip_trace=True)
+    assert 'DETAIL rank=0 native task_sum_ms=0.000' not in report(tmp_path, skip_trace=True)

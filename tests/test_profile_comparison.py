@@ -65,3 +65,26 @@ def test_existing_capture_skip_trace_and_quota(tmp_path, monkeypatch):
 
 def test_shared_trace_identity_is_not_attributed():
     assert reconcile([task(),task()], [task()])[0] == {'unknown':4}
+
+
+def test_both_operator_summaries_precede_optional_verbose_counters(tmp_path, monkeypatch):
+    from tools import profile_report
+    kernels = {f'kernel{i}': dict(count=100, total_ms=100-i, mean_ms=1.0,
+        p50_ms=1.0, p95_ms=1.1, max_ms=2.0, counters={
+            f'aiv_mte2_ratio_{j}': {'value': 0.1, 'unit': 'ratio', 'details': 'x'*100}
+            for j in range(12)}) for i in range(10)}
+    window = dict(window='native', rank=0, steps=None, task_sum_ms=955,
+        busy_union_ms=900, families={'attention': 955}, kernel_stats=kernels,
+        shape={}, missing=[], stages={'unknown':955}, host_inclusive_ms={}, host_exclusive_ms={})
+    monkeypatch.setattr(profile_report, 'evidence', lambda *a: dict(windows=[window], missing=[]))
+    text = profile_report.compare(tmp_path, tmp_path, top=10)
+    assert text.count('  kernel9 ') == 2
+    assert text.count('  FAMILIES ') == 2
+    assert '    PMU ' not in text
+    detailed = profile_report.compare(tmp_path, tmp_path, top=10, pmu=True)
+    assert detailed.count('  kernel9 ') == 2
+    assert detailed.rindex('  kernel9 ') < detailed.index('    PMU ')
+    assert len(detailed.splitlines()) <= 80 and len(detailed.encode()) <= 16384
+    import json
+    saved = json.loads((tmp_path / 'profile-comparison.json').read_text())
+    assert saved['oscar']['windows'][0]['kernel_stats']['kernel9']['counters']

@@ -260,6 +260,7 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
         if w['missing']:
             lines.append('  MISSING ' + '; '.join(w['missing']))
     if section in ('all', 'kernels', 'host', 'stages'):
+        windows = [w for w in windows if w['task_sum_ms'] is not None]
         # Default details: rank with highest task sum per window, never sum ranks.
         selected = windows if rank is not None or run.get('source') == 'vllm_profiler_config' else [max([w for w in windows if w['window'] == name], key=lambda w:w['task_sum_ms']) for name in sorted({w['window'] for w in windows})]
         for w in selected:
@@ -285,7 +286,7 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
     return '\n'.join(lines).encode()[:15800].decode(errors='ignore')+'\nOSCAR_PROFILE_SUMMARY_END'
 
 
-def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'):
+def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode', pmu=False):
     results = {name:evidence(path, rank, skip_trace, window) for name,path in
                (('baseline', baseline), ('oscar', candidate))}
     lines = ['OSCAR_PROFILE_COMPARISON_BEGIN',
@@ -294,31 +295,46 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
         for reason in result['missing']:
             lines.append(f'MISSING {label}: {reason}')
         for w in result['windows']:
+            if w['task_sum_ms'] is None:
+                lines.append(f"MISSING_CAPTURE {label} source={w.get('source', w['window'])}: " + '; '.join(w['missing']))
+                continue
             lines.append(f"HEADLINE {label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
     for cw in results['oscar']['windows']:
         bw = next((w for w in results['baseline']['windows'] if w['window']==cw['window']), None)
-        if bw and cw['window'] != 'native':
+        if bw and cw['window'] != 'native' and cw['task_sum_ms'] is not None and bw['task_sum_ms'] is not None:
             names = set(bw['families']) | set(cw['families'])
             delta = {n:round(cw['families'].get(n,0)-bw['families'].get(n,0),3) for n in names}
             lines.append('FAMILY_DELTA '+cw['window']+' '+json.dumps(delta))
     for label, result in results.items():
         for w in result['windows']:
+            if w['task_sum_ms'] is None:
+                continue
             lines.append(f"{label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
             if w.get('source'):
                 lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
+            lines.append('  FAMILIES '+json.dumps({k:round(v,3) for k,v in sorted(
+                w['families'].items(), key=lambda item:-item[1])[:max(1,min(top,20))]}, separators=(',', ':')))
+            for name, stats in sorted(w['kernel_stats'].items(), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,20))]:
+                compact = {k:(round(v,6) if isinstance(v, float) else v) for k,v in stats.items() if k != 'counters'}
+                lines.append('  '+name+' '+json.dumps(compact, separators=(',', ':')))
+    # Both sides' operator summaries precede verbose coverage/PMU diagnostics.
+    for label, result in results.items():
+        for w in result['windows']:
+            if w['task_sum_ms'] is None:
+                continue
+            lines.append(f"DETAIL {label} {w['window']} source={w.get('source', 'managed')}")
             lines.append('  SHAPE '+json.dumps(w['shape'], separators=(',', ':')))
             lines.append('  COVERAGE '+json.dumps(w['missing']))
             lines.append('  STAGES '+json.dumps(w['stages']))
             lines.append('  HOST inclusive elapsed (not CPU time) '+json.dumps(w['host_inclusive_ms']))
             lines.append('  HOST scope coverage '+json.dumps(sorted(w['host_exclusive_ms'])))
-            for name, stats in sorted(w['kernel_stats'].items(), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,5))]:
-                compact = {k:v for k,v in stats.items() if k != 'counters'}
-                lines.append('  '+name+' '+json.dumps(compact, separators=(',', ':')))
+            if not pmu:
+                continue
+            for name, stats in sorted(w['kernel_stats'].items(), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,20))]:
                 counters = [(n,v) for n,v in stats['counters'].items() if 'ratio' in n.lower() and any(k in n.lower() for k in ('mac','vec','scalar','mte'))]
                 if counters:
-                    lines.append('    PMU '+json.dumps(dict(counters), separators=(',', ':')))
-                    if len(counters) != len(stats['counters']):
-                        lines.append('    Additional counters retained in profile-comparison.json.')
+                    lines.append('    PMU '+name+' '+json.dumps(dict(counters), separators=(',', ':')))
+    lines.append('Full distributions, PMU counters and coverage retained in profile-comparison.json; use --pmu for terminal counters.')
     destination = Path(candidate)
     if destination.name == 'profiles':
         destination = destination.parent
@@ -339,6 +355,7 @@ def main():
     parser.add_argument('--compare-baseline', type=Path, help='compare existing exports at the same rank (default 0)')
     parser.add_argument('--rank', type=int, choices=range(4))
     parser.add_argument('--top', type=int, default=10)
+    parser.add_argument('--pmu', action='store_true', help='append comparison PMU details after both operator summaries')
     parser.add_argument('--section', choices=['all','kernels','stages','host','transfers','reuse'], default='all')
     parser.add_argument('--analyze', action='store_true')
     parser.add_argument('--skip-trace', action='store_true', help='fast CSV/host report; stage attribution explicitly deferred')
@@ -347,7 +364,7 @@ def main():
     if args.compare_baseline is not None:
         if args.analyze:
             parser.error('export each run with --analyze first; comparison reuses existing exports')
-        print(compare(args.directory, args.compare_baseline, 0 if args.rank is None else args.rank, args.skip_trace, args.top, args.window))
+        print(compare(args.directory, args.compare_baseline, 0 if args.rank is None else args.rank, args.skip_trace, args.top, args.window, args.pmu))
         return
     captures = args.directory if args.directory.name == 'profiles' else args.directory / 'profiles'
     if args.analyze:

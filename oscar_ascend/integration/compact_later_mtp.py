@@ -28,6 +28,16 @@ def should_compact_rows(tokens, requests, *, all_rows=False):
             and ((all_rows and tokens > requests) or (tokens >= 1024 and tokens >= 8 * requests)))
 
 
+def _configured_compaction(tokens, requests, provider):
+    return should_compact_rows(tokens, requests, all_rows=getattr(
+        provider, "config", {}).get("experimental_compact_all_later_mtp", False))
+
+
+def _eager_draft_context(context):
+    return (getattr(context, "is_draft_model", None) is True and
+            getattr(getattr(context, "cudagraph_runtime_mode", None), "name", None) == "NONE")
+
+
 def _fail(message):
     raise OscarReadinessError("compact later MTP: " + message)
 
@@ -115,10 +125,11 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
     if any(row.dummy_origin or row.capture_origin or not row.is_draft or row.draft_index == 0 for row in rows):
         return original(model, *args, **kwargs)
     ids = kwargs.get("input_ids")
-    if ids is not None and not should_compact_rows(ids.shape[0], rows[0].num_actual_tokens, all_rows=getattr(provider, "config", {}).get("experimental_compact_all_later_mtp", False)):
+    if ids is not None and not _configured_compaction(ids.shape[0], rows[0].num_actual_tokens, provider):
         return original(model, *args, **kwargs)
-    if (getattr(context, "is_draft_model", None) is not True or
-            getattr(getattr(context, "cudagraph_runtime_mode", None), "name", None) != "NONE"):
+    if not _eager_draft_context(context):
+        if ids is not None and not should_compact_rows(ids.shape[0], rows[0].num_actual_tokens):
+            return original(model, *args, **kwargs)
         _fail("later compact execution requires the explicit eager draft context")
     try:
         _validate_model(model, context, flags, groups)
@@ -187,7 +198,11 @@ def compact_later_mtp_call(original, model, args, kwargs, provider):
             and not row.dummy_origin and not row.capture_origin for row in metadata.values())):
         return original(model, *args, **kwargs)
     ids = kwargs.get("input_ids")
-    if ids is not None and not should_compact_rows(ids.shape[0], next(iter(metadata.values())).num_actual_tokens):
-        return original(model, *args, **kwargs)
+    if ids is not None:
+        requests = next(iter(metadata.values())).num_actual_tokens
+        if not _configured_compaction(ids.shape[0], requests, provider):
+            return original(model, *args, **kwargs)
+        if not should_compact_rows(ids.shape[0], requests) and not _eager_draft_context(context):
+            return original(model, *args, **kwargs)
     flags, groups = _native_facts()
     return _compact_call(original, model, args, kwargs, provider, context, flags, groups)

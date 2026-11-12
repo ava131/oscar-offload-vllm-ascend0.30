@@ -291,3 +291,78 @@ def test_all_rows_compacts_small_native_calls(monkeypatch,n,b):
     assert torch.equal(actual,expected)
     assert seen[0][0]==b and seen[0][3]==n
     assert vars(ctx)==before
+
+
+def _small_public_case(monkeypatch, n, b):
+    import sys
+    from types import ModuleType
+    model, ctx, values, original, seen = _case(monkeypatch)
+    row = ctx.attn_metadata['mtp']
+    ctx.attn_metadata = {'mtp': replace(row,
+        query_start_loc=torch.arange(b+1, dtype=torch.int32),
+        seq_lens=torch.full((b,), 505, dtype=torch.int32),
+        block_tables=torch.zeros(b, 8, dtype=torch.int32),
+        slot_mapping=torch.tensor([504]*b+[-1]*(n-b)),
+        num_reqs=b, num_actual_tokens=b, num_input_tokens=n)}
+    ctx.num_tokens = n
+    ctx.num_accept_tokens = b
+    values = {**values, 'input_ids': values['input_ids'][:n],
+              'hidden_states': values['hidden_states'][:n], 'positions': values['positions'][..., :n]}
+    module = ModuleType('vllm.forward_context')
+    module.get_forward_context = lambda: ctx
+    module.is_forward_context_available = lambda: True
+    monkeypatch.setitem(sys.modules, 'vllm.forward_context', module)
+    monkeypatch.setattr(compact, 'is_native_dummy_run', lambda: False)
+    return model, ctx, values, original, seen
+
+
+@pytest.mark.parametrize('n,b', [(4,1),(16,4),(32,8),(128,32)])
+@pytest.mark.parametrize('enabled', [False, True])
+def test_actual_public_entry_uses_configured_short_policy(monkeypatch, n, b, enabled):
+    model, ctx, values, original, seen = _small_public_case(monkeypatch, n, b)
+    provider = SimpleNamespace(config={'experimental_compact_all_later_mtp': enabled})
+    def facts():
+        assert enabled, 'disabled short path must not initialize native groups'
+        return FLAGS, (1,1,4)
+    monkeypatch.setattr(compact, '_native_facts', facts)
+    ctx.skip_compiled = True
+    expected = original(model, **values).clone()
+    before = dict(vars(ctx)); seen.clear()
+    actual = compact.compact_later_mtp_call(original, model, (), values, provider)
+    assert torch.equal(actual, expected[:b] if enabled else expected)
+    assert seen[0][0] == (b if enabled else n)
+    assert seen[0][3] == (n if enabled else None)
+    assert vars(ctx) == before
+
+
+@pytest.mark.parametrize('kind', ['graph', 'first', 'capture', 'dummy', 'not_draft_context'])
+def test_public_short_policy_preserves_ineligible_native_calls(monkeypatch, kind):
+    model, ctx, values, original, seen = _small_public_case(monkeypatch, 16, 4)
+    if kind == 'graph': ctx.cudagraph_runtime_mode = SimpleNamespace(name='FULL')
+    elif kind == 'first': ctx.attn_metadata['mtp'] = replace(ctx.attn_metadata['mtp'], draft_index=0)
+    elif kind == 'capture': ctx.capturing = True
+    elif kind == 'dummy': monkeypatch.setattr(compact, 'is_native_dummy_run', lambda: True)
+    else: ctx.is_draft_model = False
+    monkeypatch.setattr(compact, '_native_facts', lambda: pytest.fail('ineligible call audited native groups'))
+    before = dict(vars(ctx)); marker = object()
+    provider = SimpleNamespace(config={'experimental_compact_all_later_mtp': True})
+    assert compact.compact_later_mtp_call(lambda *a, **kw: marker, model, (), values, provider) is marker
+    assert vars(ctx) == before and not seen
+
+
+def test_public_short_policy_preserves_slot_failure_and_exception_restore(monkeypatch):
+    model, ctx, values, original, seen = _small_public_case(monkeypatch, 16, 4)
+    monkeypatch.setattr(compact, '_native_facts', lambda: (FLAGS, (1,1,4)))
+    provider = SimpleNamespace(config={'experimental_compact_all_later_mtp': True})
+    ctx.attn_metadata['mtp'].slot_mapping[-1] = 0
+    with pytest.raises(RuntimeError, match='tail slot trap'):
+        compact.compact_later_mtp_call(original, model, (), values, provider)
+    assert not seen
+    ctx.attn_metadata['mtp'].slot_mapping[-1] = -1
+    before = dict(vars(ctx))
+    def fail(*args, **kwargs):
+        assert ctx.num_tokens == 4
+        raise RuntimeError('model failed')
+    with pytest.raises(RuntimeError, match='model failed'):
+        compact.compact_later_mtp_call(fail, model, (), values, provider)
+    assert vars(ctx) == before
