@@ -171,3 +171,29 @@ python3 -m tools.analyze_mtp --baseline /path/to/native.log --candidate /path/to
 Use either vLLM SpecDecoding log lines or the recorded statistics journal.
 Acceptance is accepted/drafted tokens; mean acceptance length includes the
 non-draft token. Missing intervals remain missing, not zero acceptance.
+
+### Existing native vLLM profiler captures
+
+Captures collected with `--profiler-config` and `torch_profiler_dir` can be
+read directly, without rerunning the benchmark:
+
+```bash
+python3 -m tools.profile_report ./vllm_profile --skip-trace --top 5
+# If kernel_details.csv has not been exported, stop/finalize profiling first:
+python3 -m tools.profile_report ./vllm_profile --analyze --skip-trace --analysis-timeout 1800
+# Compare existing captures (rank must be recorded in profiler_info_<rank>.json):
+python3 -m tools.profile_report logs/profile-oscar-new --compare-baseline ./vllm_profile --rank 0 --skip-trace --top 3
+```
+
+The parent profiler directory, a single `*_ascend_pt` capture, or its
+`ASCEND_PROFILER_OUTPUT` directory are accepted. Analysis requires the target
+machine's torch_npu SDK; reading exported CSVs does not. Raw data is preserved,
+exports are reused when complete, and analysis has a timeout per capture.
+Each session/device is reported separately. Rank is never inferred from a PID
+or physical device ID; omit `--rank` if rank metadata is absent.
+
+Native captures lack OSCAR workload, cache, MTP, step-shape and host-scope
+metadata. They are labeled `native`/`PARTIAL`, even when `--window decode` is
+requested for comparison. Operator counts and timing distributions are usable,
+but whole-capture totals are not a matched decode comparison or an end-to-end
+speedup. No automatic family deltas are computed for native intervals.

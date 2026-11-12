@@ -72,6 +72,38 @@ def resume(captures, *, rank=None, timeout=1800):
         return failures
 
 
+def export_capture(source, log, timeout=1800):
+    """Export a standalone capture; preserve raw data and bound child processes."""
+    source = Path(source)
+    with (source / '.analysis.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f'another analysis is active: {source}') from None
+        if exports_ready(source):
+            print(f'[profile-analysis] REUSE {source}', flush=True)
+            return
+        print(f'[profile-analysis] EXPORT {source}; timeout={timeout}s', flush=True)
+        with Path(log).open('a') as stream:
+            child = subprocess.Popen([sys.executable, '-c',
+                'from torch_npu.profiler.profiler import analyse; import sys; analyse(sys.argv[1], max_process_number=2)',
+                str(source)], stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code = child.wait(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+                except ProcessLookupError:
+                    pass
+                raise
+        if code or not exports_ready(source):
+            raise RuntimeError(f'incomplete export rc={code}; raw data retained; see {log}')
+
+
 def exclusive_scopes(scopes):
     """Same innermost interval policy as the legacy helper, O(N log N)."""
     import heapq

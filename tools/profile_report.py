@@ -83,6 +83,9 @@ def evidence(root, rank=None, skip_trace=False, window=None):
     from tools.profile_stages import parse_stages
     root = Path(root)
     captures = root if root.name == 'profiles' else root / 'profiles'
+    if not any(captures.glob('rank*/**/window.json')) and not (captures.parent / 'run.json').exists():
+        from tools.profile_native import evidence as native_evidence
+        return native_evidence(root, rank, skip_trace, window)
     run = read(captures.parent / 'run.json', {})
     result = dict(run=run, windows=[], missing=[], transfers={})
     if run.get('status') != 'finished':
@@ -236,7 +239,7 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
     config = run.get('config', {})
     lines.append('CONFIG ' + json.dumps({k:config.get(k) for k in ('devices', 'max_num_batched_tokens', 'speculative_config')}, separators=(',', ':')))
     offload = config.get('oscar_kv_offload', {})
-    lines.append('OFFLOAD ' + json.dumps(dict(enabled=bool(offload.get('enabled')), **({k:offload.get(k) for k in ('load_async', 'host_pool_gib', 'file_cache')} if offload.get('enabled') else {})), separators=(',', ':')))
+    lines.append('OFFLOAD ' + (json.dumps({'enabled': None, 'status': 'unknown'}) if run.get('source') == 'vllm_profiler_config' else json.dumps(dict(enabled=bool(offload.get('enabled')), **({k:offload.get(k) for k in ('load_async', 'host_pool_gib', 'file_cache')} if offload.get('enabled') else {})), separators=(',', ':'))))
     if section in ('all', 'reuse') and 'cache' in result:
         cache = result['cache']
         if run.get('scene') == 'accuracy':
@@ -252,20 +255,24 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
     windows = [w for w in result['windows'] if rank is None or w['rank'] == rank]
     for w in windows:
         lines.append(f"COVERAGE rank={w['rank']} {w['window']} {w['status']} steps={w['steps']} decode={w['decode_steps']}")
+        if w.get('source'):
+            lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
         if w['missing']:
             lines.append('  MISSING ' + '; '.join(w['missing']))
     if section in ('all', 'kernels', 'host', 'stages'):
         # Default details: rank with highest task sum per window, never sum ranks.
-        selected = windows if rank is not None else [max([w for w in windows if w['window'] == name], key=lambda w:w['task_sum_ms']) for name in sorted({w['window'] for w in windows})]
+        selected = windows if rank is not None or run.get('source') == 'vllm_profiler_config' else [max([w for w in windows if w['window'] == name], key=lambda w:w['task_sum_ms']) for name in sorted({w['window'] for w in windows})]
         for w in selected:
             lines.append(f"DETAIL rank={w['rank']} {w['window']} task_sum_ms={w['task_sum_ms']:.3f} busy_union_ms={w['busy_union_ms']}")
+            if w.get('source'):
+                lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
             for key in (['stages', 'families', 'host_exclusive_ms'] if section == 'all' else ['stages'] if section == 'stages' else ['host_exclusive_ms', 'host_inclusive_ms'] if section == 'host' else []):
                 lines.append('  '+key+' '+json.dumps({k:round(v,3) for k,v in sorted(w[key].items(), key=lambda x:-x[1])[:top]}))
             if section in ('all', 'kernels'):
                 for name, duration in sorted(w['kernels'].items(), key=lambda x:-x[1])[:top]:
                     lines.append(f'  {duration:.3f} task-ms {name[:120]}')
     if section in ('all', 'transfers'):
-        lines.append('TRANSFER disabled/not applicable' if not offload.get('enabled') else 'TRANSFER host elapsed; nested/overlapping phases must not be summed.')
+        lines.append('TRANSFER unknown: native capture has no transfer journal' if run.get('source') == 'vllm_profiler_config' else 'TRANSFER disabled/not applicable' if not offload.get('enabled') else 'TRANSFER host elapsed; nested/overlapping phases must not be summed.')
         if section == 'transfers':
             lines.append('TRANSFER_BYTES '+json.dumps({k:v for k,v in result['transfer_bytes'].items() if rank is None or k.startswith(f'rank{rank}:')}))
         for name, phases in sorted(result['transfers'].items()):
@@ -284,17 +291,21 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
     lines = ['OSCAR_PROFILE_COMPARISON_BEGIN',
              f'rank={rank}; instrumented task sums, not wall time; exact shapes unverified']
     for label, result in results.items():
+        for reason in result['missing']:
+            lines.append(f'MISSING {label}: {reason}')
         for w in result['windows']:
             lines.append(f"HEADLINE {label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
     for cw in results['oscar']['windows']:
         bw = next((w for w in results['baseline']['windows'] if w['window']==cw['window']), None)
-        if bw:
+        if bw and cw['window'] != 'native':
             names = set(bw['families']) | set(cw['families'])
             delta = {n:round(cw['families'].get(n,0)-bw['families'].get(n,0),3) for n in names}
             lines.append('FAMILY_DELTA '+cw['window']+' '+json.dumps(delta))
     for label, result in results.items():
         for w in result['windows']:
             lines.append(f"{label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
+            if w.get('source'):
+                lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
             lines.append('  SHAPE '+json.dumps(w['shape'], separators=(',', ':')))
             lines.append('  COVERAGE '+json.dumps(w['missing']))
             lines.append('  STAGES '+json.dumps(w['stages']))
@@ -341,6 +352,16 @@ def main():
     captures = args.directory if args.directory.name == 'profiles' else args.directory / 'profiles'
     if args.analyze:
         run = read(captures.parent / 'run.json', {})
+        if not run and not any(captures.glob('rank*/**/window.json')):
+            from tools.profile_native import analyze
+            if args.analysis_timeout <= 0:
+                parser.error('--analysis-timeout must be positive')
+            try:
+                analyze(args.directory, args.rank, args.analysis_timeout)
+            except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                print(f'[profile-analysis] incomplete: {error}; raw data retained', flush=True)
+            print(report(args.directory, args.rank, max(1, min(args.top, 20)), args.section, args.skip_trace))
+            return
         if not run.get('lifecycle', {}).get('cleanup_complete') or run.get('resource_release', {}).get('status') != 'passed':
             parser.error('offline SDK analysis requires confirmed owned-service cleanup and NPU memory release')
         from tools.profile_recovery import resume
