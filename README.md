@@ -236,7 +236,46 @@ Wait for stop/export to complete. Endpoints are **POST `/start_profile` and
 method. Long recording intervals generate large captures and slow exports.
 Profiling itself adds overhead; these timings are not unprofiled benchmarks.
 
-### Analyze managed captures
+### Analyze profiling reports (`tools.profile_report`)
+
+Run these commands from the repository root on `codex/oscar-perf-profile`.
+The report analyzer is `python3 -m tools.profile_report` (there is no separate
+`analyze_report` module). It accepts captures from either profiling method and
+does not start a service or repeat the benchmark.
+
+#### Existing native HTTP-profiler captures
+
+Use the directories configured by `torch_profiler_dir`, or an individual
+`rank0_*_ascend_pt` directory. Select the specific trial to avoid combining
+unrelated captures nested under a common parent.
+
+```bash
+# Fast summaries when kernel_details exports already exist:
+python3 -m tools.profile_report /workspace/vllm_profile_native --rank 0 --skip-trace --top 10
+python3 -m tools.profile_report /workspace/vllm_profile_oscar --rank 0 --skip-trace --top 10
+
+# If exports are missing, analyze the retained raw data in the CANN/torch_npu environment:
+# Finish profiling and stop the serving workload first.
+python3 -m tools.profile_report /workspace/vllm_profile_native --analyze --rank 0 --skip-trace --analysis-timeout 1800
+python3 -m tools.profile_report /workspace/vllm_profile_oscar --analyze --rank 0 --skip-trace --analysis-timeout 1800
+
+# Compare OSCAR (positional argument) against native vLLM (--compare-baseline):
+python3 -m tools.profile_report /workspace/vllm_profile_oscar --compare-baseline /workspace/vllm_profile_native --rank 0 --skip-trace --top 10
+# Add --pmu to the comparison command for detailed pipeline counters.
+```
+
+`--analysis-timeout` is seconds per raw capture. Existing valid exports are
+reused; if analysis times out, keep the raw directories and rerun the analysis
+command with a larger timeout. Run `--analyze` separately for each side before
+comparison; it cannot be combined with `--compare-baseline`.
+
+Native HTTP captures appear as an unsegmented `native` interval: request counts,
+cache hits, MTP statistics and decode/prefill step shapes may be unavailable.
+`--window decode` cannot turn such a capture into a verified decode-only window.
+Missing exports are unavailable, not zero cost. Task sums and PMU ratios do not
+establish end-to-end latency or equal work between captures.
+
+#### Managed captures from `profile_serve.sh`
 
 Raw captures survive analysis failures. Reuse them without another service run:
 
