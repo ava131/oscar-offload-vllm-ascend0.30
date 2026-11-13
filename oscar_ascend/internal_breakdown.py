@@ -164,7 +164,9 @@ class Observer:
             node=len(self.nodes)+1;self.node_keys[key]=node
             self.nodes[node]=dict(node_id=node,op=name,mode=mode,
                 shapes=[list(a.shape) for a in tensors],dtypes=[str(a.dtype) for a in tensors])
-        return getattr(self.torch.ops.oscar_internal_ops,name)(*args,self.banks[name,mode],self.selectors[mode],node)
+        return getattr(self.torch.ops.oscar_internal_ops,name)(
+            *args, diag_ticks=self.banks[name,mode],
+            diag_selector=self.selectors[mode], diag_node=node)
 
     def flush(self):
         rows=[];banks=[]

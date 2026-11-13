@@ -1,9 +1,11 @@
 """Build a source-identity checked internal-phase library; never query a device."""
 from __future__ import annotations
 import argparse
+import ast
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import uuid
@@ -18,6 +20,20 @@ SOURCE=ROOT/'csrc/experiments/internal_breakdown'
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def validate_schemas(generation):
+    """Reject invalid dispatcher schemas before the expensive CANN build."""
+    import torch
+    schemas=[]
+    for binding in generation['bindings']:
+        for definition in re.findall(r'm\.def\((.*?)\);', Path(binding).read_text(), re.S):
+            schema=ast.literal_eval("(" + definition.strip() + ")")
+            torch._C.parse_schema(schema)
+            schemas.append(schema)
+    if len(schemas)!=len(generation['operators']):
+        raise ValueError('diagnostic schema count differs from operator manifest')
+    return schemas
 
 
 def source_hashes():
@@ -52,6 +68,7 @@ def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=2,timeout=1800
     common=dict(log_dir=log_dir,env=env,timeout=timeout)
     _phase('internal-generate',[sys.executable,str(SOURCE/'generate.py'),'--output-dir',str(generated)],**common)
     generation=json.loads((generated/'generation.json').read_text())
+    validate_schemas(generation)
     args=[toolchain['cmake'],'-S',str(SOURCE),'-B',str(cmake),f'-DASCEND_HOME_PATH={toolchain["cann"]}',
           f'-DSOC_VERSION={soc}',f'-DTORCH_NPU_PATH={toolchain["package_paths"]["torch_npu"]}',
           f'-DPython3_EXECUTABLE={sys.executable}',f'-DOSCAR_BUILD_SIGNATURE={signature}',

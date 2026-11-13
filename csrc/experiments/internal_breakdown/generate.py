@@ -279,7 +279,9 @@ def binding_clone(source, names, out, declarations):
         if impl.startswith("AttentionStriped<") and "official_decode" not in op:continue
         if impl.startswith("AttentionStripedCluster<") and not any(x in op for x in ("perf_cluster","pipeline_cluster","resident_cluster")):continue
         start=text.index('m.def("'+op+'(');end=text.index(';',start)+1
-        schema=text[start:end].replace(") -> ()",", Tensor(z!) diag_ticks, Tensor diag_selector, int diag_node) -> ()")
+        # Production prepare has optional positional arguments. Required
+        # diagnostic operands must be keyword-only after those defaults.
+        schema=text[start:end].replace(") -> ()",", *, Tensor(z!) diag_ticks, Tensor diag_selector, int diag_node) -> ()")
         schemas.append(schema);implementations.append('m.impl("'+op+'", &'+re.sub(r"\b(\w+_launch)\b",r"\1_diagnostic",impl)+');')
     if not schemas:raise ValueError(f"no schemas in {source}")
     # Header originals define workspace constants; declarations add distinct ABI.

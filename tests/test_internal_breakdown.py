@@ -180,8 +180,8 @@ def test_fake_graph_replays_fixed_buffers_without_duplicate_store(tmp_path,monke
         shape=(4,256);dtype='bfloat16'
         def data_ptr(self):return 1234
     cache=Tensor();mutations=[];launches=[]
-    def diagnostic(*args):
-        mutations.append(args[0]);launches.append(args)
+    def diagnostic(*args, **kwargs):
+        mutations.append(args[0]);launches.append((args, kwargs))
     value.torch.Tensor=Tensor
     value.torch.ops=SimpleNamespace(oscar_internal_ops=SimpleNamespace(store_aligned_int2_out=diagnostic))
     name='store_aligned_int2_out'
@@ -193,10 +193,33 @@ def test_fake_graph_replays_fixed_buffers_without_duplicate_store(tmp_path,monke
     proxy=internal.OpsProxy(Production())
     with value.graph_scope(True):proxy.store_aligned_int2_out(cache)
     captured=launches[-1]
-    assert captured[1] is value.banks[name,'graph'] and captured[2] is value.selectors['graph']
+    assert captured[1]['diag_ticks'] is value.banks[name,'graph']
+    assert captured[1]['diag_selector'] is value.selectors['graph']
     # Fake native graph replays retain the captured addresses and node ID.
-    for _ in range(2):diagnostic(*captured)
-    assert len(mutations)==3 and all(args[1:] == captured[1:] for args in launches)
+    for _ in range(2):diagnostic(*captured[0], **captured[1])
+    assert len(mutations)==3 and all(args[1] == captured[1] for args in launches)
     proxy.store_aligned_int2_out(cache)
-    assert len(mutations)==4 and launches[-1][1] is value.banks[name,'eager']
-    assert launches[-1][-1]!=captured[-1]
+    assert len(mutations)==4 and launches[-1][1]['diag_ticks'] is value.banks[name,'eager']
+    assert launches[-1][1]['diag_node']!=captured[1]['diag_node']
+
+
+def test_all_generated_schemas_register_and_prepare_defaults_dispatch(generated):
+    import torch
+    from tools.build_internal_breakdown import validate_schemas
+    data, _ = generated
+    schemas = validate_schemas(data)
+    lib = torch.library.Library('oscar_diag_schema_regression', 'DEF')
+    for schema in schemas:
+        lib.define(schema)
+    calls=[]
+    def prepare(*args, **kwargs):
+        calls.append((args, kwargs))
+    lib.impl('prepare_official_attention_tasks_out', prepare, 'CPU')
+    tensor=torch.empty(0)
+    op=torch.ops.oscar_diag_schema_regression.prepare_official_attention_tasks_out
+    op(tensor,tensor,tensor,tensor,tensor,4,1,64,256,1,
+       diag_ticks=tensor,diag_selector=tensor,diag_node=7)
+    assert calls[-1][1]['diag_node']==7
+    op(tensor,tensor,tensor,tensor,tensor,4,1,64,256,1,None,False,
+       diag_ticks=tensor,diag_selector=tensor,diag_node=8)
+    assert len(calls)==2 and calls[-1][1]['diag_node']==8

@@ -9,6 +9,7 @@ from tools import build_internal_breakdown as builder
 @pytest.mark.parametrize('manifest_soc', ['ascend910b4', 'wrong'])
 def test_build_receipt_with_cmake_soc_and_cache(tmp_path, monkeypatch, manifest_soc):
     monkeypatch.setattr(builder, 'source_hashes', lambda: {'source': 'hash'})
+    monkeypatch.setattr(builder, 'validate_schemas', lambda generation: None)
     monkeypatch.setattr(builder, 'discover_toolchain', lambda *args: (
         {'cmake': 'cmake', 'cann': '/toolkit', 'package_paths': {'torch_npu': '/torch_npu'}}, {}))
     calls = []
