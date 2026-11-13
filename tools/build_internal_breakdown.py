@@ -59,14 +59,17 @@ def build(*,output,log_dir,soc='ascend910b4',output_dir=None,jobs=2,timeout=1800
     _phase('internal-configure',args,**common)
     _phase('internal-compile',[toolchain['cmake'],'--build',str(cmake),'--parallel',str(jobs)],**common)
     artifacts=json.loads((cmake/'build_manifest.json').read_text())
+    if artifacts.get('soc') != soc:
+        raise ValueError('diagnostic artifact SoC does not match requested SoC')
     for key in ('library','kernel_library'):
         path=Path(artifacts[key]).resolve()
         if not path.is_relative_to(cmake.resolve()) or not path.is_file():raise ValueError('missing diagnostic artifact')
         artifacts[key+'_sha256']=digest(path)
     if source_hashes()!=hashes:raise RuntimeError('sources changed during build; refusing stale diagnostic library')
-    receipt=dict(status='built',schema_id=SCHEMA_ID,signature=signature,source_sha256=hashes,
+    receipt=dict(artifacts)
+    receipt.update(status='built',schema_id=SCHEMA_ID,signature=signature,source_sha256=hashes,
                  clock_hz=CLOCK_HZ,clock_source=CLOCK_SOURCE,soc=soc,configuration=config,
-                 generation=generation,device_validation='not_run',**artifacts)
+                 generation=generation,device_validation='not_run')
     atomic_json(receipt_path,receipt);atomic_json(output,receipt)
     return receipt
 
