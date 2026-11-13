@@ -253,6 +253,14 @@ performance result.
 
 Run independent passes with the same benchmark inputs and concurrency:
 
+Run the commands from the repository root on `codex/oscar-perf-profile` after
+`git pull --ff-only`. Stop any service using the configured devices/port first.
+Point AISBench at the host, port and served model in `configs/target.json`.
+**`--run-id bs4` is only a directory label; it does not set batch size.** Set
+concurrency in your AISBench configuration (4 for the BS4 comparison, 8 for
+BS8), and keep the dataset, output length and sampling settings identical
+between passes. Use `--run-id bs8` for the separate BS8 captures.
+
 ```bash
 # Terminal 1: ordinary profiler capture, without internal kernel counters.
 bash scripts/profile_kernel_breakdown.sh --mode normal --run-id bs4 --config configs/target.json
@@ -280,6 +288,14 @@ existing captures are never overwritten. `--log-dir PATH` selects a custom
 directory, and `--finish PATH` finishes that directory. `--plan` prints the
 derived profiler configuration without installation or device access.
 
+Wait for `[oscar-breakdown] READY` before starting AISBench. Once AISBench
+finishes, run the matching `--finish` command in terminal 2 and let terminal 1
+exit normally: it drains requests, stops profiling, flushes counters and cleans
+up the service. Then start the next pass. Do not terminate terminal 1 to finish
+a successful capture. Normal and detailed are separate runs; detailed mode
+does not replay the normal run's saved inputs. No memcache connector is needed,
+and prefix caching follows the target configuration.
+
 Detailed mode builds an independent diagnostic library and preallocates bounded
 counter storage (`--samples 1..8`, default 8; `--max-mib 1..64`, default 64).
 Counters describe sampled actor invocations, not every graph replay. The stop
@@ -302,6 +318,34 @@ python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-normal --section
 # --call-id selects the printed site identity; --engine filters measured engines.
 python3 -m tools.profile_report ./vllm_profile_oscar --engine-audit --engine AI_CPU --skip-trace
 ```
+
+To compare the ordinary OSCAR and native captures, export the native capture
+once, then analyze the existing files:
+
+```bash
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-native-normal --analyze --rank 0 --skip-trace --analysis-timeout 1800
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-normal --compare-baseline logs/kernel-breakdown-bs4-native-normal --rank 0 --skip-trace --top 10
+```
+
+For text-only sharing, save and paste these reports; no raw-file transfer is
+required. The first command summarizes actual engine placement, and the next
+two show sampled internal phases for C4 and C16 across their recorded actors:
+
+```bash
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-normal --engine-audit --rank 0 --skip-trace --top 10 | tee bs4-engines.txt
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-detailed --section breakdown --kernel cluster4 --rank 0 --skip-trace --top 4 | tee bs4-c4-phases.txt
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-detailed --section breakdown --kernel cluster16 --rank 0 --skip-trace --top 4 | tee bs4-c16-phases.txt
+```
+
+`PHASE_PER_ACTOR` reports phase ticks and, when the clock contract is available,
+microseconds per sampled actor invocation. `ACTOR` reports phase work shares;
+neither is an end-to-end latency sum. Use `--actor AIC`, `--actor AIV0` or
+`--actor AIV1` to narrow the report, and `--call-id node-N` with a printed node
+ID to inspect a specific site. Missing internal samples cannot be reconstructed
+from an older ordinary capture; engine auditing can still reuse its exports.
+If offline analysis times out, rerun the analysis command against the same
+directory with `--analysis-timeout 1800`; do not repeat the benchmark just to
+retry export. Once exports exist, omit `--analyze` for faster summaries.
 
 The same `--engine-audit` works on existing `profile_serve.sh` captures and
 native `--profiler-config` directories. It reads **Accelerator Core** (or
