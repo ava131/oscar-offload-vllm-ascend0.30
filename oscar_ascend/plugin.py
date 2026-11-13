@@ -373,6 +373,21 @@ def _patch_attention_registration(module: ModuleType) -> None:
 
 def _patch_passive_runner(module: ModuleType) -> None:
     """Observe native runner boundaries without touching their arguments."""
+    if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
+        def internal_execute(original):
+            def wrapped(runner, scheduler_output, *args, **kwargs):
+                from .internal_breakdown import observer
+                diagnostic = observer()
+                diagnostic.begin_step(scheduler_output)
+                try:
+                    result = original(runner, scheduler_output, *args, **kwargs)
+                except BaseException as error:
+                    diagnostic.end_step(error)
+                    raise
+                diagnostic.end_step()
+                return result
+            return wrapped
+        _patch(module.NPUModelRunner, "execute_model", internal_execute)
     if os.environ.get("OSCAR_FLIGHT_LOG_DIR"):
         def flight_execute(original):
             def wrapped(runner, scheduler_output, *args, **kwargs):
@@ -672,6 +687,16 @@ _callbacks = {
 
 
 def _patch_graph_evidence(module):
+    if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
+        def internal_graph(original):
+            def wrapped(wrapper, *args, **kwargs):
+                from .internal_breakdown import observer
+                context = module.get_forward_context()
+                active = context.cudagraph_runtime_mode == wrapper.runtime_mode
+                with observer().graph_scope(active, context.batch_descriptor):
+                    return original(wrapper, *args, **kwargs)
+            return wrapped
+        _patch(module.ACLGraphWrapper, "__call__", internal_graph)
     if os.environ.get("OSCAR_FLIGHT_LOG_DIR"):
         def flight_graph(original):
             def wrapped(wrapper, *args, **kwargs):
@@ -752,6 +777,60 @@ def _patch_graph_evidence(module):
 
 
 _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
+
+
+def _patch_internal_profile_rpc(module):
+    """Flush on serialized native worker RPC, including when inference is idle."""
+    if not os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
+        return
+    cls = getattr(module, "NPUWorker", None) or getattr(module, "Worker", None)
+    if cls is None:
+        raise OscarHookConflictError("native profiler worker class missing")
+
+    def start(original):
+        def wrapped(worker, *args, **kwargs):
+            result = original(worker, *args, **kwargs)
+            from .internal_breakdown import observer
+            diagnostic = observer()
+            command = json.loads((diagnostic.directory / "control.json").read_text())
+            if command.get("command") != "start":
+                raise RuntimeError("internal profiler start RPC requires matching start control")
+            diagnostic.control("start", command["session_id"], command["capture_id"])
+            diagnostic.control_key = ("start", command["session_id"], command["capture_id"])
+            return result
+        return wrapped
+
+    def stop(original):
+        def wrapped(worker, *args, **kwargs):
+            # Complete and flush while the native profiler still owns the
+            # worker thread; no extra request or background NPU thread.
+            try:
+                from .internal_breakdown import observer
+                diagnostic = observer()
+                command = json.loads((diagnostic.directory / "control.json").read_text())
+                if command.get("command") != "stop":
+                    raise RuntimeError("internal profiler stop RPC requires matching stop control")
+                diagnostic.control("stop", command["session_id"], command["capture_id"])
+                diagnostic.control_key = ("stop", command["session_id"], command["capture_id"])
+            finally:
+                result = original(worker, *args, **kwargs)
+            return result
+        return wrapped
+    if hasattr(cls, "profile"):
+        def profile(original):
+            def wrapped(worker, is_start=True, *args, **kwargs):
+                call = lambda owner, *a, **kw: original(owner, is_start, *a, **kw)
+                return (start(call) if is_start else stop(call))(worker, *args, **kwargs)
+            return wrapped
+        _patch(cls, "profile", profile)
+    elif hasattr(cls, "start_profile") and hasattr(cls, "stop_profile"):
+        _patch(cls, "start_profile", start)
+        _patch(cls, "stop_profile", stop)
+    else:
+        raise OscarHookConflictError("native worker exposes neither profile(bool) nor start/stop_profile")
+
+
+_callbacks["vllm_ascend.worker.worker"] = _patch_internal_profile_rpc
 
 
 def _apply_callback(callback, module: ModuleType) -> None:

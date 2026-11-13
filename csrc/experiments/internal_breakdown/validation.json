@@ -1,0 +1,148 @@
+{
+  "status": "local_validation_passed",
+  "device_execution": "not_run",
+  "actual_graph_replay": "not_run",
+  "performance": "not_run",
+  "cann": "9.3.0",
+  "soc": "ascend910b4",
+  "kernel_sources": [
+    {
+      "source": "csrc/kernels/attention_cv_official_perf_cluster4.cpp",
+      "source_sha256": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+      "generated_sha256": "c7bd2a57faa779087cbe4664ec160e85a00ed528b8048c48fb7cad45b41ef711"
+    },
+    {
+      "source": "csrc/kernels/attention_cv_official_perf_cluster16.cpp",
+      "source_sha256": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+      "generated_sha256": "4b001735242093e63fda30efb435d070794692873ee9dafd9c0a9a4d0f2bb43d"
+    },
+    {
+      "source": "csrc/kernels/attention_cv_official_decode.cpp",
+      "source_sha256": "817a5cbb7738e9ad572e39796838cd915a902c98301c452e21caefe6ceaebc22",
+      "generated_sha256": "68f431210798cd5054e4dd836268289f8ad39c5654f9f95fd233d348927e918a"
+    },
+    {
+      "source": "csrc/kernels/attention_official_tasks.cpp",
+      "source_sha256": "bfcc571b3917fd7f8ee187fe46aac64b5246acfcba0bb6118e5f71ef723cf06c",
+      "generated_sha256": "cfb3f9b66185e46c6de42e8bd02b08bed69031e06678327769828166c8cad473"
+    },
+    {
+      "source": "csrc/kernels/store_aligned_int2.cpp",
+      "source_sha256": "b9c44ddd1cf6c003173c6470d8596e5d1b8d10d8a51862a22694077d4050e134",
+      "generated_sha256": "134bd3efcaf83c8bfde397e0067b3a2c654b45626f0112998dbc5be469de1733"
+    },
+    {
+      "source": "csrc/kernels/merge_lse_bf16.cpp",
+      "source_sha256": "ab730d21c619646fe3b40ae5dbc6c72c71b2443b3c82f8b12c1232b1fe6ab864",
+      "generated_sha256": "1450d1f5e2bcc474ccf14818f423758953b0317ffa6dafcdd7b9cecbbd320e18"
+    },
+    {
+      "source": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+      "source_sha256": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+      "generated_sha256": "2852f311ed8e03307477c926394d1e6775fa5a4dad41ff502c0c5a77d3591f0f"
+    },
+    {
+      "source": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+      "source_sha256": "402fd8fa551e73922f5955631763fcca623b475f77ba202feb1ac9ddab6cc728",
+      "generated_sha256": "a763eb044dbf4ee292ecce4c2e2ea517e1da6bc70fcab89842db6d224c5d5b5f"
+    },
+    {
+      "source": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+      "source_sha256": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+      "generated_sha256": "d0475caa37739b0f2ef9340b6c2662789089dfb555cc928eee75e4e4fbfbe3d5"
+    }
+  ],
+  "cann_compile": {
+    "kernel_translation_units": 9,
+    "bindings_translation_units": 5,
+    "status": "compiled_and_linked",
+    "artifacts": {
+      "kernel_library": {
+        "path": "/tmp/oscar-internal-full-cmake/lib/liboscar_internal_kernels_1234567890abcdef.so",
+        "sha256": "4fe4e100196dcbe33a07e88ddec473210865835adf090d78dec2e7481a695776"
+      },
+      "binding_library": {
+        "path": "/tmp/oscar-internal-full-cmake/liboscar_internal_1234567890abcdef.so",
+        "sha256": "48783813e1cbee102d405bb7b7c596dda72dacdcb4f7a8786ea07e61d12e659f"
+      }
+    },
+    "local_notes": [
+      "Fresh CANN directory required; incremental reconfigure reuses transformed preprocessing objects",
+      "Device compiler needed GCC12 include paths; host bindings built with default GCC13 headers and C++20 per installed Torch requirement"
+    ]
+  },
+  "cpu_support": {
+    "status": "bitwise_equal",
+    "operations": [
+      "prepare",
+      "aligned_store_once",
+      "bf16_query_validate",
+      "bf16_merge"
+    ],
+    "bytes": 41624,
+    "sha256": "6b4514c2c54223242441d0a71c88b74b477eebec8d68e947822a672390959574",
+    "canaries": "unchanged",
+    "device_clock_evidence": false
+  },
+  "cpu_cv": {
+    "status": "bitwise_equal",
+    "mode": "resident_c4_lazy_enabled",
+    "fixture": "cluster_pipeline_20261113 c4_0 small",
+    "eligible_clusters": 2,
+    "independent_tail_leaders": 2,
+    "task_count": 516,
+    "dequant_mode": 0,
+    "canaries": "unchanged",
+    "inputs": "unchanged",
+    "oracle": true,
+    "partial_max_abs": 0.00055027,
+    "lse_max_abs": 9.53674e-07,
+    "output_max_abs": 0.000324726,
+    "exports": {
+      "partial.bin": {
+        "bytes": 3170304,
+        "sha256": "78f435add1144e56d1af13820070e5ce7d03caa6857940227e08b40a2c207ea0"
+      },
+      "lse.bin": {
+        "bytes": 12384,
+        "sha256": "0baa45b36c6312ef2c02abc1881ad354990198aa18aaf0138e15ba127988948d"
+      },
+      "status.bin": {
+        "bytes": 4128,
+        "sha256": "2e534ef0107d592d1706ac38ad58596b85ef3375d360a6d669f974792df5cb5a"
+      },
+      "output.bin": {
+        "bytes": 1056768,
+        "sha256": "00ba58fe56a5d1de4317ef4ff8c719a5897790afed85d924ce409a7e759d1f89"
+      },
+      "output_lse.bin": {
+        "bytes": 4128,
+        "sha256": "a50a2e6407465011eb10a5ba1daff92c2926e349dceebe5e857ac42a5c456b46"
+      },
+      "tasks.bin": {
+        "bytes": 66048,
+        "sha256": "d516f3591b5128a4bde934698f40ec832d90de9f9a592e75334d57abf97a5e48"
+      },
+      "cluster_stats.bin": {
+        "bytes": 1024,
+        "sha256": "ad58324ef55b656b61b9a9f738de6422e377d303bae88693daef7103cee580fe"
+      }
+    },
+    "limitations": [
+      "C16/q4/q1 diagnostic CPU parity not run",
+      "BF16 final inverse not included"
+    ]
+  },
+  "host_tests": {
+    "command": "python -m pytest -q tests/test_internal_breakdown.py tests/test_plugin.py tests/test_profile_breakdown.py tests/test_profile_kernel_breakdown.py",
+    "passed": 57,
+    "scope": [
+      "fixed-buffer fake graph replay",
+      "single mutation routing",
+      "idle profiler RPC stop",
+      "schema rejection",
+      "source-generation coverage",
+      "sidecar identity"
+    ]
+  }
+}
