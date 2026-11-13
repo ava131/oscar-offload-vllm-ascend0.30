@@ -52,6 +52,12 @@ def without_finite_candidate(path, source):
     # Static reviewed bundle hunks, not generated during tests. Reverse only
     # these exact context-bound edits, then retain the original whole-source
     # pins below; any unlisted scheduling/math/ABI edit still fails the hash.
+    # This round adds separate resident/lazy kernels and an opt-in diagnostic
+    # proxy. Reverse reviewed exact hunks before the older pinned overlays.
+    pipeline = json.loads((ROOT / 'tests/fixtures/attention_pipeline_host_overlay.json').read_text())
+    for new, old in pipeline.get(path, []):
+        assert source.count(new) == 1, path
+        source = source.replace(new, old)
     bundle = json.loads((ROOT / 'tests/fixtures/attention_bundle_host_overlay.json').read_text())
     for new, old in bundle.get(path, []):
         assert source.count(new) == 1, path

@@ -245,6 +245,12 @@ caching, devices, port and token budget. It does not change `install_serve.sh`
 or the original configuration. Do not combine it with another timing controller
 or send separate `/start_profile` requests to its service.
 
+The candidate also enables C4 resident K/V and C4/C16 lazy accumulator
+initialization. Their independent switches, preservation checks, and validation
+limits are described in [the implementation note](docs/attention_pipeline_breakdown_20261113.md).
+Real-NPU correctness and speed remain to be measured; compilation is not a
+performance result.
+
 Run independent passes with the same benchmark inputs and concurrency:
 
 ```bash
