@@ -1,0 +1,1517 @@
+{
+  "status": "passed_local_functional_and_compile",
+  "npu_execution": "not_run_user_prohibited",
+  "performance": "not_run_user_prohibited",
+  "model_quality": "not_established",
+  "graph_capture_and_replay": "not_run",
+  "toolkit": "CANN9.3.0 local x86 CPU-debug + Ascend910B4 device compilation",
+  "cann9_1": "not_available_not_verified",
+  "source_sha256": {
+    "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+    "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+    "csrc/kernels/attention_cv_official_resident_cluster4.cpp": "402fd8fa551e73922f5955631763fcca623b475f77ba202feb1ac9ddab6cc728",
+    "csrc/include/oscar_official_pipeline_cluster_launch.h": "e9336f611bf670d676ac28a69d82c73239b9c632a10cc0734eeca9af8bad1a34",
+    "csrc/official_pipeline_attention_bindings.cpp": "9d34b8bc2e5e001e6d2d34d3a1b2a2bd985576d255bedc8f4591a41acb004ee0",
+    "tools/generate_cluster_pipeline_attention.py": "040fd9a4db5b507216118d3f343ccc81dc392db1e315a0a4a0281a1857ef4a93"
+  },
+  "cpu_runs": [
+    {
+      "label": "c4-small",
+      "summary": "/tmp/oscar-cluster-pipeline-c4-small/summary.json",
+      "backend": "official_AscendC_CPU_debug",
+      "npu": "not_run",
+      "performance": "not_run",
+      "optimization_mask": 15,
+      "sources": {
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster16.cpp": "b7cc7e2ec995362ce65cfef6f2ca500f8e33b35523eef50df645f5290eef71ba",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster4.cpp": "5069fa48b89a72d78b269b42c50be833007dd24e3bd05eceda0a62ceec722858",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster4.cpp": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster4.cpp": "edc9e4d223d5c03853aba8d4c48e4a586b39318726e86dea10c89e43c7afbdab",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_resident_cluster4.cpp": "e9c69366cbaf0f285ee8d4c70ef295f9bec2025b37cb83e69e42646932bca98f",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster16.cpp": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster16.cpp": "1bcf9ccfe0181f3103b255f67589845a9d83b4e232baa9aa11561b61326d8264"
+      },
+      "cases": [
+        {
+          "case": "c4:0",
+          "arm": "pipeline_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:0",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:0",
+          "arm": "resident_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:0",
+          "arm": "resident_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        }
+      ],
+      "phases": [
+        {
+          "name": "c4_0-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-small/logs/c4_0-prepare.log"
+        },
+        {
+          "name": "c4_0-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-small/logs/c4_0-control.log"
+        },
+        {
+          "name": "c4_0-pipeline_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-small/logs/c4_0-pipeline_lazy0.log"
+        },
+        {
+          "name": "c4_0-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-small/logs/c4_0-pipeline_lazy1.log"
+        },
+        {
+          "name": "c4_0-resident_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-small/logs/c4_0-resident_lazy0.log"
+        },
+        {
+          "name": "c4_0-resident_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-small/logs/c4_0-resident_lazy1.log"
+        }
+      ],
+      "status": "passed"
+    },
+    {
+      "label": "c16-full",
+      "summary": "/tmp/oscar-cluster-pipeline-c16-full/summary.json",
+      "backend": "official_AscendC_CPU_debug",
+      "npu": "not_run",
+      "performance": "not_run",
+      "optimization_mask": 15,
+      "sources": {
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster16.cpp": "b7cc7e2ec995362ce65cfef6f2ca500f8e33b35523eef50df645f5290eef71ba",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster4.cpp": "5069fa48b89a72d78b269b42c50be833007dd24e3bd05eceda0a62ceec722858",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster4.cpp": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster4.cpp": "edc9e4d223d5c03853aba8d4c48e4a586b39318726e86dea10c89e43c7afbdab",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_resident_cluster4.cpp": "e9c69366cbaf0f285ee8d4c70ef295f9bec2025b37cb83e69e42646932bca98f",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster16.cpp": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster16.cpp": "1bcf9ccfe0181f3103b255f67589845a9d83b4e232baa9aa11561b61326d8264"
+      },
+      "cases": [
+        {
+          "case": "c16:0:full",
+          "arm": "pipeline_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c16:0:full",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        }
+      ],
+      "phases": [
+        {
+          "name": "c16_0_full-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-full/logs/c16_0_full-prepare.log"
+        },
+        {
+          "name": "c16_0_full-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-full/logs/c16_0_full-control.log"
+        },
+        {
+          "name": "c16_0_full-pipeline_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-full/logs/c16_0_full-pipeline_lazy0.log"
+        },
+        {
+          "name": "c16_0_full-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-full/logs/c16_0_full-pipeline_lazy1.log"
+        }
+      ],
+      "status": "passed"
+    },
+    {
+      "label": "c4-matrix",
+      "summary": "/tmp/oscar-cluster-pipeline-c4-matrix/summary.json",
+      "backend": "official_AscendC_CPU_debug",
+      "npu": "not_run",
+      "performance": "not_run",
+      "optimization_mask": 15,
+      "sources": {
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster16.cpp": "b7cc7e2ec995362ce65cfef6f2ca500f8e33b35523eef50df645f5290eef71ba",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster4.cpp": "5069fa48b89a72d78b269b42c50be833007dd24e3bd05eceda0a62ceec722858",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster4.cpp": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster4.cpp": "edc9e4d223d5c03853aba8d4c48e4a586b39318726e86dea10c89e43c7afbdab",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_resident_cluster4.cpp": "402fd8fa551e73922f5955631763fcca623b475f77ba202feb1ac9ddab6cc728",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster16.cpp": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster16.cpp": "1bcf9ccfe0181f3103b255f67589845a9d83b4e232baa9aa11561b61326d8264"
+      },
+      "cases": [
+        {
+          "case": "c4:0:full",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:0:full",
+          "arm": "resident_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:0:full",
+          "arm": "resident_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:1",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:1",
+          "arm": "resident_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:1",
+          "arm": "resident_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:0:both",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        },
+        {
+          "case": "c4:0:both",
+          "arm": "resident_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        },
+        {
+          "case": "c4:0:both",
+          "arm": "resident_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        },
+        {
+          "case": "c4:1:query",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        },
+        {
+          "case": "c4:1:query",
+          "arm": "resident_lazy0",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        },
+        {
+          "case": "c4:1:query",
+          "arm": "resident_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        }
+      ],
+      "phases": [
+        {
+          "name": "c4_0_full-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_full-prepare.log"
+        },
+        {
+          "name": "c4_0_full-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_full-control.log"
+        },
+        {
+          "name": "c4_0_full-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_full-pipeline_lazy1.log"
+        },
+        {
+          "name": "c4_0_full-resident_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_full-resident_lazy0.log"
+        },
+        {
+          "name": "c4_0_full-resident_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_full-resident_lazy1.log"
+        },
+        {
+          "name": "c4_1-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1-prepare.log"
+        },
+        {
+          "name": "c4_1-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1-control.log"
+        },
+        {
+          "name": "c4_1-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1-pipeline_lazy1.log"
+        },
+        {
+          "name": "c4_1-resident_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1-resident_lazy0.log"
+        },
+        {
+          "name": "c4_1-resident_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1-resident_lazy1.log"
+        },
+        {
+          "name": "c4_0_both-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_both-prepare.log"
+        },
+        {
+          "name": "c4_0_both-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_both-control.log"
+        },
+        {
+          "name": "c4_0_both-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_both-pipeline_lazy1.log"
+        },
+        {
+          "name": "c4_0_both-resident_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_both-resident_lazy0.log"
+        },
+        {
+          "name": "c4_0_both-resident_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_0_both-resident_lazy1.log"
+        },
+        {
+          "name": "c4_1_query-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1_query-prepare.log"
+        },
+        {
+          "name": "c4_1_query-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1_query-control.log"
+        },
+        {
+          "name": "c4_1_query-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1_query-pipeline_lazy1.log"
+        },
+        {
+          "name": "c4_1_query-resident_lazy0",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1_query-resident_lazy0.log"
+        },
+        {
+          "name": "c4_1_query-resident_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c4-matrix/logs/c4_1_query-resident_lazy1.log"
+        }
+      ],
+      "status": "passed"
+    },
+    {
+      "label": "mask0",
+      "summary": "/tmp/oscar-cluster-pipeline-mask0/summary.json",
+      "backend": "official_AscendC_CPU_debug",
+      "npu": "not_run",
+      "performance": "not_run",
+      "optimization_mask": 0,
+      "sources": {
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster16.cpp": "b7cc7e2ec995362ce65cfef6f2ca500f8e33b35523eef50df645f5290eef71ba",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster4.cpp": "5069fa48b89a72d78b269b42c50be833007dd24e3bd05eceda0a62ceec722858",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster4.cpp": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster4.cpp": "edc9e4d223d5c03853aba8d4c48e4a586b39318726e86dea10c89e43c7afbdab",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_resident_cluster4.cpp": "402fd8fa551e73922f5955631763fcca623b475f77ba202feb1ac9ddab6cc728",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster16.cpp": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster16.cpp": "1bcf9ccfe0181f3103b255f67589845a9d83b4e232baa9aa11561b61326d8264"
+      },
+      "cases": [
+        {
+          "case": "c4:1",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c4:1",
+          "arm": "resident_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        },
+        {
+          "case": "c16:1:metadata",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin"
+          ]
+        }
+      ],
+      "phases": [
+        {
+          "name": "c4_1-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c4_1-prepare.log"
+        },
+        {
+          "name": "c4_1-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c4_1-control.log"
+        },
+        {
+          "name": "c4_1-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c4_1-pipeline_lazy1.log"
+        },
+        {
+          "name": "c4_1-resident_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c4_1-resident_lazy1.log"
+        },
+        {
+          "name": "c16_1_metadata-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c16_1_metadata-prepare.log"
+        },
+        {
+          "name": "c16_1_metadata-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c16_1_metadata-control.log"
+        },
+        {
+          "name": "c16_1_metadata-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-mask0/logs/c16_1_metadata-pipeline_lazy1.log"
+        }
+      ],
+      "status": "passed"
+    },
+    {
+      "label": "c16-mode1",
+      "summary": "/tmp/oscar-cluster-pipeline-c16-mode1/summary.json",
+      "backend": "official_AscendC_CPU_debug",
+      "npu": "not_run",
+      "performance": "not_run",
+      "optimization_mask": 15,
+      "sources": {
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster16.cpp": "b7cc7e2ec995362ce65cfef6f2ca500f8e33b35523eef50df645f5290eef71ba",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster4.cpp": "5069fa48b89a72d78b269b42c50be833007dd24e3bd05eceda0a62ceec722858",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster4.cpp": "bd3238095597ca884a88ef6179a15dba1ae1f391ed5f9cf1f6f5f8576c5942ec",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "6dfd05582f808fe0ccd844462ce3486ac1895fc849af076624840e7f573649dc",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_finite_cluster4.cpp": "edc9e4d223d5c03853aba8d4c48e4a586b39318726e86dea10c89e43c7afbdab",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_resident_cluster4.cpp": "402fd8fa551e73922f5955631763fcca623b475f77ba202feb1ac9ddab6cc728",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_perf_cluster16.cpp": "ee7af0a620aa1b783117d8ac6843d4716132d9a4930016c733cc6c1e12c9ec1e",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "60afb24d3ffa93642181cbc06272877d24cb018a04abb395dc75c05586b53e71",
+        "/tmp/oscar-perf-profile/csrc/kernels/attention_cv_official_cluster16.cpp": "1bcf9ccfe0181f3103b255f67589845a9d83b4e232baa9aa11561b61326d8264"
+      },
+      "cases": [
+        {
+          "case": "c16:1",
+          "arm": "pipeline_lazy1",
+          "status": "passed",
+          "byte_equal": [
+            "tasks.bin",
+            "partial.bin",
+            "lse.bin",
+            "status.bin",
+            "cluster_stats.bin",
+            "output.bin",
+            "output_lse.bin"
+          ]
+        }
+      ],
+      "phases": [
+        {
+          "name": "c16_1-prepare",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-mode1/logs/c16_1-prepare.log"
+        },
+        {
+          "name": "c16_1-control",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-mode1/logs/c16_1-control.log"
+        },
+        {
+          "name": "c16_1-pipeline_lazy1",
+          "returncode": 0,
+          "log": "/tmp/oscar-cluster-pipeline-c16-mode1/logs/c16_1-pipeline_lazy1.log"
+        }
+      ],
+      "status": "passed"
+    }
+  ],
+  "exact_comparison_count": 22,
+  "source_tests": {
+    "command": "python -m pytest -q tests/test_cluster_pipeline_generation.py tests/test_cluster_perf_generation.py",
+    "passed": 14
+  },
+  "cann_compile": {
+    "status": "passed",
+    "build": "/tmp/oscar-cluster-pipeline-device",
+    "library_sha256": "7265efa3b7f08ca44fdbfcdb80dd19f037a93f16e36e828cbfd7cb2a7aa5e7e2",
+    "log": "/tmp/oscar-cluster-pipeline-device-build-final.log",
+    "log_sha256": "a019414937c5d9f40d2aa2e3e1943ff90b732a3de066e721dc6733b31bcc1c6c",
+    "compiler_stack_record_values_bytes": [
+      32768,
+      32768,
+      32768,
+      32768,
+      32768,
+      32768
+    ],
+    "actual_stack_peak": "not_available"
+  },
+  "resident_c4_l1": {
+    "base_m": 64,
+    "base_n": 64,
+    "base_k": 128,
+    "sdk_l1_bytes": 67584,
+    "external_b1_bytes": 262144,
+    "total_l1_bytes": 329728,
+    "physical_l1_bound_bytes": 524288,
+    "sdk_l0c_bytes": 16384,
+    "usable_l1_bound_bytes": 524160,
+    "depth_a1": 4,
+    "depth_b1": 8,
+    "db_l0a": 2,
+    "db_l0b": 2
+  },
+  "explicit_ub_bytes_per_aiv": {
+    "c4": 159296,
+    "c16": 165440,
+    "changed_from_perf": false
+  },
+  "gm_workspace_changed": false,
+  "source_preprocessor_revision": "C4 small and the start-of-run C16 full source snapshots precede a host-only preprocessor guard around the SDK A2 usable-L1 assertion. The C16 full run spans the CPU binary rebuild, so its source snapshot is not an assertion that every launch used the earlier binary. No executable arithmetic changed. C4 matrix/mask0/C16 mode1 launches use the rebuilt final sources; per-run source snapshots are retained.",
+  "ownership_review": [
+    "IsClusterMember unchanged requires kvbegin<kvend, so lazy cluster always has a first KV iteration.",
+    "Lazy initialization explicitly writes positive-zero acc and original max/sum sentinels before first Softmax; no later init, spill, restore, normalization or error priority changes.",
+    "Post-softmax V->MTE3 spill and PIPE_MTE3 PReady unchanged; first atomic PV cannot observe poisoned GM.",
+    "Final RestoreState remains because final Cube FP32 atomic results live in GM.",
+    "Resident K/V use distinct128KiB NZ B1 slices. MTE1->MTE2 drains old readers before overwrite; MTE2->MTE1 makes both new slices visible before Cube.",
+    "Resident C4 preserves QK0,QK1,PV0,QK2,PV1,QK3,PV2,PV3 and original two score slots, all cross-core flags and complete-K FP32 atomic behavior.",
+    "No control/finite/perf/q4/q1/frozen guard source edits."
+  ],
+  "static_audit": {
+    "sync_audit": {
+      "event_count": 129,
+      "findings": [
+        {
+          "code": "SYNC-07",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 256,
+          "message": "CrossCoreSetFlag/WaitFlag 与 Matmul 高阶 API 混用（flagId 冲突风险）",
+          "detail": "高阶 API 内部已用 CrossCoreSetFlag，混用有 flagId 冲突；应删除手写 CrossCore | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-07",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 264,
+          "message": "CrossCoreSetFlag/WaitFlag 与 Matmul 高阶 API 混用（flagId 冲突风险）",
+          "detail": "高阶 API 内部已用 CrossCoreSetFlag，混用有 flagId 冲突；应删除手写 CrossCore | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-07",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 274,
+          "message": "CrossCoreSetFlag/WaitFlag 与 Matmul 高阶 API 混用（flagId 冲突风险）",
+          "detail": "高阶 API 内部已用 CrossCoreSetFlag，混用有 flagId 冲突；应删除手写 CrossCore | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 430,
+          "message": "变量 row 跨流水缺同步: MTE2(MTE2_write)@L428 → S(S_read)@L430",
+          "detail": "row 在 L428 被 MTE2 写入，在 L430 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 439,
+          "message": "变量 row 跨流水缺同步: MTE2(MTE2_write)@L437 → S(S_read)@L439",
+          "detail": "row 在 L437 被 MTE2 写入，在 L439 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 457,
+          "message": "变量 row 跨流水缺同步: MTE2(MTE2_write)@L455 → S(S_read)@L457",
+          "detail": "row 在 L455 被 MTE2 写入，在 L457 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-04",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 556,
+          "message": "CrossCore Set/Wait 个数不一致: flag=kClusterScore0+slot Set=2 Wait=0",
+          "detail": "Set: ['attention_cv_official_pipeline_cluster4.cpp:556', 'attention_cv_official_resident_cluster4.cpp:579']; Wait: [] | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-04",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 582,
+          "message": "CrossCore Set/Wait 个数不一致: flag=kClusterKvReady Set=6 Wait=3",
+          "detail": "Set: ['attention_cv_official_pipeline_cluster16.cpp:1152', 'attention_cv_official_pipeline_cluster16.cpp:1183', 'attention_cv_official_pipeline_cluster4.cpp:1112', 'attention_cv_official_pipeline_cluster4.cpp:1143', 'attention_cv_official_resident_cluster4.cpp:1135', 'attention_cv_official_resident_cluster4.cpp:1166']; Wait: ['attention_cv_official_pipeline_cluster16.cpp:582', 'attention_cv_official_pipeline_cluster4.cpp:540', 'attention_cv_official_resident_cluster4.cpp:561'] | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-04",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 587,
+          "message": "CrossCore Set/Wait 个数不一致: flag=kClusterP0+member Set=3 Wait=1",
+          "detail": "Set: ['attention_cv_official_pipeline_cluster16.cpp:1175', 'attention_cv_official_pipeline_cluster4.cpp:1135', 'attention_cv_official_resident_cluster4.cpp:1158']; Wait: ['attention_cv_official_pipeline_cluster16.cpp:587'] | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-04",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 592,
+          "message": "CrossCore Set/Wait 个数不一致: flag=kClusterP0+slot Set=0 Wait=3",
+          "detail": "Set: []; Wait: ['attention_cv_official_pipeline_cluster16.cpp:592', 'attention_cv_official_pipeline_cluster4.cpp:550', 'attention_cv_official_resident_cluster4.cpp:573'] | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-04",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 592,
+          "message": "CrossCoreWaitFlag 无对应 Set（死等风险）: flag=kClusterP0+slot",
+          "detail": "确认 cube 侧是否漏 SetFlag，或单核场景残留 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 603,
+          "message": "变量 natural 跨流水缺同步: MTE2(MTE2_write)@L600 → V(V_read)@L603",
+          "detail": "natural 在 L600 被 MTE2 写入，在 L603 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 603,
+          "message": "变量 natural 跨流水缺同步: MTE2(MTE2_write)@L601 → V(V_read)@L603",
+          "detail": "natural 在 L601 被 MTE2 写入，在 L603 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 625,
+          "message": "变量 src 跨流水缺同步: MTE2(MTE2_write)@L623 → V(V_read)@L625",
+          "detail": "src 在 L623 被 MTE2 写入，在 L625 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 625,
+          "message": "变量 src 跨流水缺同步: MTE2(MTE2_write)@L624 → V(V_read)@L625",
+          "detail": "src 在 L624 被 MTE2 写入，在 L625 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 626,
+          "message": "变量 natural 跨流水缺同步: MTE2(MTE2_write)@L623 → V(V_read)@L626",
+          "detail": "natural 在 L623 被 MTE2 写入，在 L626 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 626,
+          "message": "变量 natural 跨流水缺同步: MTE2(MTE2_write)@L624 → V(V_read)@L626",
+          "detail": "natural 在 L624 被 MTE2 写入，在 L626 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 628,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@628 (计算@627)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 643,
+          "message": "变量 natural 跨流水缺同步: MTE2(MTE2_write)@L640 → V(V_read)@L643",
+          "detail": "natural 在 L640 被 MTE2 写入，在 L643 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 643,
+          "message": "变量 natural 跨流水缺同步: MTE2(MTE2_write)@L641 → V(V_read)@L643",
+          "detail": "natural 在 L641 被 MTE2 写入，在 L643 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 648,
+          "message": "变量 src 跨流水缺同步: MTE2(MTE2_write)@L646 → V(V_read)@L648",
+          "detail": "src 在 L646 被 MTE2 写入，在 L648 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 648,
+          "message": "变量 src 跨流水缺同步: MTE2(MTE2_write)@L647 → V(V_read)@L648",
+          "detail": "src 在 L647 被 MTE2 写入，在 L648 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 651,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@651 (计算@650)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 660,
+          "message": "变量 local 跨流水缺同步: MTE2(MTE2_write)@L658 → S(S_read)@L660",
+          "detail": "local 在 L658 被 MTE2 写入，在 L660 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 665,
+          "message": "变量 src 跨流水缺同步: MTE2(MTE2_write)@L663 → V(V_read)@L665",
+          "detail": "src 在 L663 被 MTE2 写入，在 L665 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 665,
+          "message": "变量 src 跨流水缺同步: MTE2(MTE2_write)@L664 → V(V_read)@L665",
+          "detail": "src 在 L664 被 MTE2 写入，在 L665 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 668,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@668 (计算@667)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 683,
+          "message": "变量 local 跨流水缺同步: MTE2(MTE2_write)@L681 → S(S_read)@L683",
+          "detail": "local 在 L681 被 MTE2 写入，在 L683 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 700,
+          "message": "变量 local 跨流水缺同步: MTE2(MTE2_write)@L698 → S(S_read)@L700",
+          "detail": "local 在 L698 被 MTE2 写入，在 L700 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 733,
+          "message": "变量 tags 跨流水缺同步: MTE2(MTE2_write)@L726 → S(S_read)@L733",
+          "detail": "tags 在 L726 被 MTE2 写入，在 L733 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 735,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@735 (计算@730)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 735,
+          "message": "变量 tags 跨流水缺同步: MTE2(MTE2_write)@L726 → S(S_read)@L735",
+          "detail": "tags 在 L726 被 MTE2 写入，在 L735 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 753,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@753 (计算@752)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 756,
+          "message": "变量 tags 跨流水缺同步: MTE2(MTE2_write)@L749 → S(S_read)@L756",
+          "detail": "tags 在 L749 被 MTE2 写入，在 L756 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 758,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@758 (计算@753)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 758,
+          "message": "变量 tags 跨流水缺同步: MTE2(MTE2_write)@L749 → S(S_read)@L758",
+          "detail": "tags 在 L749 被 MTE2 写入，在 L758 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 773,
+          "message": "变量 tags 跨流水缺同步: MTE2(MTE2_write)@L766 → S(S_read)@L773",
+          "detail": "tags 在 L766 被 MTE2 写入，在 L773 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 775,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@775 (计算@770)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 775,
+          "message": "变量 tags 跨流水缺同步: MTE2(MTE2_write)@L766 → S(S_read)@L775",
+          "detail": "tags 在 L766 被 MTE2 写入，在 L775 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 776,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@776 (计算@775)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 778,
+          "message": "变量 batch 跨流水缺同步: MTE2(MTE2_write)@L777 → V(V_read)@L778",
+          "detail": "batch 在 L777 被 MTE2 写入，在 L778 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 793,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@793 (计算@792)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 801,
+          "message": "变量 batch 跨流水缺同步: MTE2(MTE2_write)@L800 → V(V_read)@L801",
+          "detail": "batch 在 L800 被 MTE2 写入，在 L801 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 808,
+          "message": "变量 tag 跨流水缺同步: MTE2(MTE2_write)@L806 → S(S_read)@L808",
+          "detail": "tag 在 L806 被 MTE2 写入，在 L808 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 815,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@815 (计算@814)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 818,
+          "message": "变量 batch 跨流水缺同步: MTE2(MTE2_write)@L817 → V(V_read)@L818",
+          "detail": "batch 在 L817 被 MTE2 写入，在 L818 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 831,
+          "message": "变量 tag 跨流水缺同步: MTE2(MTE2_write)@L829 → S(S_read)@L831",
+          "detail": "tag 在 L829 被 MTE2 写入，在 L831 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 838,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@838 (计算@837)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 848,
+          "message": "变量 tag 跨流水缺同步: MTE2(MTE2_write)@L846 → S(S_read)@L848",
+          "detail": "tag 在 L846 被 MTE2 写入，在 L848 被 S 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 855,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@855 (计算@854)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 865,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L864 → V(V_write)@L865",
+          "detail": "scores 在 L864 被 MTE2 写入，在 L865 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 865,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L864 → V(V_read)@L865",
+          "detail": "scores 在 L864 被 MTE2 写入，在 L865 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 872,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L864 → V(V_write)@L872",
+          "detail": "scores 在 L864 被 MTE2 写入，在 L872 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 878,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L864 → V(V_write)@L878",
+          "detail": "scores 在 L864 被 MTE2 写入，在 L878 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 888,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L887 → V(V_write)@L888",
+          "detail": "scores 在 L887 被 MTE2 写入，在 L888 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 888,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L887 → V(V_read)@L888",
+          "detail": "scores 在 L887 被 MTE2 写入，在 L888 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 895,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L887 → V(V_write)@L895",
+          "detail": "scores 在 L887 被 MTE2 写入，在 L895 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 901,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L887 → V(V_write)@L901",
+          "detail": "scores 在 L887 被 MTE2 写入，在 L901 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 905,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L904 → V(V_write)@L905",
+          "detail": "scores 在 L904 被 MTE2 写入，在 L905 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 905,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L904 → V(V_read)@L905",
+          "detail": "scores 在 L904 被 MTE2 写入，在 L905 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 912,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L904 → V(V_write)@L912",
+          "detail": "scores 在 L904 被 MTE2 写入，在 L912 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 918,
+          "message": "变量 scores 跨流水缺同步: MTE2(MTE2_write)@L904 → V(V_write)@L918",
+          "detail": "scores 在 L904 被 MTE2 写入，在 L918 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 947,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@947 (计算@946)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 970,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@970 (计算@969)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 987,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@987 (计算@986)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1099,
+          "message": "变量 acc 跨流水缺同步: MTE2(MTE2_write)@L1085 → V(V_write)@L1099",
+          "detail": "acc 在 L1085 被 MTE2 写入，在 L1099 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1100,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1087 → V(V_write)@L1100",
+          "detail": "stats 在 L1087 被 MTE2 写入，在 L1100 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1100,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1088 → V(V_write)@L1100",
+          "detail": "stats 在 L1088 被 MTE2 写入，在 L1100 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1101,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1087 → V(V_write)@L1101",
+          "detail": "stats 在 L1087 被 MTE2 写入，在 L1101 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1101,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1088 → V(V_write)@L1101",
+          "detail": "stats 在 L1088 被 MTE2 写入，在 L1101 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1122,
+          "message": "变量 acc 跨流水缺同步: MTE2(MTE2_write)@L1108 → V(V_write)@L1122",
+          "detail": "acc 在 L1108 被 MTE2 写入，在 L1122 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1123,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1110 → V(V_write)@L1123",
+          "detail": "stats 在 L1110 被 MTE2 写入，在 L1123 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1123,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1111 → V(V_write)@L1123",
+          "detail": "stats 在 L1111 被 MTE2 写入，在 L1123 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1124,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1110 → V(V_write)@L1124",
+          "detail": "stats 在 L1110 被 MTE2 写入，在 L1124 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1124,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1111 → V(V_write)@L1124",
+          "detail": "stats 在 L1111 被 MTE2 写入，在 L1124 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1139,
+          "message": "变量 acc 跨流水缺同步: MTE2(MTE2_write)@L1125 → V(V_write)@L1139",
+          "detail": "acc 在 L1125 被 MTE2 写入，在 L1139 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1140,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1127 → V(V_write)@L1140",
+          "detail": "stats 在 L1127 被 MTE2 写入，在 L1140 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1140,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1128 → V(V_write)@L1140",
+          "detail": "stats 在 L1128 被 MTE2 写入，在 L1140 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1141,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1127 → V(V_write)@L1141",
+          "detail": "stats 在 L1127 被 MTE2 写入，在 L1141 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1141,
+          "message": "变量 stats 跨流水缺同步: MTE2(MTE2_write)@L1128 → V(V_write)@L1141",
+          "detail": "stats 在 L1128 被 MTE2 写入，在 L1141 被 V 读取，中间无 EnQue/DeQue/SetFlag/WaitFlag/PipeBarrier 同步 | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1186,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1186 (计算@1182)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1190,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1190 (计算@1189)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1209,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1209 (计算@1205)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1213,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1213 (计算@1212)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1222,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1222 (计算@1222)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1226,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1226 (计算@1222)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 1226,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1226 (计算@1224)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1230,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1230 (计算@1229)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1245,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1245 (计算@1245)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 1249,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1249 (计算@1247)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1262,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1262 (计算@1262)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-02",
+          "severity": "红线",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1266,
+          "message": "疑似 V 计算后未同步即 Scalar 读: Scalar@1266 (计算@1264)",
+          "detail": "候选：Vector 计算（如 ReduceSum）后、GetValue 前需 V→S 同步（PipeBarrier<PIPE_V> 或 SetFlag/WaitFlag<V_S>） | 历史 case: cann/ops-transformer PR#3921 (flag_pair) | 修复提示: 补齐缺失的 SetFlag 或 WaitFlag，确保所有路径都触发 SetFlag | diff证据: @@ -595,6 +595,7 @@ __aicore__ inline void MlaPrologVecS1CubS2<MLAPT>::VectorBufferInit() {\n     // ..."
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp",
+          "line": 603,
+          "message": "同一文件 PipeBarrier<PIPE_V> 过多: 17 个",
+          "detail": "行: [603, 606, 623, 625, 641, 745, 762, 779, 792, 813, 945, 963, 990, 996, 1051, 1061, 1159]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_resident_cluster4.cpp",
+          "line": 626,
+          "message": "同一文件 PipeBarrier<PIPE_V> 过多: 17 个",
+          "detail": "行: [626, 629, 646, 648, 664, 768, 785, 802, 815, 836, 968, 986, 1013, 1019, 1074, 1084, 1182]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 643,
+          "message": "同一函数连续 PipeBarrier 过多: 6 个 in __aicore__ void LoadQueriesBatched",
+          "detail": "行: [643, 646, 603, 606, 626, 629]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 643,
+          "message": "同一文件 PipeBarrier<PIPE_V> 过多: 17 个",
+          "detail": "行: [643, 646, 663, 665, 681, 785, 802, 819, 832, 853, 985, 1003, 1030, 1036, 1091, 1101, 1199]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 663,
+          "message": "同一函数连续 PipeBarrier 过多: 6 个 in __aicore__ void LoadQueries",
+          "detail": "行: [663, 665, 623, 625, 646, 648]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 802,
+          "message": "同一函数连续 PipeBarrier 过多: 12 个 in __aicore__ void LoadPrecise",
+          "detail": "行: [802, 819, 832, 853, 762, 779, 792, 813, 785, 802, 815, 836]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 985,
+          "message": "同一函数连续 PipeBarrier 过多: 12 个 in __aicore__ void Softmax",
+          "detail": "行: [985, 1003, 1030, 1036, 945, 963, 990, 996, 968, 986, 1013, 1019]；分析是否可合并"
+        },
+        {
+          "code": "SYNC-09",
+          "severity": "性能",
+          "file": "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp",
+          "line": 1091,
+          "message": "同一函数连续 PipeBarrier 过多: 6 个 in Mul",
+          "detail": "行: [1091, 1101, 1051, 1061, 1074, 1084]；分析是否可合并"
+        }
+      ]
+    },
+    "flow_analyzer": {
+      "frontends": {
+        "csrc/kernels/attention_cv_official_pipeline_cluster16.cpp": "regex",
+        "csrc/kernels/attention_cv_official_pipeline_cluster4.cpp": "regex",
+        "csrc/kernels/attention_cv_official_resident_cluster4.cpp": "regex"
+      },
+      "findings": [],
+      "operation_count": 98
+    },
+    "all_red_findings_have_control_counterpart_after_line_and_scan_multiplicity_normalization": true,
+    "manual_dispositions": {
+      "SYNC-02": "Regex does not expand existing Fence<HardEvent> helpers or preserve function/loop scope. Same red messages exist in controls. Existing MTE2_S/MTE2_V/V_S/V_MTE3/MTE3_V fences retained; new B1 helper explicitly fences MTE1_MTE2 and MTE2_MTE1.",
+      "SYNC-04": "Raw source set/wait counts combine independent kernels and cannot resolve member%2 versus slot or first/prefetch loop paths. Cross-core sequence tests compare against controls exactly; no flag additions/removals.",
+      "SYNC-07": "Inherited high-level Matmul/cross-core coexistence warning; AIC-only Matmul type retains original shareMode/flags. No new cross-core IDs or changed publication pipe. CPU equality is not proof of target-device race freedom.",
+      "SYNC-09": "Existing vector barriers retained intentionally for numerical/ownership constraints; separate scans count repeated same-named methods. No barrier removal claimed."
+    },
+    "limitation": "Heuristic regex audits and CPU-debug cannot establish target-device asynchronous behavior."
+  },
+  "resolved_local_build_issues": [
+    "CANN CPU headers needed local asc/include idirafter",
+    "Resident generated include corrected to shared pipeline launch header",
+    "TOTAL_L1_SIZE assertion scoped to A2 device/CPU architecture because SDK host pass omits the symbol"
+  ],
+  "local_compile_env": {
+    "CPLUS_INCLUDE_PATH": "/usr/include/c++/13:/usr/include/x86_64-linux-gnu/c++/13:/usr/include/c++/13/backward"
+  }
+}
