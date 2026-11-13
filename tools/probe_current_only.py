@@ -71,9 +71,9 @@ def precision_fields(target):
         fields.update(aligned_math=True, cache_format="striped_fp32_v2")
     if official_enabled(target):
         fields.update(official_math=True, cache_format="striped_rotated_fp32_v3")
-        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS
         fields['attention_bundle'] = {flag:target.get(flag,False) for flag in
-            (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS,'experimental_cluster_finite_fastpath')}
+            (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS,*CLUSTER_PIPELINE_FLAGS,'experimental_cluster_finite_fastpath')}
     return fields
 
 

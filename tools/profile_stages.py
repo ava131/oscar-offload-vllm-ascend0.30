@@ -105,6 +105,7 @@ displayTimeUnit changes only Chrome's UI, not the timestamp unit.
             if event["ph"] == "f":
                 for index in device_points.get((event["pid"], event["tid"], event["ts"]), []):
                     flow_phases[index].update(phases)
+    from tools.profile_engines import engine_fields
     output = []
     for index, event in enumerate(device_events):
         args = {_canon(k): v for k, v in event["args"].items()}
@@ -119,5 +120,5 @@ displayTimeUnit changes only Chrome's UI, not the timestamp unit.
                        "phase": phase, "attribution": "trace_correlation" if phase != "unknown" else "unknown",
                        "counters": {k: {"value": n, "unit": _unit(k), "raw": v}
                                     for k, v in event["args"].items() if _counter(k) and (n := _num(v)) is not None},
-                       "source": str(path)})
+                       "source": str(path), "placement": engine_fields(event["args"])})
     return output

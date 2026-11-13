@@ -85,8 +85,8 @@ def test_cluster_schemas_match_control_aliases_and_build_contract():
 
 def test_candidate_selection_is_reversible_and_storage_compatible():
     candidate = variant_config({}, 'candidate')
-    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS
-    candidate.update({flag:False for flag in CLUSTER_PERF_FLAGS})
+    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, CLUSTER_PIPELINE_FLAGS
+    candidate.update({flag:False for flag in (*CLUSTER_PERF_FLAGS,*CLUSTER_PIPELINE_FLAGS)})
     assert candidate['experimental_cluster_finite_fastpath'] is True
     ops = operators_for_config(candidate)
     assert {ops['c4'], ops['c16']} == CLUSTER_FINITE_CV_OPS

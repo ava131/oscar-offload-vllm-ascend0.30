@@ -452,7 +452,12 @@ class AscendRuntimeProvider:
         if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != expected:
             raise OscarReadinessError("visible NPU selection does not match the current target configuration")
         require_production_ops()
-        from .ops.cv_dispatch import cluster_optimization_mask, CLUSTER_PERF_CV_OPS
+        from .ops.cv_dispatch import (cluster_optimization_mask, CLUSTER_PERF_CV_OPS,
+                                     CLUSTER_PIPELINE_CV_MAP, C4_RESIDENT_CV_OP)
+        if self.config.get("experimental_cluster_lazy_acc_init", False):
+            require_capabilities(set(CLUSTER_PIPELINE_CV_MAP.values()))
+        if self.config.get("experimental_c4_resident_kv", False):
+            require_capabilities({C4_RESIDENT_CV_OP})
         if cluster_optimization_mask(self.config):
             require_capabilities(CLUSTER_PERF_CV_OPS)
         if self.config.get("experimental_merge_bf16_output", False):
@@ -515,6 +520,9 @@ class AscendRuntimeProvider:
         if not torch.npu.is_available():
             raise OscarReadinessError("OSCAR production requires an available NPU")
         self.ops = torch.ops.oscar_ascend_ops
+        if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
+            from .internal_breakdown import wrap_ops
+            self.ops = wrap_ops(self.ops)
         self._ready = True
 
     def get_impl_cls(self):

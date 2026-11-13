@@ -236,6 +236,91 @@ Wait for stop/export to complete. Endpoints are **POST `/start_profile` and
 method. Long recording intervals generate large captures and slow exports.
 Profiling itself adds overhead; these timings are not unprofiled benchmarks.
 
+### Explicit normal and detailed kernel passes
+
+`profile_kernel_breakdown.sh` is an additional diagnostic entry point. Each
+command starts one service and owns its native vLLM profiler. It reuses
+`configs/target.json` through a generated copy, including MTP, local prefix
+caching, devices, port and token budget. It does not change `install_serve.sh`
+or the original configuration. Do not combine it with another timing controller
+or send separate `/start_profile` requests to its service.
+
+Run independent passes with the same benchmark inputs and concurrency:
+
+```bash
+# Terminal 1: ordinary profiler capture, without internal kernel counters.
+bash scripts/profile_kernel_breakdown.sh --mode normal --run-id bs4 --config configs/target.json
+# Terminal 2, after READY: run the benchmark, then finish this exact pass.
+ais_bench --models vllm_api_stream_chat --datasets longbenchv2_gen --debug
+bash scripts/profile_kernel_breakdown.sh --mode normal --run-id bs4 --finish
+
+# After the first service exits, terminal 1: bounded internal kernel counters.
+bash scripts/profile_kernel_breakdown.sh --mode detailed --run-id bs4 --config configs/target.json
+# Terminal 2, after READY: repeat the same benchmark, then finish.
+ais_bench --models vllm_api_stream_chat --datasets longbenchv2_gen --debug
+bash scripts/profile_kernel_breakdown.sh --mode detailed --run-id bs4 --finish
+
+# Native baseline: same configuration, OSCAR disabled.
+bash scripts/profile_kernel_breakdown.sh --native --mode normal --run-id bs4 --config configs/target.json
+# After benchmarking:
+bash scripts/profile_kernel_breakdown.sh --native --mode normal --run-id bs4 --finish
+```
+
+The default output directories are
+`logs/kernel-breakdown-bs4-oscar-normal`,
+`logs/kernel-breakdown-bs4-oscar-detailed`, and
+`logs/kernel-breakdown-bs4-native-normal`. Use a fresh run ID for subsequent runs;
+existing captures are never overwritten. `--log-dir PATH` selects a custom
+directory, and `--finish PATH` finishes that directory. `--plan` prints the
+derived profiler configuration without installation or device access.
+
+Detailed mode builds an independent diagnostic library and preallocates bounded
+counter storage (`--samples 1..8`, default 8; `--max-mib 1..64`, default 64).
+Counters describe sampled actor invocations, not every graph replay. The stop
+RPC flushes idle workers before service cleanup; missing or failed rank
+acknowledgements fail the pass. Native closed operators have no OSCAR internal
+phase counters: their placement, durations and available PMU remain observable.
+Instrumentation changes pipeline overlap. Per-actor ticks/phase shares are
+diagnostic work measurements, not production latency. Instrumentation overhead
+is explicitly unavailable unless matched normal/detailed call timing exists.
+
+```bash
+# Reuse raw data; no benchmark rerun is needed for export or reporting.
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-normal --analyze --engine-audit --skip-trace
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-detailed --analyze --engine-audit --skip-trace
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-detailed --section breakdown --rank 0 --skip-trace
+# Optional exact sidecar call/actor and operator-name filters:
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-detailed --section breakdown --kernel cluster4 --actor AIC --skip-trace
+# Attach a separately collected detailed pass explicitly to an ordinary report:
+python3 -m tools.profile_report logs/kernel-breakdown-bs4-oscar-normal --section breakdown --breakdown-dir logs/kernel-breakdown-bs4-oscar-detailed --skip-trace
+# --call-id selects the printed site identity; --engine filters measured engines.
+python3 -m tools.profile_report ./vllm_profile_oscar --engine-audit --engine AI_CPU --skip-trace
+```
+
+The same `--engine-audit` works on existing `profile_serve.sh` captures and
+native `--profiler-config` directories. It reads **Accelerator Core** (or
+**Task Type** in an `op_summary` export), not the operator's Type column.
+AiCPU fallbacks are listed separately even outside the largest kernels.
+`AI_CORE` does not imply pure Cube execution, and `AI_VECTOR_CORE`/`MIX_AIC`
+are not automatically errors. Reference placement comparisons require matching
+exported shape, dtype, format, role and execution mode; missing evidence stays
+unverified. All kernel totals, sampled raw field provenance and duplicate counts
+remain in JSON; complete task records remain in the original exports. Exact IDs link internal sidecars to the owned capture; time
+proximity never invents a task association. Text is bounded to 200 lines/50 KiB
+(comparison output remains within 80 lines/16 KiB).
+
+For an isolated ArgSort dtype/placement check on the target machine:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m tools.probe_argsort_engine --output logs/argsort-probe-unique --device 0
+python3 -m tools.profile_report logs/argsort-probe-unique --analyze --engine-audit --skip-trace
+```
+
+Choose the visible physical device explicitly for that probe. Its six captures
+compare native/candidate Boolean, int32 and int64 sorting, including large
+integers; no general integer-to-float cast is applied. The reported engine is
+established by the target export, not by the warning text or a kernel name.
+
 ### Analyze profiling reports (`tools.profile_report`)
 
 Run these commands from the repository root on `codex/oscar-perf-profile`.

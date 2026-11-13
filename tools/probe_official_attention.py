@@ -27,6 +27,10 @@ WRITER = 'store_aligned_int2_out'
 QUERY_COPY = 'copy_validate_bf16_query_out'
 PREPARE = 'prepare_official_attention_tasks_out'
 SOURCE_PATHS = (
+ 'csrc/kernels/attention_cv_official_pipeline_cluster4.cpp',
+ 'csrc/kernels/attention_cv_official_pipeline_cluster16.cpp',
+ 'csrc/kernels/attention_cv_official_resident_cluster4.cpp',
+ 'csrc/include/oscar_official_pipeline_cluster_launch.h', 'csrc/official_pipeline_attention_bindings.cpp',
  'csrc/kernels/attention_cv_official_perf_cluster4.cpp',
  'csrc/kernels/attention_cv_official_perf_cluster16.cpp',
  'csrc/include/oscar_official_perf_cluster_launch.h', 'csrc/official_perf_attention_bindings.cpp',
@@ -167,7 +171,7 @@ def poison(torch, buffers):
 
 
 def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge=True, operator=None,
-           optimization_mask=0, merge_bf16_output=False):
+           optimization_mask=0, merge_bf16_output=False, lazy_acc_init=False):
     from . import probe_history_reuse as reuse
     if dequant_mode not in (0, 1):
         raise ValueError('explicit prefill0/decode1 dequant_mode required')
@@ -179,10 +183,12 @@ def launch(ops, family, tensors, fixture, buffers, cores, *, dequant_mode, merge
     args += [reuse.BLOCK_TOKENS, fixture['blocks'], reuse.PREFIX, fixture['stride'],
              reuse.SINK, spec.recent_tokens, reuse.SPECULATIVE, spec.splits,
              fixture['scale'], dequant_mode, cores]
-    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_CV_OPS
+    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_CV_OPS, CLUSTER_PIPELINE_CV_OPS
     selected = operator or OPERATORS[family]
-    if selected in CLUSTER_PERF_CV_OPS:
+    if selected in CLUSTER_PERF_CV_OPS | CLUSTER_PIPELINE_CV_OPS:
         args.append(optimization_mask)
+    if selected in CLUSTER_PIPELINE_CV_OPS:
+        args.append(lazy_acc_init)
     getattr(ops, selected)(*args)
     if merge:
         n, h, d, s = fixture['tokens'], spec.heads, spec.dim, 3 * spec.splits
@@ -305,7 +311,8 @@ def run_case(torch, ops, case, device, cores):
     before = {name: value.clone() for name, value in tensors.items()}
     def execute():
         launch(ops, family, tensors, fixture, buffers, cores, dequant_mode=mode, merge=not invalid,
-               operator=operator, optimization_mask=case.get('optimization_mask', 0), merge_bf16_output=merge_bf16)
+               operator=operator, optimization_mask=case.get('optimization_mask', 0), merge_bf16_output=merge_bf16,
+               lazy_acc_init=case.get('lazy_acc_init', False))
     poison(torch, buffers); execute(); torch.npu.synchronize()
     check = check_outputs(torch, fixture, buffers, golden, tasks, family, merge_bf16_output=merge_bf16)
     if not all(_store_bits_equal(torch, before[name], value) for name, value in tensors.items()):
@@ -351,6 +358,7 @@ def run_case(torch, ops, case, device, cores):
                         'final_copy_and_guard': 'passed', 'states': states}
     return {'case': case['shape'].name, 'family': family, 'operator': operator, 'prepare_operator': PREPARE,
             'optimization_mask': case.get('optimization_mask', 0), 'merge_bf16_output': merge_bf16,
+            'lazy_acc_init':case.get('lazy_acc_init',False),
             'dequant_mode': mode, 'status': 'passed', 'all_tasks': tasks.shape[0],
             'check': check, 'graph': graph_report, 'timing': None}
 
@@ -473,7 +481,9 @@ def validate_evidence(report, config=None):
     if config is not None and report.get('attention_bundle') != {
             'optimization_mask':cluster_optimization_mask(config),
             'merge_bf16_output':config.get('experimental_merge_bf16_output',False),
-            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False)}:
+            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False),
+            'c4_resident_kv':config.get('experimental_c4_resident_kv',False),
+            'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)}:
         bad.append('attention_bundle')
     if config is not None and config.get('experimental_merge_bf16_output',False):
         parity = report.get('merge_bf16_parity',{})
@@ -500,6 +510,7 @@ def validate_evidence(report, config=None):
     if len(rows) != len(plan): return bad + ['complete_case_plan']
     for row, case in zip(rows, plan):
         if config is not None and (row.get('optimization_mask') != cluster_optimization_mask(config)
+                or row.get('lazy_acc_init',False) != config.get('experimental_cluster_lazy_acc_init',False)
                 or row.get('merge_bf16_output') != config.get('experimental_merge_bf16_output',False)):
             bad.append(case['shape'].name + '.attention_bundle')
         if any(row.get(k) != v for k, v in {'case': case['shape'].name, 'family': case['family'],
@@ -551,7 +562,8 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
     rows = []
     for case in case_plan():
         case = {**case, 'operator': operators[case['family']], 'optimization_mask':mask,
-                'merge_bf16_output':merge_bf16}
+                'merge_bf16_output':merge_bf16,
+                'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)}
         row = run_case(torch, torch.ops.oscar_ascend_ops, case, device, cores); rows.append(row)
         print('OFFICIAL_PROBE ' + json.dumps({'case': row['case'], 'status': row['status']}), flush=True)
         gc.collect(); torch.npu.empty_cache()
@@ -560,7 +572,9 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
     report = {'status': 'passed', 'contract': CONTRACT, 'cache_format': CACHE_FORMAT, 'slot_bytes': 144,
         'merge_bf16_parity':merge_parity,
         'attention_bundle':{'optimization_mask':mask, 'merge_bf16_output':merge_bf16,
-                            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False)},
+                            'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False),
+                            'c4_resident_kv':config.get('experimental_c4_resident_kv',False),
+                            'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)},
         'runtime_precision': runtime_precision(config),
         'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': operators,
         'acceptance_sha256': digest(ACCEPTANCE), 'oracle_sha256': digest(ROOT / 'tools/official_reference.py'),

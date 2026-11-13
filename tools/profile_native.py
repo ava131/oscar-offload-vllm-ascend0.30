@@ -40,7 +40,8 @@ def capture_rank(source):
 def evidence(root, rank=None, skip_trace=False, window=None):
     from tools.profile_report import kernel_stats, reconcile, shapes
     from tools.profile_stages import parse_stages
-    from tools.summarize_timer import parse_csv, _union
+    from tools.summarize_timer import _union
+    from tools.profile_engines import read_tasks, task_exports, audit, aicpu_exports
     missing = ['native vLLM capture: workload completion, request/cache/MTP statistics and step shapes unavailable',
                'native capture is an unsegmented interval; not a verified decode/prefill window; no normalized comparison']
     result = dict(run={'source': 'vllm_profiler_config'}, windows=[], missing=missing,
@@ -56,8 +57,9 @@ def evidence(root, rank=None, skip_trace=False, window=None):
             continue
         reasons = ['step count, shape and host scope metadata unavailable']
         output = source / 'ASCEND_PROFILER_OUTPUT'
-        files = sorted(output.glob('kernel_details*.csv'))
-        tasks = parse_csv(files[0], reasons) if len(files) == 1 else []
+        files = task_exports(output)
+        tasks = read_tasks(files[0], reasons) if len(files) == 1 else []
+        auxiliary = aicpu_exports(output,files,reasons)
         if len(files) != 1:
             reasons.append(f'expected one kernel_details export, found {len(files)}; use --analyze for raw data')
         trace = output / 'trace_view.json'
@@ -72,6 +74,9 @@ def evidence(root, rank=None, skip_trace=False, window=None):
         groups = defaultdict(list)
         for task in tasks:
             groups[task['device_id']].append(task)
+        for task in [*auxiliary,*trace_tasks]:
+            if task.get('placement',{}).get('engine')=='AI_CPU':
+                groups.setdefault(task.get('device_id'),[])
         if not groups:
             groups[None] = []
         for device, rows in groups.items():
@@ -95,7 +100,9 @@ def evidence(root, rank=None, skip_trace=False, window=None):
                 busy_union_ms=_union(intervals) if complete else None,
                 kernels=dict(kernels), families=dict(families), kernel_stats=kernel_stats(rows),
                 shape=shapes([]), attribution=attribution, stages=stages,
-                host_inclusive_ms={}, host_exclusive_ms={}, missing=issues))
+                host_inclusive_ms={}, host_exclusive_ms={}, missing=issues,
+                placement=audit(rows, [t for t in trace_tasks if t.get('device_id') == device],
+                    [t for t in auxiliary if t.get('device_id') == device])))
     if rank is not None and not result['windows']:
         missing.append(f'no capture with verified rank={rank}')
     return result

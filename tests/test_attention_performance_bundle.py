@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize('bundle', COMBINATIONS)
 def test_all64_actual_forward_and_shared_startup_selection(bundle):
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order as forward
-    config = variant_config({**variant_config({}, 'candidate'), **bundle}, None)
+    config = variant_config({**variant_config({}, 'candidate'), 'experimental_c4_resident_kv':False, 'experimental_cluster_lazy_acc_init':False, **bundle}, None)
     mask = sum(bit for flag,bit in CLUSTER_PERF_FLAGS.items() if bundle[flag])
     assert cluster_optimization_mask(config) == mask
     name = ('attention_cv_official_perf_cluster4_out' if mask

@@ -78,14 +78,21 @@ def shapes(steps):
 
 
 def evidence(root, rank=None, skip_trace=False, window=None):
-    from tools.summarize_timer import parse_csv, _union, _task_key
+    from tools.summarize_timer import _union, _task_key
+    from tools.profile_engines import read_tasks, task_exports, audit, aicpu_exports
     from tools.profile_recovery import exclusive_scopes as _exclusive_scopes
     from tools.profile_stages import parse_stages
     root = Path(root)
     captures = root if root.name == 'profiles' else root / 'profiles'
     if not any(captures.glob('rank*/**/window.json')) and not (captures.parent / 'run.json').exists():
         from tools.profile_native import evidence as native_evidence
-        return native_evidence(root, rank, skip_trace, window)
+        result = native_evidence(root, rank, skip_trace, window)
+        owner = read(captures.parent / 'kernel-breakdown-run.json', {})
+        if owner:
+            result['diagnostic_run'] = owner
+            from tools.profile_breakdown import evidence as internal_evidence
+            result['internal'] = internal_evidence(captures.parent, owner, rank)
+        return result
     run = read(captures.parent / 'run.json', {})
     result = dict(run=run, windows=[], missing=[], transfers={})
     if run.get('status') != 'finished':
@@ -104,12 +111,13 @@ def evidence(root, rank=None, skip_trace=False, window=None):
         missing = []
         recorded = [s for s in raw.get('steps', []) if s.get('recorded')]
         tasks = []
-        csvs = sorted(path.parent.rglob('kernel_details*.csv'))
+        csvs = task_exports(path.parent)
         # Multiple exported copies are ambiguous: never sum them.
         if len(csvs) != 1:
             missing.append(f'expected one kernel_details export, found {len(csvs)}')
         else:
-            tasks = parse_csv(csvs[0], missing)
+            tasks = read_tasks(csvs[0], missing)
+        placement_tasks = list(tasks)
         unique = {}
         for index, task in enumerate(tasks):
             unique[_task_key(task) or ('missing_timestamp', index)] = task
@@ -163,7 +171,8 @@ def evidence(root, rank=None, skip_trace=False, window=None):
                       kernels=dict(kernels), kernel_stats=kernel_stats(tasks), shape=shapes(recorded),
                       attribution=attribution, families=dict(families), stages=dict(stages),
                       host_inclusive_ms=dict(host), host_exclusive_ms=dict(exclusive), missing=missing,
-                      setup_ms=raw.get('setup_ms'), finalize_ms=raw.get('finalize_ms'))
+                      setup_ms=raw.get('setup_ms'), finalize_ms=raw.get('finalize_ms'),
+                      placement=audit(placement_tasks, trace_tasks, aicpu_exports(path.parent,csvs,missing)))
         result['windows'].append(window)
     if run.get('mode') != 'control':
         for name in ('early', 'decode'):
@@ -223,8 +232,22 @@ def evidence(root, rank=None, skip_trace=False, window=None):
     return result
 
 
-def report(root, rank=None, top=10, section='all', skip_trace=False):
+def attach_internal(result, directory, rank):
+    """Explicit sidecar selection is independent evidence, never a task join."""
+    from tools.profile_breakdown import evidence as internal_evidence
+    directory = Path(directory)
+    owner_root = directory.parent if directory.name == 'internal' else directory
+    owner = read(owner_root / 'kernel-breakdown-run.json', {})
+    result['internal'] = internal_evidence(owner_root, owner, rank)
+    result['internal']['source_run'] = str(owner_root)
+    result['internal']['source_capture_id'] = owner.get('capture_id')
+
+
+def report(root, rank=None, top=10, section='all', skip_trace=False, kernel=None, call=None, actor=None,
+           breakdown_dir=None, engine=None):
     result = evidence(root, rank, skip_trace)
+    if breakdown_dir is not None:
+        attach_internal(result, breakdown_dir, rank)
     root = Path(root)
     destination = root.parent if root.name == 'profiles' else root
     destination.mkdir(parents=True, exist_ok=True)
@@ -234,6 +257,7 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
         lines.append(f'ANALYSIS_SCOPE rank={rank}; other ranks not analyzed; full-rank conclusions deferred.')
     if skip_trace:
         lines.append('ANALYSIS_SCOPE trace processing skipped; target/MTP device attribution deferred.')
+        lines.append('ENGINE_SCOPE CSV evidence only; trace-only AiCPU coverage unavailable.')
     run = result['run']
     lines.append('WORKLOAD ' + json.dumps(run.get('workload', {}), separators=(',', ':')))
     config = run.get('config', {})
@@ -259,6 +283,15 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
             lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
         if w['missing']:
             lines.append('  MISSING ' + '; '.join(w['missing']))
+    if section in ('all', 'placement'):
+        from tools.profile_engines import lines as placement_lines
+        for w in windows:
+            lines.append(f"ENGINE_SCOPE rank={w['rank']} window={w['window']} source={w.get('source', 'managed')}")
+            lines.extend(placement_lines(w.get('placement', {}), top if section == 'placement' else 3, kernel, engine))
+    if section == 'breakdown' or section == 'all' and 'internal' in result:
+        from tools.profile_breakdown import lines as internal_lines, evidence as internal_evidence
+        data = result.get('internal') or internal_evidence(destination, result.get('diagnostic_run', {}), rank)
+        lines.extend(internal_lines(data, top, kernel, call, actor))
     if section in ('all', 'kernels', 'host', 'stages'):
         windows = [w for w in windows if w['task_sum_ms'] is not None]
         # Default details: rank with highest task sum per window, never sum ranks.
@@ -270,7 +303,7 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
             for key in (['stages', 'families', 'host_exclusive_ms'] if section == 'all' else ['stages'] if section == 'stages' else ['host_exclusive_ms', 'host_inclusive_ms'] if section == 'host' else []):
                 lines.append('  '+key+' '+json.dumps({k:round(v,3) for k,v in sorted(w[key].items(), key=lambda x:-x[1])[:top]}))
             if section in ('all', 'kernels'):
-                for name, duration in sorted(w['kernels'].items(), key=lambda x:-x[1])[:top]:
+                for name, duration in sorted(((n,v) for n,v in w['kernels'].items() if kernel is None or kernel in n), key=lambda x:-x[1])[:top]:
                     lines.append(f'  {duration:.3f} task-ms {name[:120]}')
     if section in ('all', 'transfers'):
         lines.append('TRANSFER unknown: native capture has no transfer journal' if run.get('source') == 'vllm_profiler_config' else 'TRANSFER disabled/not applicable' if not offload.get('enabled') else 'TRANSFER host elapsed; nested/overlapping phases must not be summed.')
@@ -281,16 +314,29 @@ def report(root, rank=None, top=10, section='all', skip_trace=False):
                 continue
             for phase, data in sorted(phases.items(), key=lambda x:-x[1]['total_s'])[:(top if section == 'transfers' else 3)]:
                 lines.append(f"  {name} {phase} n={data['count']} total_s={data['total_s']:.3f} max_s={data['max_s']:.3f} failures={data['failed']}")
-    if len(lines) > 77:
-        lines = lines[:76]+['Details omitted; use --section kernels|stages|host|transfers|reuse --rank N.']
-    return '\n'.join(lines).encode()[:15800].decode(errors='ignore')+'\nOSCAR_PROFILE_SUMMARY_END'
+    return bounded_text(lines, 'OSCAR_PROFILE_SUMMARY_END')
 
 
-def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode', pmu=False):
+def bounded_text(lines, end, max_lines=200, max_bytes=50*1024):
+    out = []
+    for line in lines:
+        if len(out) >= max_lines-3 or len(('\n'.join(out+[line,end])).encode()) > max_bytes-128:
+            out.append('Details omitted; full evidence retained in JSON. Narrow --section/--rank/--kernel.')
+            break
+        out.append(line)
+    return '\n'.join(out+[end])
+
+
+def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode', pmu=False,
+            breakdown_dir=None, kernel=None, call=None, actor=None, engine=None):
     results = {name:evidence(path, rank, skip_trace, window) for name,path in
                (('baseline', baseline), ('oscar', candidate))}
+    if breakdown_dir is not None:
+        attach_internal(results['oscar'], breakdown_dir, rank)
     lines = ['OSCAR_PROFILE_COMPARISON_BEGIN',
              f'rank={rank}; instrumented task sums, not wall time; exact shapes unverified']
+    if skip_trace:
+        lines.append('ENGINE_SCOPE CSV evidence only; trace-only AiCPU coverage unavailable.')
     for label, result in results.items():
         for reason in result['missing']:
             lines.append(f'MISSING {label}: {reason}')
@@ -301,6 +347,10 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
             lines.append(f"HEADLINE {label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
     for cw in results['oscar']['windows']:
         bw = next((w for w in results['baseline']['windows'] if w['window']==cw['window']), None)
+        if bw:
+            from tools.profile_engines import compare_placement
+            cw['placement_comparison'] = compare_placement(cw.get('placement', {}), bw.get('placement', {}))
+            lines.append('PLACEMENT_COMPARE exact shape/dtype/format evidence retained; role/mode matching unverified; no inferred Cube requirement.')
         if bw and cw['window'] != 'native' and cw['task_sum_ms'] is not None and bw['task_sum_ms'] is not None:
             names = set(bw['families']) | set(cw['families'])
             delta = {n:round(cw['families'].get(n,0)-bw['families'].get(n,0),3) for n in names}
@@ -312,11 +362,18 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
             lines.append(f"{label} {w['window']} steps={w['steps']} task_ms={w['task_sum_ms']:.3f} busy_ms={w['busy_union_ms']}")
             if w.get('source'):
                 lines.append(f"  SOURCE {w['source']} device={w.get('device_id')}")
+            from tools.profile_engines import lines as placement_lines
+            lines.extend(placement_lines(w.get('placement', {}), 2, kernel, engine))
             lines.append('  FAMILIES '+json.dumps({k:round(v,3) for k,v in sorted(
                 w['families'].items(), key=lambda item:-item[1])[:max(1,min(top,20))]}, separators=(',', ':')))
-            for name, stats in sorted(w['kernel_stats'].items(), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,20))]:
+            for name, stats in sorted(((n,v) for n,v in w['kernel_stats'].items() if kernel is None or kernel in n), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,20))]:
                 compact = {k:(round(v,6) if isinstance(v, float) else v) for k,v in stats.items() if k != 'counters'}
                 lines.append('  '+name+' '+json.dumps(compact, separators=(',', ':')))
+    for label, result in results.items():
+        if 'internal' in result:
+            from tools.profile_breakdown import lines as internal_lines
+            lines.append('INTERNAL_SOURCE '+label+' '+str(result['internal'].get('source_run','owned diagnostic run')))
+            lines.extend(internal_lines(result['internal'], top, kernel, call, actor))
     # Both sides' operator summaries precede verbose coverage/PMU diagnostics.
     for label, result in results.items():
         for w in result['windows']:
@@ -330,7 +387,7 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
             lines.append('  HOST scope coverage '+json.dumps(sorted(w['host_exclusive_ms'])))
             if not pmu:
                 continue
-            for name, stats in sorted(w['kernel_stats'].items(), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,20))]:
+            for name, stats in sorted(((n,v) for n,v in w['kernel_stats'].items() if kernel is None or kernel in n), key=lambda item:-item[1]['total_ms'])[:max(1,min(top,20))]:
                 counters = [(n,v) for n,v in stats['counters'].items() if 'ratio' in n.lower() and any(k in n.lower() for k in ('mac','vec','scalar','mte'))]
                 if counters:
                     lines.append('    PMU '+name+' '+json.dumps(dict(counters), separators=(',', ':')))
@@ -339,13 +396,7 @@ def compare(candidate, baseline, rank=0, skip_trace=True, top=8, window='decode'
     if destination.name == 'profiles':
         destination = destination.parent
     (destination/'profile-comparison.json').write_text(json.dumps(results, indent=2))
-    bounded = []
-    for line in lines:
-        if len(bounded) >= 76 or len(('\n'.join(bounded+[line])).encode()) > 15000:
-            bounded.append('Details omitted; full evidence in profile-comparison.json.')
-            break
-        bounded.append(line)
-    return '\n'.join(bounded)+'\nOSCAR_PROFILE_COMPARISON_END'
+    return bounded_text(lines, 'OSCAR_PROFILE_COMPARISON_END', 80, 16384)
 
 
 def main():
@@ -356,15 +407,24 @@ def main():
     parser.add_argument('--rank', type=int, choices=range(4))
     parser.add_argument('--top', type=int, default=10)
     parser.add_argument('--pmu', action='store_true', help='append comparison PMU details after both operator summaries')
-    parser.add_argument('--section', choices=['all','kernels','stages','host','transfers','reuse'], default='all')
+    parser.add_argument('--section', choices=['all','kernels','stages','host','transfers','reuse','placement','breakdown'], default='all')
+    parser.add_argument('--kernel', help='substring filter for placement/internal kernel detail')
+    parser.add_argument('--call', '--call-id', dest='call', help='exact internal call site ID')
+    parser.add_argument('--actor', help='exact internal actor label, e.g. AIC or AIV0')
+    parser.add_argument('--engine', help='measured engine filter (also selects internal actor when --actor is omitted)')
+    parser.add_argument('--breakdown-dir', type=Path, help='explicit detailed pass root or its internal directory; never joined by time')
+    parser.add_argument('--engine-audit', action='store_true', help='show measured engine placement (alias for --section placement)')
     parser.add_argument('--analyze', action='store_true')
     parser.add_argument('--skip-trace', action='store_true', help='fast CSV/host report; stage attribution explicitly deferred')
     parser.add_argument('--analysis-timeout', type=int, default=1800, help='seconds per raw capture, not for the whole run')
     args = parser.parse_args()
+    if args.engine_audit:
+        args.section = 'placement'
     if args.compare_baseline is not None:
         if args.analyze:
             parser.error('export each run with --analyze first; comparison reuses existing exports')
-        print(compare(args.directory, args.compare_baseline, 0 if args.rank is None else args.rank, args.skip_trace, args.top, args.window, args.pmu))
+        print(compare(args.directory, args.compare_baseline, 0 if args.rank is None else args.rank, args.skip_trace,
+            args.top, args.window, args.pmu, args.breakdown_dir, args.kernel, args.call, args.actor or args.engine, args.engine))
         return
     captures = args.directory if args.directory.name == 'profiles' else args.directory / 'profiles'
     if args.analyze:
@@ -377,7 +437,8 @@ def main():
                 analyze(args.directory, args.rank, args.analysis_timeout)
             except (ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
                 print(f'[profile-analysis] incomplete: {error}; raw data retained', flush=True)
-            print(report(args.directory, args.rank, max(1, min(args.top, 20)), args.section, args.skip_trace))
+            print(report(args.directory, args.rank, max(1, min(args.top, 20)), args.section, args.skip_trace,
+                args.kernel, args.call, args.actor or args.engine, args.breakdown_dir, args.engine))
             return
         if not run.get('lifecycle', {}).get('cleanup_complete') or run.get('resource_release', {}).get('status') != 'passed':
             parser.error('offline SDK analysis requires confirmed owned-service cleanup and NPU memory release')
@@ -388,7 +449,8 @@ def main():
             resume(captures, rank=args.rank, timeout=args.analysis_timeout)
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             print(f'[profile-analysis] incomplete: {error}; raw data retained; rerun the same command', flush=True)
-    print(report(args.directory, args.rank, max(1, min(args.top, 20)), args.section, args.skip_trace))
+    print(report(args.directory, args.rank, max(1, min(args.top, 20)), args.section, args.skip_trace,
+        args.kernel, args.call, args.actor or args.engine, args.breakdown_dir, args.engine))
 
 
 if __name__ == '__main__':

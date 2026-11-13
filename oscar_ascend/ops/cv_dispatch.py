@@ -40,6 +40,11 @@ CLUSTER_FINITE_CV_OPS = frozenset(CLUSTER_FINITE_CV_MAP.values())
 CLUSTER_PERF_CV_MAP = {f"attention_cv_official_cluster{size}_out":
                      f"attention_cv_official_perf_cluster{size}_out" for size in (4, 16)}
 CLUSTER_PERF_CV_OPS = frozenset(CLUSTER_PERF_CV_MAP.values())
+CLUSTER_PIPELINE_CV_MAP = {f"attention_cv_official_cluster{size}_out":
+                         f"attention_cv_official_pipeline_cluster{size}_out" for size in (4, 16)}
+C4_RESIDENT_CV_OP = "attention_cv_official_resident_cluster4_out"
+CLUSTER_PIPELINE_CV_OPS = frozenset(CLUSTER_PIPELINE_CV_MAP.values()) | {C4_RESIDENT_CV_OP}
+CLUSTER_PIPELINE_FLAGS = ("experimental_c4_resident_kv", "experimental_cluster_lazy_acc_init")
 CLUSTER_PERF_FLAGS = {
     "experimental_cluster_resident_stats": 1,
     "experimental_cluster_cached_softmax_tiling": 2,
@@ -65,6 +70,13 @@ def validate_attention_bundle(config):
     mask = cluster_optimization_mask(config)
     if mask and not config.get("experimental_cluster_finite_fastpath", False):
         raise ValueError("cluster optimizations require cluster finite fastpath")
+    for flag in CLUSTER_PIPELINE_FLAGS:
+        value = config.get(flag, False)
+        if type(value) is not bool:
+            raise ValueError(f"{flag} must be an explicit boolean")
+        if value and not (config.get("experimental_cluster_finite_fastpath", False)
+                          and config.get("experimental_official_math", False)):
+            raise ValueError(f"{flag} requires cluster finite fastpath and official BF16 math")
     for flag in OFFICIAL_FUSION_FLAGS:
         value = config.get(flag, False)
         if type(value) is not bool:
@@ -75,6 +87,10 @@ def validate_attention_bundle(config):
 
 def official_cv_operator(name, config):
     """Preserve q4/q1 and existing shape eligibility; choose cluster implementation only."""
+    if name == "attention_cv_official_cluster4_out" and config.get("experimental_c4_resident_kv", False):
+        return C4_RESIDENT_CV_OP
+    if config.get("experimental_cluster_lazy_acc_init", False):
+        return CLUSTER_PIPELINE_CV_MAP.get(name, name)
     if cluster_optimization_mask(config):
         return CLUSTER_PERF_CV_MAP.get(name, name)
     if config.get("experimental_cluster_finite_fastpath", False):
@@ -104,7 +120,7 @@ CLUSTER_CV_OPS = frozenset({CLUSTER4_CV_OP, FAST_CLUSTER4_CV_OP,
                             C16_L1_REUSE_CV_OP, BF16_C4_CV_OP, BF16_C16_CV_OP,
                             "attention_cv_aligned_cluster4_out", "attention_cv_aligned_cluster16_out",
                             "attention_cv_official_cluster4_out", "attention_cv_official_cluster16_out",
-                            CONTROL_C16_CV_OP}) | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS
+                            CONTROL_C16_CV_OP}) | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS | CLUSTER_PIPELINE_CV_OPS
 FAST_CV_OPS = frozenset({FAST_CV_OP, FAST_Q1_CV_OP, FAST_CLUSTER4_CV_OP})
 MIXED_CV_OPS = frozenset({FAST_BALANCED_CV_OP, FAST_CLUSTER16_CV_OP})
 STRIPED_CV_OPS = frozenset({STRIPED_CV_OP, STRIPED_Q1_CV_OP,

@@ -29,7 +29,7 @@ def test_official_shared_selection_and_contract_are_not_legacy_aligned():
     assert shared.selected_prepare(config) == 'prepare_official_attention_tasks_out'
     assert set(shared.selected_operators(config).values()) == {
         'attention_cv_official_decode_out', 'attention_cv_official_decode_q1_out',
-        'attention_cv_official_perf_cluster4_out', 'attention_cv_official_perf_cluster16_out'}
+        'attention_cv_official_resident_cluster4_out', 'attention_cv_official_pipeline_cluster16_out'}
     fields = shared.precision_fields(config)
     assert fields['official_math'] and fields['cache_format'] == ref.CACHE_FORMAT
     assert fields['performance'] == 'not_run_user_requested'
@@ -178,12 +178,12 @@ def test_official_first_mtp_reports_require_current_cv_not_native_partial():
         row.update(ab_output='official_rotated_FP32_partials_passed',
             ab_lse='official_rotated_FP32_partials_passed', performance='not_run_user_requested',
             native_current_calls={'baseline': 0, 'candidate': 0}, final_inverse_calls=4,
-            bf16_cv_calls={side: {'attention_cv_official_perf_cluster16_out': 1,
+            bf16_cv_calls={side: {'attention_cv_official_pipeline_cluster16_out': 1,
                                  'attention_cv_official_decode_q1_out': 1}
                            for side in ('baseline', 'candidate')},
             real_operator_calls={side: {'prepare_official_attention_tasks_out': 2,
                 'store_aligned_int2_out': 2, 'copy_validate_current_out': 2,
-                'attention_cv_official_perf_cluster16_out': 1, 'attention_cv_official_decode_q1_out': 1}
+                'attention_cv_official_pipeline_cluster16_out': 1, 'attention_cv_official_decode_q1_out': 1}
                 for side in ('baseline', 'candidate')})
         row['decode_after_store']['operator'] = 'attention_cv_official_decode_q1_out'
     probe_first_mtp_current.validate_case_evidence(report, acceptance)

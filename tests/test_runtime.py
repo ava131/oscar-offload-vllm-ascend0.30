@@ -576,6 +576,14 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         def attention_cv_official_perf_cluster4_out(self,*args):self._perf_attention("attention_cv_official_perf_cluster4_out",args)
         def attention_cv_official_perf_cluster16_out(self,*args):self._perf_attention("attention_cv_official_perf_cluster16_out",args)
 
+        def _pipeline_attention(self,name,args):
+            assert type(args[-1]) is bool and args[-1] == _bundle.get("experimental_cluster_lazy_acc_init",False)
+            self._perf_attention(name,args[:-1])
+
+        def attention_cv_official_pipeline_cluster4_out(self,*args):self._pipeline_attention("attention_cv_official_pipeline_cluster4_out",args)
+        def attention_cv_official_pipeline_cluster16_out(self,*args):self._pipeline_attention("attention_cv_official_pipeline_cluster16_out",args)
+        def attention_cv_official_resident_cluster4_out(self,*args):self._pipeline_attention("attention_cv_official_resident_cluster4_out",args)
+
         def copy_validate_current_out(self,values,lse,out,out_lse,status):
             assert _official and values.data_ptr()==w.query_rot_bf16.data_ptr()
             assert lse.data_ptr()==w.lse.data_ptr() and out_lse.data_ptr()==w.final_lse.data_ptr()
@@ -652,8 +660,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_aligned_math"]=False
         selected["experimental_official_math"]=False
         selected["experimental_cluster_finite_fastpath"]=False
-        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
-        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS)})
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS
+        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS, *CLUSTER_PIPELINE_FLAGS)})
         selected["experimental_c16_tuned"]=False
         provider=AscendRuntimeProvider(selected)
         assert provider.config==selected
@@ -669,8 +677,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_aligned_math"] = False
         selected["experimental_official_math"] = False
         selected["experimental_cluster_finite_fastpath"] = False
-        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
-        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS)})
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS
+        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS, *CLUSTER_PIPELINE_FLAGS)})
         selected["experimental_c16_tuned"] = False
         assert selected["experimental_mdl_decode"] is True
         provider = AscendRuntimeProvider(selected)
@@ -684,8 +692,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         selected["experimental_aligned_math"] = _aligned
         selected["experimental_official_math"] = _official
         selected["experimental_cluster_finite_fastpath"] = _official
-        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
-        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS)})
+        from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS
+        selected.update({flag:False for flag in (*CLUSTER_PERF_FLAGS, *OFFICIAL_FUSION_FLAGS, *CLUSTER_PIPELINE_FLAGS)})
         if _bundle is not None:
             selected.update(_bundle)
         selected["experimental_c16_tuned"] = _aligned if _c16_tuned is None else _c16_tuned

@@ -266,9 +266,10 @@ class OscarAttentionImpl(AttentionImpl):
                 cv_name = "attention_cv_aligned_cluster16_control_out"
         cv_name = storage_reader(state, cv_name)
         from ..ops.cv_dispatch import (HYBRID_L1_DECODE_CV_OP, BF16_CV_OPS, ALIGNED_CV_OPS,
-            OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS, CLUSTER_PERF_CV_OPS, cluster_optimization_mask)
+            OFFICIAL_CV_OPS, CLUSTER_FINITE_CV_OPS, CLUSTER_PERF_CV_OPS,
+            CLUSTER_PIPELINE_CV_OPS, cluster_optimization_mask)
         rotation_v = state.rotation_v
-        if cv_name in BF16_CV_OPS | ALIGNED_CV_OPS | OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS:
+        if cv_name in BF16_CV_OPS | ALIGNED_CV_OPS | OFFICIAL_CV_OPS | CLUSTER_FINITE_CV_OPS | CLUSTER_PERF_CV_OPS | CLUSTER_PIPELINE_CV_OPS:
             rotation_v = getattr(state, "rotation_v_bf16", None)
             if rotation_v is None or rotation_v.dtype != torch.bfloat16:
                 raise OscarReadinessError("BF16 attention requires its preallocated natural BF16 V rotation")
@@ -306,7 +307,9 @@ class OscarAttentionImpl(AttentionImpl):
                 state.snapshots.sink_tokens, state.snapshots.recent_tokens,
                 state.snapshots.speculative_tokens, source_splits, self.scale, *mode_args, g.cube_cores,
                 *request_attrs, *((cluster_optimization_mask(self.provider.config),)
-                                  if cv_name in CLUSTER_PERF_CV_OPS else ()))
+                                  if cv_name in CLUSTER_PERF_CV_OPS | CLUSTER_PIPELINE_CV_OPS else ()),
+                *((self.provider.config.get("experimental_cluster_lazy_acc_init", False),)
+                  if cv_name in CLUSTER_PIPELINE_CV_OPS else ()))
         if native_current:
             active = attn_metadata.num_actual_tokens
             if type(active) is not int or not 0 < active <= n:

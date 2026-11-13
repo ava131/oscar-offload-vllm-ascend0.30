@@ -8,6 +8,8 @@ OSCAR scheduling override. No native default is guessed here.
 """
 
 FEATURE_FLAGS = {
+    "c4_resident_kv": "experimental_c4_resident_kv",
+    "cluster_lazy_acc_init": "experimental_cluster_lazy_acc_init",
     "cluster_resident_stats": "experimental_cluster_resident_stats",
     "cluster_cached_softmax_tiling": "experimental_cluster_cached_softmax_tiling",
     "cluster_query_batch": "experimental_cluster_query_batch",
