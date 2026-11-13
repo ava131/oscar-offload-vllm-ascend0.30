@@ -1,4 +1,4 @@
-// Archive #145/#157/#164/#172; complete D.4 original timing reviewed.
+// Archive #145/#157/#164/#172/#176; complete D.4 original timing reviewed.
 // D.4: bounded CV/prepare/store/merge diagnosis; never full history restore;
 // independent counter bank only, original math/ownership preserved; added
 // completion drains perturb overlap and are NOT production speed evidence.
@@ -6,6 +6,10 @@
 #include "kernel_operator.h"
 #include "../../kernels/oscar_common.h"
 namespace oscar_internal {
+// AIC/AIV GlobalTensor layouts differ. Never let the mixed-device linker
+// coalesce out-of-line Recorder/Scope methods across those object layouts.
+// Internal linkage keeps each translation unit and engine's helpers local.
+namespace {
 using namespace AscendC;
 using oscar_ascend_device::Fence;
 constexpr int kPhases=40,kWords=128,kHeader=24,kState=8,kActors=96,kDepth=32;
@@ -81,4 +85,5 @@ struct Scope {Recorder& recorder;int drain;bool entered;
  __aicore__ void Stop(){if(entered){recorder.Leave(drain);entered=false;}}
  __aicore__ ~Scope(){Stop();}
 };
+}
 }

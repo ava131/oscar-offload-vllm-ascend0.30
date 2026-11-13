@@ -28886,3 +28886,11 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 **修复**：补齐C++自报表；loader保持集合严格相等，错误追加missing/extra符号差集。新增候选完整表对拍及loader错误消息回归，并执行原有op_contracts/meta/build-reuse回归。不关闭校验，不归因为用户环境，不修改CANN核、精度或调度。绑定源码改变会使构建签名失效，同一直启命令重新编译；无需清缓存或重新采集profiling。
 
 **验收边界**：51项本地测试及4项subtests通过。未连接真机；修复后现场启动、NPU执行与性能仍待实际运行确认。
+
+## [176] 真机条目（2026-11-13）· diagnostic decode 图启动非法 GM 与跨引擎 Recorder 链接冲突
+
+现场用户回传03:45:29、PID786056–786059的四份plog，均定位 `oscar_attention_cv_official_decode_kernel_diagnostic_2`，scalar invalid GM；后续InplaceCopy/HCCL为异步报错/退出链。不是继续沿用此前schema注册错误。
+
+本地保留CANN对象证明：Recorder包含布局随AIC/AIV变化的GlobalTensor，弱符号Finish被合并为一份；合并版本enabled偏移1424，而AIV对象偏移1568。修改独立诊断timer的helper为匿名命名空间内部链接，保留各引擎布局。生产算子、数值、计数schema及图地址合同不变。具体证据见 `docs/internal_recorder_linkage_20261113.md`。
+
+验证：48项主机回归通过（旧weak合并反例及修复local隔离）；真实CANN AIC/AIV q4/q1编译及合并对象符号检查通过。未连接真机，未宣称用户二进制PC精确映射、图启动或性能已验收。
