@@ -90,9 +90,9 @@ class Observer:
         return current
 
     def _publish(self,enabled):
-        # Scalar fill kernels are ordered with graph replay on the same stream;
-        # no mutable pinned host staging is reused before DMA completion.
-        self._stream()
+        # Model-step fills share the checked submission stream. Control RPC
+        # fills are fenced by device synchronization on both sides in control().
+        # No mutable pinned host staging is reused before DMA completion.
         for selector in self.selectors.values():
             for index,value in enumerate((self.epoch,int(enabled),self.samples,self.batch)):
                 selector[index:index+1].fill_(value)
@@ -106,16 +106,28 @@ class Observer:
                     raise RuntimeError('cannot start an overlapping internal diagnostic session')
                 self.torch.npu.synchronize(self.device)
                 self.epoch+=1;self.batch=0
+                # Control RPC and warmup streams need not be the model stream.
+                # Drain both sides of publication before accepting submissions.
+                self.stream=None
+                try:
+                    self._publish(True)
+                    self.torch.npu.synchronize(self.device)
+                except BaseException:
+                    self._publish(False)
+                    self.torch.npu.synchronize(self.device)
+                    raise
                 self.session=dict(session_id=session_id,capture_id=capture_id,started_wall_time=time.time())
-                self._publish(True)
             elif command=='stop':
                 if not self.session:return
                 if (self.session['session_id'],self.session['capture_id'])!=(session_id,capture_id):
                     raise RuntimeError('diagnostic stop session/capture mismatch')
+                self.torch.npu.synchronize(self.device)
                 self._publish(False)
                 self.torch.npu.synchronize(self.device)
                 try:self.flush()
-                finally:self.session=None
+                finally:
+                    self.session=None
+                    self.stream=None
             else:raise ValueError(f'unknown internal diagnostic command {command}')
 
     def poll(self):
@@ -130,6 +142,7 @@ class Observer:
     def begin_step(self,output=None):
         self.poll()
         if self.session:
+            self._stream()
             self.batch+=1;self._publish(True)
 
     def end_step(self,error=None):
@@ -151,7 +164,7 @@ class Observer:
     def route(self,name,args):
         # Warmup capture may use a private capture stream; its counter selector
         # is disabled. Recording submission and replays use one checked stream.
-        if self.session is not None or self.mode!='graph':self._stream()
+        if self.session is not None:self._stream()
         mode=self.mode
         # Tensor storage identities distinguish graph nodes/layers without
         # reading any tensor values. Eager repeated sites retain one identity.

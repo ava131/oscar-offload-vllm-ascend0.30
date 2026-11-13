@@ -105,7 +105,7 @@ def test_idle_start_stop_does_not_need_another_batch(tmp_path):
     value.begin_step()
     assert value.events==[] and value.session is None
     value.control('start','session','capture')
-    assert value.events==['sync',('enable',True)]
+    assert value.events==['sync',('enable',True),'sync']
     with pytest.raises(RuntimeError,match='mismatch'):value.control('stop','session','other')
     value.control('stop','session','capture')
     assert value.events[-3:]==[('enable',False),'sync','flush'] and value.session is None
@@ -118,6 +118,32 @@ def test_modes_and_stream_safety(tmp_path):
     assert value.mode=='eager'
     value._stream();value.torch.npu.current_stream=lambda:SimpleNamespace(npu_stream=9)
     with pytest.raises(RuntimeError,match='one submission stream'):value._stream()
+
+
+def test_control_stream_is_not_submission_stream(tmp_path):
+    value=lightweight_observer(tmp_path)
+    value.stream=1  # stale warmup identity from older observer lifecycle
+    value.control('start','s','c')  # RPC stream 7
+    assert value.stream is None
+    value.torch.npu.current_stream=lambda:SimpleNamespace(npu_stream=9)
+    value.begin_step()
+    assert value.stream==9
+    value.torch.npu.current_stream=lambda:SimpleNamespace(npu_stream=10)
+    with pytest.raises(RuntimeError,match='one submission stream'):value.begin_step()
+    value.control('stop','s','c')  # control stream 10 is allowed after draining
+    assert value.events[-4:]==['sync',('enable',False),'sync','flush']
+    assert value.stream is None
+
+
+def test_failed_publication_does_not_install_session(tmp_path):
+    value=lightweight_observer(tmp_path)
+    def publish(enabled):
+        value.events.append(('enable',enabled))
+        if enabled:raise RuntimeError('publication failed')
+    value._publish=publish
+    with pytest.raises(RuntimeError,match='publication failed'):value.control('start','s','c')
+    assert value.session is None
+    assert value.events[-2:]==[('enable',False),'sync']
 
 
 @pytest.mark.parametrize('boolean_api',[True,False])
@@ -146,6 +172,8 @@ def test_worker_idle_rpc_and_stop_finally(tmp_path,monkeypatch,boolean_api):
     (tmp_path/'control.json').write_text('{broken')
     with pytest.raises(ValueError):invoke(False)
     assert events[-1]==('native',False)
+    with pytest.raises(ValueError):invoke(True)
+    assert events[-2:]==[('native',True),('native',False)]
     plugin.unregister()
 
 

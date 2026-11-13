@@ -787,16 +787,25 @@ def _patch_internal_profile_rpc(module):
     if cls is None:
         raise OscarHookConflictError("native profiler worker class missing")
 
-    def start(original):
+    def start(original, rollback):
         def wrapped(worker, *args, **kwargs):
             result = original(worker, *args, **kwargs)
-            from .internal_breakdown import observer
-            diagnostic = observer()
-            command = json.loads((diagnostic.directory / "control.json").read_text())
-            if command.get("command") != "start":
-                raise RuntimeError("internal profiler start RPC requires matching start control")
-            diagnostic.control("start", command["session_id"], command["capture_id"])
-            diagnostic.control_key = ("start", command["session_id"], command["capture_id"])
+            try:
+                from .internal_breakdown import observer
+                diagnostic = observer()
+                command = json.loads((diagnostic.directory / "control.json").read_text())
+                if command.get("command") != "start":
+                    raise RuntimeError("internal profiler start RPC requires matching start control")
+                diagnostic.control("start", command["session_id"], command["capture_id"])
+                diagnostic.control_key = ("start", command["session_id"], command["capture_id"])
+            except BaseException:
+                # Native profiling must not remain RECORD after a failed RPC.
+                try:
+                    rollback(worker, *args, **kwargs)
+                except BaseException:
+                    import logging
+                    logging.getLogger(__name__).exception("native profiler rollback failed")
+                raise
             return result
         return wrapped
 
@@ -820,11 +829,13 @@ def _patch_internal_profile_rpc(module):
         def profile(original):
             def wrapped(worker, is_start=True, *args, **kwargs):
                 call = lambda owner, *a, **kw: original(owner, is_start, *a, **kw)
-                return (start(call) if is_start else stop(call))(worker, *args, **kwargs)
+                rollback = lambda owner, *a, **kw: original(owner, False, *a, **kw)
+                return (start(call, rollback) if is_start else stop(call))(worker, *args, **kwargs)
             return wrapped
         _patch(cls, "profile", profile)
     elif hasattr(cls, "start_profile") and hasattr(cls, "stop_profile"):
-        _patch(cls, "start_profile", start)
+        native_stop = cls.stop_profile
+        _patch(cls, "start_profile", lambda original: start(original, native_stop))
         _patch(cls, "stop_profile", stop)
     else:
         raise OscarHookConflictError("native worker exposes neither profile(bool) nor start/stop_profile")

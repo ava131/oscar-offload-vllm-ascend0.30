@@ -28894,3 +28894,11 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 本地保留CANN对象证明：Recorder包含布局随AIC/AIV变化的GlobalTensor，弱符号Finish被合并为一份；合并版本enabled偏移1424，而AIV对象偏移1568。修改独立诊断timer的helper为匿名命名空间内部链接，保留各引擎布局。生产算子、数值、计数schema及图地址合同不变。具体证据见 `docs/internal_recorder_linkage_20261113.md`。
 
 验证：48项主机回归通过（旧weak合并反例及修复local隔离）；真实CANN AIC/AIV q4/q1编译及合并对象符号检查通过。未连接真机，未宣称用户二进制PC精确映射、图启动或性能已验收。
+
+## [177] 真机条目（2026-11-13）· start_profile RPC 被 warmup stream 身份误拒
+
+现场05:23:18、PID799070–799073，四rank在Observer.control(start) → _publish → _stream报one submission stream，/start_profile返回500。此前native profiler已经启动，退出时出现RECORD未正常停止警告。日志另有registerClient线程警告，其原因与是否持续存在尚未验证，不能称已修复。
+
+源码问题：无session的eager warmup绑定了永久stream身份，控制RPC的发布流也被当作模型提交流检查。修复将start/stop作为串行worker上的控制边界，发布前后device synchronize；start清理旧身份，首个采样模型step绑定stream，采样中仍拒绝第二提交流。停用前排空设备工作再发布disabled并排空，之后读取bank。start发布失败不安装session，native profiler启动后诊断失败则调用原生stop回滚。只改变显式诊断路径，不改生产核、图buffer地址、调度或数学。
+
+验证：50项主机测试通过，包括RPC与模型流不同、采样中换流拒绝、失败发布及两种native profile API回滚。未连接真机，现场start/stop与thread callback警告仍待验证。
