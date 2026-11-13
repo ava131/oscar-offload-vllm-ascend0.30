@@ -249,7 +249,9 @@ def runtime_feature_summary(config: dict, variant: str | None) -> dict:
             "bf16_inverse_input_copy_elision": config.get("experimental_inverse_copy_elision", False),
             **({"cluster_finite_operators": ["attention_cv_official_finite_cluster4_out",
                                              "attention_cv_official_finite_cluster16_out"]}
-               if config.get("experimental_cluster_finite_fastpath", False) and not cluster_mask else {}),
+               if config.get("experimental_cluster_finite_fastpath", False) and not cluster_mask
+               and not config.get("experimental_c4_resident_kv", False)
+               and not config.get("experimental_cluster_lazy_acc_init", False) else {}),
             **({"aligned_c16_operator": (official_cv_operator("attention_cv_official_cluster16_out", config) if config.get("experimental_official_math",False) else "attention_cv_aligned_cluster16_out"
                                         if config.get("experimental_c16_tuned", False)
                                         else "attention_cv_aligned_cluster16_control_out")}

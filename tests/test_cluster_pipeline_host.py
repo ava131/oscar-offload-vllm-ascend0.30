@@ -35,6 +35,19 @@ def test_candidate_and_native_flags_and_q1_are_exact():
         assert official_cv_operator(name,config)==name
 
 
+def test_mask_zero_pipeline_telemetry_names_only_actual_operators():
+    config=variant_config({},'candidate')
+    config.update(dict.fromkeys(CLUSTER_PERF_FLAGS,False))
+    summary=runtime_feature_summary(config,None)
+    assert summary['cluster_optimization_mask']==0
+    assert summary['cluster_operators']==['attention_cv_official_resident_cluster4_out',
+                                          'attention_cv_official_pipeline_cluster16_out']
+    assert 'cluster_finite_operators' not in summary
+    config.update(dict.fromkeys(CLUSTER_PIPELINE_FLAGS,False))
+    summary=runtime_feature_summary(config,None)
+    assert summary['cluster_finite_operators']==summary['cluster_operators']
+
+
 @pytest.mark.parametrize('flag',CLUSTER_PIPELINE_FLAGS)
 def test_dependency_and_bool_validation(flag):
     with pytest.raises(ValueError,match='finite fastpath'):
