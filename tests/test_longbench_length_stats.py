@@ -409,3 +409,72 @@ def test_invalid_target_model(tmp_path, monkeypatch, model):
     monkeypatch.setattr(stats, 'TARGET_CONFIG', target)
     with pytest.raises(ValueError, match='model must be a nonempty local path'):
         stats.tokenizer_location(SimpleNamespace(tokenizer_path=None))
+
+
+def test_parallel_and_serial_reports_identical(tmp_path, capsys):
+    make_run(tmp_path, 'one', [{'prompt_tokens': 1, 'correct': 1},
+                              {'prompt_tokens': 1, 'correct': None}])
+    make_run(tmp_path, 'two', [{'prompt_tokens': 1, 'correct': 0},
+                              {'prompt_tokens': 4096, 'correct': 1}])
+    (tmp_path / 'outputs/default/empty').mkdir()
+    log = tmp_path / 'bench.log'
+    log.write_text(''.join(f'Current exp folder: outputs/default/{n}\n' for n in ('one', 'empty', 'two')))
+    serial, parallel = tmp_path / 'serial.csv', tmp_path / 'parallel.csv'
+    assert main([str(log), '--workers', '1', '--csv', str(serial)]) == 0
+    serial_text = capsys.readouterr().out
+    assert main([str(log), '--workers', '3', '--csv', str(parallel)]) == 0
+    parallel_text = capsys.readouterr().out
+    assert serial.read_bytes() == parallel.read_bytes()
+    normalize = lambda text: '\n'.join(line for line in text.splitlines()
+                                      if not line.startswith(('Analyzing ', 'CSV: ')))
+    assert normalize(serial_text) == normalize(parallel_text)
+
+
+def test_tokenizers_isolated_and_runs_actually_concurrent(tmp_path, monkeypatch):
+    import sys
+    import threading
+    import types
+    from tools import longbench_length_stats as stats
+    barrier = threading.Barrier(2, timeout=5)
+    instances = []
+    lock = threading.Lock()
+    model = tmp_path / 'model'
+    model.mkdir()
+
+    class Tokenizer:
+        def __init__(self):
+            self.owner = threading.get_ident()
+
+        def apply_chat_template(self, messages, **kwargs):
+            assert self.owner == threading.get_ident()
+            barrier.wait()  # A sequential implementation cannot pass this test.
+            return [0] * 8
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            instance = Tokenizer()
+            with lock:
+                instances.append(instance)
+            return instance
+
+    monkeypatch.setitem(sys.modules, 'transformers', types.SimpleNamespace(AutoTokenizer=AutoTokenizer))
+    logs = []
+    for name in ('one', 'two'):
+        root = tmp_path / name
+        root.mkdir()
+        _, run = aisbench_run(root, [{'prediction': 'A', 'gold': 'A', 'origin_prompt': 'Question'}], 100)
+        logs.append(f'Current exp folder: {run}\n')
+    log = tmp_path / 'bench.log'
+    log.write_text(''.join(logs))
+    assert main([str(log), '--workers', '2', '--tokenizer', str(model)]) == 0
+    assert len(instances) == 2
+    assert len({t.owner for t in instances}) == 2
+    assert str(model) not in stats.TOKENIZERS
+
+
+@pytest.mark.parametrize('workers', ['0', '-1', '33'])
+def test_invalid_worker_limit(workers):
+    with pytest.raises(SystemExit) as exc:
+        main(['unused.log', '--workers', workers])
+    assert exc.value.code == 2

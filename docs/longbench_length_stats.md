@@ -20,6 +20,27 @@ Use `--bin-size 8192` to change interval width. Colors are disabled when output
 is redirected, when `NO_COLOR` is set, or with `--no-color`. CSV is uncolored;
 an existing output file is never overwritten.
 
+## Multithreading
+
+Runs are processed concurrently: discovery, file reads, answer scoring, and
+offline CPU tokenization all happen inside worker threads. By default, the
+script uses up to eight available CPUs, capped by the number of runs. Set the
+limit explicitly when desired:
+
+```bash
+python ../new_oscar_ascend/tools/longbench_length_stats.py \
+  oscar_pc_fulllongbenchv2_bench_20261113.log --workers 8
+```
+
+`--workers 1` selects serial execution; the accepted range is 1–32. Each worker
+has its own tokenizer instance and counters. Tables, CSVs, and diagnostics are
+merged in log order, so parallel execution preserves serial results. JSONL
+remains streamed per worker; regular JSON files and tokenizer instances consume
+memory per active worker, so reduce the limit if memory is constrained. A single
+run/file and `--inspect` remain sequential. Speedup depends on I/O and tokenizer
+work; Python-only scoring remains subject to the GIL. No benchmark speedup is
+claimed from this offline implementation.
+
 ## Multiple runs in an AISBench log
 
 The script reads `Current exp folder:` and `write summary to` lines to locate

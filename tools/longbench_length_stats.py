@@ -17,7 +17,9 @@ import os
 import re
 from pathlib import Path
 import sys
+import threading
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
 
@@ -203,7 +205,14 @@ def aisbench_args(path, args):
 
 
 TOKENIZERS = {}
+WORKER_STATE = threading.local()
 TARGET_CONFIG = Path(__file__).resolve().parents[1] / 'configs' / 'target.json'
+
+
+def initialize_worker():
+    # Tokenizers may mutate their encoding settings. Never share one instance
+    # across concurrent workers; reuse within each worker across its runs.
+    WORKER_STATE.tokenizers = {}
 
 
 def tokenizer_location(args):
@@ -232,15 +241,16 @@ def sample_length(record, args):
         return select(record, None, LENGTHS, '--length-field')
     tokenizer_path, tokenizer_source = tokenizer_location(args)
     key = str(Path(tokenizer_path).resolve())
-    if key not in TOKENIZERS:
+    cache = getattr(WORKER_STATE, 'tokenizers', TOKENIZERS)
+    if key not in cache:
         if not Path(key).is_dir():
             raise ValueError(f'Tokenizer directory not found: {key} (from {tokenizer_source}); pass --tokenizer /local/model/path to override')
         try:
             from transformers import AutoTokenizer
-            TOKENIZERS[key] = AutoTokenizer.from_pretrained(key, local_files_only=True, trust_remote_code=False)
+            cache[key] = AutoTokenizer.from_pretrained(key, local_files_only=True, trust_remote_code=False)
         except (ImportError, OSError, ValueError) as exc:
             raise ValueError(f'Cannot load local CPU tokenizer: {exc}') from exc
-    tokenizer = TOKENIZERS[key]
+    tokenizer = cache[key]
     prompt = record.get('origin_prompt')
     roles = {'HUMAN': 'user', 'USER': 'user', 'BOT': 'assistant', 'ASSISTANT': 'assistant', 'SYSTEM': 'system'}
     if isinstance(prompt, str):
@@ -451,6 +461,39 @@ def average_runs(reports):
     return {i: sum(v) / len(v) for i, v in values.items()}, {i: len(v) for i, v in values.items()}
 
 
+def analyze_run(run, args):
+    """Isolate all mutable accounting from other workers and the main thread."""
+    local_args = copy.copy(args)
+    local_args.notices = []
+    file_errors, record_errors = [], Counter()
+    result, error = None, None
+    try:
+        result = discover_result(run, local_args, file_errors, record_errors)
+    except (ValueError, OSError, SyntaxError) as exc:
+        error = str(exc)
+    return result, error, file_errors, record_errors, local_args.notices
+
+
+def analyze_runs(runs, args):
+    """Ordered results regardless of completion order, bounded active runs."""
+    workers = min(args.workers, len(runs))
+    if workers <= 1:
+        for run in runs:
+            yield analyze_run(run, args)
+        return
+    with ThreadPoolExecutor(max_workers=workers, initializer=initialize_worker,
+                            thread_name_prefix='longbench') as executor:
+        yield from executor.map(lambda run: analyze_run(run, args), runs)
+
+
+def default_workers():
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(8, cpus))
+
+
 def outcome(record, args):
     if args.prediction_field:
         prediction = field(record, args.prediction_field)
@@ -525,6 +568,8 @@ def parser():
     p.add_argument('--bench-root', type=Path, help='benchmark directory containing outputs/ (for relative or relocated log paths)')
     p.add_argument('--result-glob', help='per-run relative glob selecting one model/dataset, e.g. results/model/LongBenchv2.json')
     p.add_argument('--bin-size', type=int, default=4096, help='tokens per interval (default: 4096)')
+    p.add_argument('--workers', type=int, default=default_workers(),
+                   help='concurrent runs, including loading/scoring/tokenization (1..32; default: up to 8 available CPUs)')
     p.add_argument('--records-field', help='dotted path to JSON record container')
     p.add_argument('--length-field', help='dotted numeric length field; printed verbatim as length basis')
     p.add_argument('--tokenizer', type=Path, help='local tokenizer override; otherwise use saved AISBench model path, then repository configs/target.json model (CPU only)')
@@ -547,6 +592,8 @@ def main(argv=None):
     args.notices = []
     if args.bin_size <= 0:
         p.error('--bin-size must be positive')
+    if not 1 <= args.workers <= 32:
+        p.error('--workers must be between 1 and 32')
     if bool(args.prediction_field) != bool(args.reference_field) or (args.correct_field and args.prediction_field):
         p.error('use --correct-field OR both --prediction-field and --reference-field')
     colored = sys.stdout.isatty() and not args.no_color and 'NO_COLOR' not in os.environ
@@ -598,13 +645,17 @@ def main(argv=None):
             return 0
         if is_log:
             selected = []
-            for run in run_dirs:
-                try:
-                    selected.append(discover_result(run, args, file_errors, rejected_records))
-                except (ValueError, OSError) as exc:
+            print(color(f'Analyzing {len(run_dirs)} runs with {min(args.workers, len(run_dirs))} worker threads...', '36'), flush=True)
+            for run, (result, error, failures, rejected, notices) in zip(run_dirs, analyze_runs(run_dirs, args)):
+                file_errors.extend(failures)
+                rejected_records.update(rejected)
+                args.notices.extend(notices)
+                if error:
                     if not args.skip_invalid:
-                        raise
-                    skipped_runs.append((str(run), str(exc)))
+                        raise ValueError(error)
+                    skipped_runs.append((str(run), error))
+                else:
+                    selected.append(result)
         else:
             path = resolve(args.result_path)
             try:
