@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import ExitStack, closing
 import csv
 import datetime as dt
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import sqlite3
@@ -28,6 +31,74 @@ METRICS = {
     "gap_seconds": "Request gap (seconds)",
     "gap_requests": "Intervening requests (count)",
 }
+TURN_CHUNK_SIZE = 64
+_WORKER_TOKENIZER = None
+_READERS = {}
+
+
+def available_cpus():
+    """Honor process CPU affinity rather than the host-wide CPU count."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+
+
+def configure_tokenizer_threads():
+    # One CPU-heavy task per process; do not multiply this by Rayon/BLAS pools.
+    for name in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[name] = "1"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+def initialize_worker(tokenizer):
+    global _WORKER_TOKENIZER
+    configure_tokenizer_threads()
+    _WORKER_TOKENIZER = tokenizer
+
+
+def reader_connection(path):
+    if path not in _READERS:
+        db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("PRAGMA cache_size=-4096")
+        _READERS[path] = db
+    return _READERS[path]
+
+
+def close_reader(path):
+    db = _READERS.pop(path, None)
+    if db is not None:
+        db.close()
+
+
+def completed_tasks(pool, function, tasks, workers, progress, label):
+    """Completion-order results with bounded submission, not eager Executor.map."""
+    if pool is None:
+        for task in tasks:
+            yield function(task)
+        return
+    source, pending = iter(tasks), set()
+    def refill():
+        while len(pending) < 2 * workers:
+            try:
+                task = next(source)
+            except StopIteration:
+                break
+            pending.add(pool.submit(function, task))
+    refill()
+    try:
+        while pending:
+            done, _ = wait(pending, timeout=10, return_when=FIRST_COMPLETED)
+            if not done:
+                progress(f"{label}: {len(pending):,} tasks in flight")
+            for future in done:
+                pending.remove(future)
+                yield future.result()  # Preserve worker exceptions; never publish success.
+            refill()
+    finally:
+        for future in pending:
+            future.cancel()
 
 
 def parse_history(value: str) -> list[dict]:
@@ -82,7 +153,42 @@ class Progress:
             self.last = now
 
 
-def stage(db, path, progress):
+def parse_batch(batch):
+    records, counts = [], collections.Counter()
+    for n, user, context, date, history, extra in batch:
+        counts["rows"] += 1
+        stamp, messages, errors = None, None, []
+        try:
+            stamp = timestamp(date or "")
+        except ValueError:
+            errors.append("invalid_timestamp")
+        if not user or not context:
+            errors.append("missing_group_key")
+        try:
+            messages = json.dumps(parse_history(history or ""), ensure_ascii=False)
+        except (ValueError, TypeError):
+            errors.append("invalid_history")
+        if extra:
+            errors.append("extra_csv_fields")
+        counts.update(errors)
+        records.append((n, user, context, stamp, messages, ";".join(errors)))
+    return records, counts
+
+
+def csv_batches(reader):
+    batch, size = [], 0
+    for n, row in enumerate(reader, 1):
+        batch.append((n, row.get("user_id"), row.get("context_id"), row.get("create_date"),
+                      row.get("history"), None in row))
+        size += len(row.get("history") or "")
+        if len(batch) >= 256 or size >= 1024 * 1024:
+            yield batch
+            batch, size = [], 0
+    if batch:
+        yield batch
+
+
+def stage(db, path, progress, pool=None, workers=1):
     db.execute("CREATE TABLE requests (row_no INTEGER PRIMARY KEY, user_id TEXT, context_id TEXT, stamp TEXT, messages TEXT, error TEXT, rank INTEGER)")
     counts = collections.Counter()
     csv.field_size_limit(sys.maxsize)
@@ -91,27 +197,16 @@ def stage(db, path, progress):
         required = {"user_id", "context_id", "create_date", "history"}
         if not required.issubset(reader.fieldnames or []):
             raise ValueError(f"CSV missing columns: {sorted(required - set(reader.fieldnames or []))}")
-        for n, row in enumerate(reader, 1):
-            counts["rows"] += 1
-            stamp, messages, errors = None, None, []
-            try:
-                stamp = timestamp(row.get("create_date") or "")
-            except ValueError:
-                errors.append("invalid_timestamp")
-            if not row.get("user_id") or not row.get("context_id"):
-                errors.append("missing_group_key")
-            try:
-                messages = json.dumps(parse_history(row.get("history") or ""), ensure_ascii=False)
-            except (ValueError, TypeError):
-                errors.append("invalid_history")
-            if None in row:
-                errors.append("extra_csv_fields")
-            counts.update(errors)
-            db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                       (n, row.get("user_id"), row.get("context_id"), stamp, messages, ";".join(errors)))
-            if n % 10000 == 0:
+        uncommitted = 0
+        for records, batch_counts in completed_tasks(pool, parse_batch, csv_batches(reader),
+                                                     workers, progress, "Parsing CSV"):
+            counts.update(batch_counts)
+            db.executemany("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, NULL)", records)
+            uncommitted += len(records)
+            if uncommitted >= 10000:
                 db.commit()
-                progress(f"Reading CSV: {n:,} requests")
+                uncommitted = 0
+            progress(f"Reading/parsing CSV: {counts['rows']:,} requests")
     db.commit()
     progress("Sorting requests on disk…", True)
     db.execute("CREATE INDEX request_time ON requests(stamp, row_no)")
@@ -127,7 +222,69 @@ def stage(db, path, progress):
     return counts
 
 
-def analyze(db, tokenizer, output, progress):
+def token_tasks(db, path):
+    # Start expensive ranges first to avoid one large conversation at the tail.
+    query = """SELECT user_id,context_id,COUNT(*) AS n FROM requests
+               WHERE stamp IS NOT NULL AND COALESCE(user_id,'')<>'' AND COALESCE(context_id,'')<>''
+               GROUP BY user_id,context_id ORDER BY n DESC,user_id,context_id"""
+    batch = []
+    for user, context, turns in db.execute(query):
+        for first in reversed(range(0, turns, TURN_CHUNK_SIZE)):
+            batch.append((user, context, first, min(first + TURN_CHUNK_SIZE, turns)))
+            # Amortize IPC for short conversations, while dispatching long ranges individually.
+            if turns > TURN_CHUNK_SIZE or len(batch) >= 16:
+                yield path, batch
+                batch = []
+    if batch:
+        yield path, batch
+
+
+def tokenize_batch(task):
+    path, ranges = task
+    db = reader_connection(path)
+    tokenizer = _WORKER_TOKENIZER
+    results = []
+    query = """SELECT row_no,messages,error FROM requests
+               WHERE user_id=? AND context_id=? AND stamp IS NOT NULL
+               ORDER BY stamp,row_no LIMIT ?"""
+    for user, context, first, stop in ranges:
+        history = []
+        for index, (row_no, raw, error) in enumerate(db.execute(query, (user, context, stop))):
+            if raw is None or error:
+                continue
+            messages = json.loads(raw)
+            user_index = next(i for i, m in enumerate(messages) if m["role"] == "user")
+            response = messages[user_index + 1:]
+            history.extend(messages[:user_index + 1])
+            if index >= first:
+                user_tokens = len(tokenizer.encode(messages[user_index]["content"], add_special_tokens=False))
+                output_tokens = (len(tokenizer.encode(response[0]["content"], add_special_tokens=False))
+                                 if response else None)
+                # Prefix replay does no tokenization. Each requested prompt is still rendered
+                # in full, preserving template-dependent reasoning rules and BPE boundaries.
+                prompt_tokens = len(tokenizer.apply_chat_template(
+                    history, tokenize=True, add_generation_prompt=True))
+                results.append((row_no, user_tokens, output_tokens, prompt_tokens))
+            history.extend(response)
+    return results
+
+
+def tokenize_requests(db, path, pool, workers, progress):
+    db.execute("CREATE TABLE token_counts (row_no INTEGER PRIMARY KEY, user_tokens INTEGER, output_tokens INTEGER, prompt_tokens INTEGER)")
+    db.commit()
+    total = uncommitted = 0
+    for records in completed_tasks(pool, tokenize_batch, token_tasks(db, path), workers, progress, "Tokenizing"):
+        db.executemany("INSERT INTO token_counts VALUES (?,?,?,?)", records)
+        total += len(records)
+        uncommitted += len(records)
+        if uncommitted >= 10000:
+            db.commit()
+            uncommitted = 0
+        progress(f"Tokenizing: {total:,} requests completed using up to {workers:,} workers")
+    db.commit()
+
+
+def analyze(db, output, progress):
     columns = ", ".join(f"{name} REAL" for name in METRICS)
     db.execute(f"CREATE TABLE metrics (conversation INTEGER, turn INTEGER, {columns})")
     db.execute("CREATE TABLE conversations (conversation INTEGER, turns INTEGER)")
@@ -140,7 +297,7 @@ def analyze(db, tokenizer, output, progress):
         writer.writeheader()
         conv_writer = csv.writer(conv_handle)
         conv_writer.writerow(["conversation", "turns", "valid_message_rows", "duration_seconds"])
-        group, history, previous, complete = None, [], None, True
+        group, previous, complete = None, None, True
         conversation = turn = valid = 0
         start = end = None
 
@@ -150,14 +307,18 @@ def analyze(db, tokenizer, output, progress):
                 conv_writer.writerow([conversation, turn, valid, (end - start).total_seconds()])
 
         # Missing timestamps/keys cannot be placed in a conversation; preserve diagnostics.
-        for row_no, error in db.execute("SELECT row_no, error FROM requests WHERE stamp IS NULL OR COALESCE(user_id,'')='' OR COALESCE(context_id,'')=''"):
+        for row_no, error in db.execute("SELECT row_no, error FROM requests WHERE stamp IS NULL OR COALESCE(user_id,'')='' OR COALESCE(context_id,'')='' ORDER BY row_no"):
             writer.writerow({"row_no": row_no, "error": error})
             counts["ungroupable_rows"] += 1
-        query = "SELECT row_no,user_id,context_id,stamp,messages,error,rank FROM requests WHERE stamp IS NOT NULL AND COALESCE(user_id,'')<>'' AND COALESCE(context_id,'')<>'' ORDER BY user_id,context_id,stamp,row_no"
-        for row_no, user, context, stamp, raw, error, rank in db.execute(query):
+        query = """SELECT r.row_no,user_id,context_id,stamp,error,rank,t.user_tokens,t.output_tokens,t.prompt_tokens
+                   FROM requests r LEFT JOIN token_counts t ON r.row_no=t.row_no
+                   WHERE stamp IS NOT NULL AND COALESCE(user_id,'')<>'' AND COALESCE(context_id,'')<>''
+                   ORDER BY user_id,context_id,stamp,r.row_no"""
+        processed = 0
+        for row_no, user, context, stamp, error, rank, user_tokens, output_tokens, prompt_tokens in db.execute(query):
             if (user, context) != group:
                 finish()
-                group, history, previous, complete = (user, context), [], None, True
+                group, previous, complete = (user, context), None, True
                 conversation += 1
                 turn = valid = 0
                 start = dt.datetime.fromisoformat(stamp)
@@ -168,25 +329,18 @@ def analyze(db, tokenizer, output, progress):
                 values["gap_seconds"] = (end - previous[0]).total_seconds()
                 values["gap_requests"] = rank - previous[1] - 1
                 values["previous_output_tokens"] = previous[2]
-            if raw is not None and not error:
-                messages = json.loads(raw)
-                user_index = next(i for i, m in enumerate(messages) if m["role"] == "user")
-                values["user_tokens"] = len(tokenizer.encode(messages[user_index]["content"], add_special_tokens=False))
-                response = messages[user_index + 1:]
-                if response:
-                    values["output_tokens"] = len(tokenizer.encode(response[0]["content"], add_special_tokens=False))
-                else:
+            if not error:
+                if user_tokens is None or prompt_tokens is None:
+                    raise RuntimeError(f"Missing tokenization result for CSV row {row_no}")
+                values["user_tokens"] = user_tokens
+                values["output_tokens"] = output_tokens
+                if output_tokens is None:
                     counts["missing_responses"] += 1
-                history.extend(messages[:user_index + 1])
-                # Full rendering preserves template-specific reasoning/history rules and BPE
-                # boundaries. Summing separately tokenized messages is not exact in general.
-                values["prompt_tokens"] = len(tokenizer.apply_chat_template(
-                    history, tokenize=True, add_generation_prompt=True))
+                values["prompt_tokens"] = prompt_tokens
                 if previous is not None and previous[3] is not None:
                     values["prompt_growth_tokens"] = values["prompt_tokens"] - previous[3]
                 if not complete:
                     counts["prompts_with_incomplete_history"] += 1
-                history.extend(response)
                 valid += 1
                 counts["tokenized_requests"] += 1
             else:
@@ -201,9 +355,10 @@ def analyze(db, tokenizer, output, progress):
             # A missing response means future prompts can only contain known messages.
             if values["output_tokens"] is None:
                 complete = False
-            if counts["tokenized_requests"] % 1000 == 0:
+            processed += 1
+            if processed % 10000 == 0:
                 db.commit()
-            progress(f"Tokenizing: {counts['tokenized_requests']:,} requests; {conversation:,} conversations; current turn {turn:,}")
+            progress(f"Writing metrics: {processed:,} requests; {conversation:,} conversations")
         finish()
     db.commit()
     counts["conversations"] = conversation
@@ -234,8 +389,15 @@ def distribution(db, table, column):
     return result
 
 
+def distribution_task(task):
+    path, metric = task
+    table, column = ("conversations", "turns") if metric == "turns" else ("metrics", metric)
+    return metric, distribution(reader_connection(path), table, column)
+
+
 def report(summary):
     lines = ["CONVERSATION TOKEN STATISTICS", "", f"Tokenizer: {summary['model']}",
+             f"CPU workers: {summary['execution']['workers']:,} (one tokenizer thread per worker)",
              "Grouping: all history per (user_id, context_id); no inactivity cutoff.",
              "Gaps: start-to-start seconds and intervening requests across the entire dataset.",
              "Prompts: reconstructed available history + model chat template; no truncation.",
@@ -264,26 +426,42 @@ def report(summary):
     return "\n".join(lines) + "\n"
 
 
-def run(csv_path, model, output, tokenizer, progress=None):
+def run(csv_path, model, output, tokenizer, progress=None, workers=1):
+    if workers < 1:
+        raise ValueError("workers must be positive")
     progress = progress or Progress()
+    configure_tokenizer_threads()
     output.mkdir(parents=True, exist_ok=False)
+    progress(f"Using {workers:,} CPU workers (spawn); parsing and tokenization run in parallel", True)
     with tempfile.TemporaryDirectory(prefix=".conversation-staging-", dir=output) as temporary:
-        with sqlite3.connect(str(Path(temporary) / "staging.sqlite")) as db:
+        path = str(Path(temporary) / "staging.sqlite")
+        with closing(sqlite3.connect(path)) as db, ExitStack() as resources:
+            resources.callback(close_reader, path)
+            initialize_worker(tokenizer)
+            pool = (resources.enter_context(ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                initializer=initialize_worker, initargs=(tokenizer,))) if workers > 1 else None)
+            # Workers read immutable requests while the parent writes token counts.
+            db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA temp_store=FILE")
             db.execute("PRAGMA cache_size=-32768")
-            counts = stage(db, csv_path, progress)
-            counts.update(analyze(db, tokenizer, output, progress))
+            counts = stage(db, csv_path, progress, pool, workers)
+            tokenize_requests(db, path, pool, workers, progress)
+            counts.update(analyze(db, output, progress))
             progress("Computing exact distributions…", True)
-            stats = {key: distribution(db, "metrics", key) for key in METRICS}
-            stats["turns"] = distribution(db, "conversations", "turns")
+            results = dict(completed_tasks(pool, distribution_task,
+                           ((path, key) for key in [*METRICS, "turns"]), workers, progress, "Distributions"))
+            stats = {key: results[key] for key in [*METRICS, "turns"]}
             with (output / "by_turn.csv").open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(["turn", "requests"] + [f"{k}_{s}" for k in METRICS for s in ("count", "mean")])
                 expressions = ",".join(f"COUNT({k}),AVG({k})" for k in METRICS)
                 writer.writerows(db.execute(f"SELECT turn,COUNT(*),{expressions} FROM metrics GROUP BY turn ORDER BY turn"))
-            summary = dict(schema_version=1, csv=str(csv_path.resolve()), model=str(model),
+            summary = dict(schema_version=2, csv=str(csv_path.resolve()), model=str(model),
                            chat_template=tokenizer.get_chat_template(),
-                           counts=dict(counts), statistics=stats,
+                           counts=dict(sorted(counts.items())), statistics=stats,
+                           execution={"workers": workers, "start_method": "spawn" if workers > 1 else "serial",
+                                      "tokenizer_threads_per_worker": 1, "turn_chunk_size": TURN_CHUNK_SIZE},
                            assumptions={"grouping": ["user_id", "context_id"],
                                         "timestamp_ties": "CSV row order", "gap_scope": "all requests",
                                         "prompt": "reconstructed available history, tokenizer default template options",
@@ -300,7 +478,12 @@ def main(argv=None):
     parser.add_argument("--model", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
+    parser.add_argument("--workers", type=int, default=0,
+                        help="CPU worker processes; 0 (default) uses all CPUs available to this process")
     args = parser.parse_args(argv)
+    if args.workers < 0:
+        parser.error("--workers must be 0 (all available CPUs) or a positive integer")
+    workers = args.workers or available_cpus()
     if args.model is None:
         args.model = Path(json.loads((ROOT / "configs/target.json").read_text())["model"])
     if not args.model.is_dir():
@@ -312,11 +495,12 @@ def main(argv=None):
     os.environ.setdefault("USE_TORCH", "0")
     os.environ.setdefault("USE_TF", "0")
     os.environ.setdefault("USE_FLAX", "0")
+    configure_tokenizer_threads()
     from transformers import AutoTokenizer
     print(f"Loading local tokenizer: {args.model}", file=sys.stderr, flush=True)
     tokenizer = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True)
     tokenizer.get_chat_template()  # Fail before processing if chat assets are missing.
-    _, plain = run(args.csv, args.model, output, tokenizer)
+    _, plain = run(args.csv, args.model, output, tokenizer, workers=workers)
     colored = args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     if colored:
         plain = "\n".join(f"\033[1;36m{line}\033[0m" if line and line == line.upper() else line

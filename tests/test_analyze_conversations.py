@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import sqlite3
 import sys
 import types
@@ -7,6 +8,7 @@ import types
 import pytest
 
 from tools.analyze_conversations import distribution, main, parse_history, run, timestamp
+from tools import analyze_conversations as analyzer
 
 
 class Tokenizer:
@@ -21,6 +23,28 @@ class Tokenizer:
 
     def get_chat_template(self):
         return "fixture-template:"
+
+
+class WorkerOnlyTokenizer(Tokenizer):
+    def __init__(self):
+        self.parent_pid = os.getpid()
+
+    def encode(self, text, add_special_tokens=False):
+        assert os.getpid() != self.parent_pid, "tokenization must run in a child process"
+        return super().encode(text, add_special_tokens)
+
+
+class FailingTokenizer(Tokenizer):
+    def encode(self, text, add_special_tokens=False):
+        raise RuntimeError("fixture tokenization failure")
+
+
+class RustTokenizer(Tokenizer):
+    def __init__(self, backend):
+        self.backend = backend
+
+    def encode(self, text, add_special_tokens=False):
+        return self.backend.encode(text, add_special_tokens=add_special_tokens).ids
 
 
 def message(user, response=None):
@@ -63,6 +87,86 @@ def test_timestamp_timezone():
     assert timestamp("2026-08-01 08:00:00+08:00") == "2026-08-01T00:00:00.000000"
 
 
+def test_available_cpus_respects_affinity(monkeypatch):
+    monkeypatch.setattr(analyzer.os, "sched_getaffinity", lambda _: {2, 4, 6}, raising=False)
+    assert analyzer.available_cpus() == 3
+
+
+def test_negative_worker_count_rejected():
+    with pytest.raises(SystemExit) as caught:
+        main(["input.csv", "--workers", "-1"])
+    assert caught.value.code == 2
+
+
+def test_parallel_matches_serial_across_turn_and_parse_batches(tmp_path):
+    path = tmp_path / "input.csv"
+    long_history = []
+    expected_prompts = {}
+    fixture = Tokenizer()
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        for i in range(310):
+            user = "long" if i < 150 else f"user{i % 17}"
+            messages = message(f"中文 request {i}", None if i in (65, 129) else f"reply {i}")
+            # Damage both sides of a turn-range boundary; include a system message.
+            if i == 0:
+                messages.insert(0, {"role": "system", "content": "fixture system"})
+            raw = "broken" if i in (63, 64, 127) else json.dumps(messages)
+            writer.writerow([user, "x", f"2026-08-01 00:{i // 60:02}:{i % 60:02}", raw])
+            if i < 150 and raw != "broken":
+                current = messages[:-1] if messages[-1]["role"] == "assistant" else messages
+                expected_prompts[i + 1] = len(fixture.apply_chat_template(long_history + current, True, True))
+                long_history.extend(messages)
+        writer.writerow(["", "x", "2026-08-01 00:00:01", "broken"])
+        writer.writerow(["u", "x", "bad timestamp", json.dumps(message("u"))])
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    one, _ = run(path, "fixture", serial, fixture, lambda *args: None, workers=1)
+    many, _ = run(path, "fixture", parallel, WorkerOnlyTokenizer(), lambda *args: None, workers=2)
+    assert one["counts"] == many["counts"]
+    assert one["statistics"] == many["statistics"]
+    assert many["execution"]["workers"] == 2
+    for name in ("turns.csv", "conversations.csv", "by_turn.csv"):
+        assert (serial / name).read_bytes() == (parallel / name).read_bytes()
+    with (parallel / "turns.csv").open() as handle:
+        rows = {int(r["row_no"]): r for r in csv.DictReader(handle)}
+    for row_no, expected in expected_prompts.items():
+        assert int(rows[row_no]["prompt_tokens"]) == expected
+    assert not list(parallel.glob(".conversation-staging-*"))
+
+
+def test_worker_failure_propagates_without_success_report(tmp_path):
+    source = tmp_path / "input.csv"
+    with source.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        writer.writerow(["u", "x", "2026-01-01 00:00:00", json.dumps(message("hello"))])
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="fixture tokenization failure"):
+        run(source, "fixture", out, FailingTokenizer(), lambda *args: None, workers=2)
+    assert not (out / "summary.json").exists()
+    assert not list(out.glob(".conversation-staging-*"))
+
+
+def test_native_tokenizer_serialization_across_spawn(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"[UNK]": 0, "hello": 1, "world": 2}, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    source = tmp_path / "input.csv"
+    with source.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        for i in range(3):
+            writer.writerow(["u", "x", f"2026-01-01 00:00:0{i}", json.dumps(message("hello world", "hello"))])
+    fixture = RustTokenizer(backend)
+    # Initialize the native backend in the parent before spawning workers.
+    assert fixture.encode("hello world") == [1, 2]
+    one, _ = run(source, "fixture", tmp_path / "one", fixture, lambda *args: None, workers=1)
+    many, _ = run(source, "fixture", tmp_path / "many", fixture, lambda *args: None, workers=2)
+    assert many["statistics"] == one["statistics"]
+
+
 @pytest.mark.parametrize("color", ["always", "never", "auto"])
 def test_cli_output_and_offline_loading(tmp_path, capsys, monkeypatch, color):
     def load(path, **kwargs):
@@ -79,14 +183,15 @@ def test_cli_output_and_offline_loading(tmp_path, capsys, monkeypatch, color):
         writer.writerow(["u", "c", "2026-01-01 00:00:00", json.dumps(message("a", "b"))])
     out = tmp_path / "out"
     assert main([str(source), "--model", str(tmp_path), "--output-dir", str(out),
-                 "--color", color]) == 0
+                 "--color", color, "--workers", "1"]) == 0
     captured = capsys.readouterr()
     assert ("\033[1;36m" in captured.out) == (color == "always")
     assert "Reports saved to:" in captured.out
     assert "\033" not in (out / "report.txt").read_text()
 
 
-def test_end_to_end_interleaving_ties_and_missing_data(tmp_path):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_end_to_end_interleaving_ties_and_missing_data(tmp_path, workers):
     path = tmp_path / "input.csv"
     def row(user, context, seconds, history):
         return [user, context, f"2026-08-01 00:00:{seconds:02}", history]
@@ -108,7 +213,7 @@ def test_end_to_end_interleaving_ties_and_missing_data(tmp_path):
         writer.writerows(records)
     out = tmp_path / "report"
     tokenizer = Tokenizer()
-    summary, plain = run(path, "fixture", out, tokenizer, lambda *args: None)
+    summary, plain = run(path, "fixture", out, tokenizer, lambda *args: None, workers=workers)
     with (out / "turns.csv").open() as handle:
         rows = {int(row["row_no"]): row for row in csv.DictReader(handle)}
     assert rows[1]["gap_requests"] == "3"  # c, a/y, missing-key request
@@ -167,7 +272,8 @@ def test_cli_with_local_huggingface_tokenizer(tmp_path, capsys, monkeypatch):
         for i, messages in enumerate([message("hello", "reply"), message("next")]):
             writer.writerow(["a", "x", f"2026-08-01 00:00:0{i}", json.dumps(messages)])
     out = tmp_path / "result"
-    assert main([str(path), "--model", str(model), "--output-dir", str(out), "--color", "always"]) == 0
+    assert main([str(path), "--model", str(model), "--output-dir", str(out), "--color", "always",
+                 "--workers", "1"]) == 0
     captured = capsys.readouterr()
     assert "\033[1;36m" in captured.out
     assert "Reports saved to:" in captured.out

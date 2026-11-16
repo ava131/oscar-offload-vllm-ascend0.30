@@ -12,6 +12,16 @@ tokenizer at the `model` path in `configs/target.json` (currently
 use an NPU, download files, start a server, or change serving configuration.
 The actual Qwen tokenizer assets must exist; no character-count fallback is used.
 
+By default it uses **all logical CPUs available to the process** (respecting CPU
+affinity). No additional flag is needed. Limit CPU and memory usage explicitly:
+
+```bash
+python3 -m tools.analyze_conversations /path/to/conversations.csv --workers 16
+```
+
+`--workers 0` means automatic/all available CPUs; `--workers 1` runs serially.
+The terminal header and `summary.json` record the worker count.
+
 The CSV path is a required positional argument. Model and output overrides:
 
 ```bash
@@ -79,7 +89,7 @@ Output files contain metrics rather than conversation text or user identifiers:
 | File | Contents |
 | --- | --- |
 | `report.txt` | Plain-text version of colored terminal summary |
-| `summary.json` | Exact distributions, coverage, assumptions, and tokenizer template |
+| `summary.json` | Exact distributions, coverage, assumptions, tokenizer template, and worker settings (schema 2) |
 | `turns.csv` | Original row number, anonymous conversation number, turn position, gaps and lengths |
 | `conversations.csv` | Turn count, valid message count, duration per conversation |
 | `by_turn.csv` | Counts and means by turn position across conversations |
@@ -88,14 +98,39 @@ Sorting and staging use temporary SQLite files under the output directory,
 removed on normal completion or handled exceptions. Reserve several GB of free
 disk for this 1.28 GB dataset and the CSV reports. OS termination can leave a
 `.conversation-staging-*` directory containing source message text; remove it
-when the process is no longer running. Only one conversation's text is held in
-Python memory at once. Percentiles use disk-sorted frequency counts.
+when the process is no longer running. Each worker holds its own tokenizer and
+one conversation prefix at a time; memory usage grows with the worker count.
+Use `--workers N` to lower it when sharing a machine or if RAM is limited.
+Percentiles use disk-sorted frequency counts.
 
-Full histories are rendered and tokenized at each turn to preserve exact template
-behavior. This can be expensive for users with thousands of turns; progress
-updates occur between requests, so a particularly long single request can delay
-an update. The longest observed group has 10,045 rows. The script has no silent
-sampling, time cutoff, or approximate token-count mode.
+## Parallel processing
+
+- CSV JSON parsing runs in bounded process batches. The parent reads CSV records
+  safely, including embedded newlines, and assigns stable original row numbers.
+- Tokenization jobs split long conversations into ranges of 64 turns, with longer
+  conversations and later ranges scheduled first. Different ranges of the same
+  conversation can run simultaneously. Each worker reconstructs preceding messages
+  without tokenizing them, then fully renders and tokenizes its assigned prompts.
+  It never substitutes summed message counts for full-template token counts.
+- Small conversations are batched to reduce dispatch overhead. At most twice the
+  worker count of jobs are pending. Workers read staged requests directly from
+  disk and return only scalar token counts; full prompts are not sent between
+  processes. The parent batches database writes and exports results in stable
+  conversation/turn order, independent of worker completion order.
+- Independent distributions also run in parallel. CSV input, global ordering,
+  database writes, and final CSV exports remain coordinated by one parent; CPU
+  utilization therefore varies by phase and available work.
+- Processes use `spawn`. Rust tokenizer/Rayon and BLAS/OpenMP pools are limited
+  to one thread per worker, preventing workers from each creating a full-machine
+  thread pool. No model weights or device runtime are needed by the analyzer.
+
+Full histories are still tokenized at each requested turn to preserve exact
+template behavior. The longest observed group has 10,045 rows; splitting its
+ranges allows multiple CPUs to contribute. Parallel work reports progress and
+periodic in-flight heartbeats. The script has no silent sampling, time cutoff,
+or approximate token-count mode. Worker failures abort with a nonzero exit;
+no successful summary is written for an incomplete run. Real-machine Qwen
+speedup has not been measured.
 
 Local validation:
 
@@ -103,10 +138,12 @@ Local validation:
 python3 -m pytest -q tests/test_analyze_conversations.py
 ```
 
-Tests use a deterministic fixture tokenizer to validate accounting, parsing,
-sorting, and quantiles, plus a locally generated Hugging Face tokenizer to exercise
-the CLI and chat-template integration when `transformers` is installed. Actual
-Qwen counts require running on the model machine.
+Tests compare one-worker and spawned multi-worker results, including byte-identical
+CSV exports and full-reference token counts across 64-turn range boundaries.
+They cover malformed/missing turns, CPU affinity, worker failures, accounting,
+sorting, and quantiles. A locally generated Hugging Face tokenizer exercises
+the CLI and chat-template integration when its optional dependencies initialize.
+Actual Qwen counts require running on the model machine.
 
 A local parser-only scan of the supplied CSV found 1,286,470 rows: 1,264,554
 supported histories (504,283 with a response and 760,271 without), 9,363 JSON
