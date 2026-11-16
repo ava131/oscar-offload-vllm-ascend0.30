@@ -13,12 +13,14 @@ from tools import analyze_conversations as analyzer
 
 class Tokenizer:
     """Deterministic tokenizer with non-additive template overhead."""
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, truncation=False):
         assert not add_special_tokens
+        assert truncation is False
         return list(text.encode("utf-8"))
 
-    def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt, truncation=False, return_dict=False):
         assert tokenize and add_generation_prompt
+        assert truncation is False and return_dict is False
         return self.encode(self.get_chat_template() + json.dumps(messages, ensure_ascii=False) + "assistant:")
 
     def get_chat_template(self):
@@ -29,13 +31,13 @@ class WorkerOnlyTokenizer(Tokenizer):
     def __init__(self):
         self.parent_pid = os.getpid()
 
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, truncation=False):
         assert os.getpid() != self.parent_pid, "tokenization must run in a child process"
-        return super().encode(text, add_special_tokens)
+        return super().encode(text, add_special_tokens, truncation)
 
 
 class FailingTokenizer(Tokenizer):
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, truncation=False):
         raise RuntimeError("fixture tokenization failure")
 
 
@@ -43,8 +45,51 @@ class RustTokenizer(Tokenizer):
     def __init__(self, backend):
         self.backend = backend
 
-    def encode(self, text, add_special_tokens=False):
+    def encode(self, text, add_special_tokens=False, truncation=False):
+        assert truncation is False
         return self.backend.encode(text, add_special_tokens=add_special_tokens).ids
+
+
+class LengthWarningTokenizer(Tokenizer):
+    model_max_length = 64
+
+    def __init__(self):
+        self.deprecation_warnings = {"unrelated-warning": False}
+
+    def encode(self, text, add_special_tokens=False, truncation=False):
+        ids = super().encode(text, add_special_tokens, truncation)
+        if len(ids) > self.model_max_length:
+            assert self.deprecation_warnings.get("sequence-length-is-longer-than-the-specified-maximum"), \
+                "long-sequence warning must be disabled in counting-only workers"
+        return ids
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("multi_turn", [True, False])
+def test_long_sequences_remain_exact_without_warning_spam(tmp_path, workers, multi_turn):
+    source = tmp_path / "input.csv"
+    with source.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        for i, messages in enumerate([message("x" * 64, "y" * 65), message("x" * 65, "")]):
+            writer.writerow(["u", "x", f"2026-01-01 00:00:0{i}", json.dumps(messages)])
+    tokenizer = LengthWarningTokenizer()
+    out = tmp_path / "result"
+    summary, plain = run(source, "fixture", out, tokenizer, lambda *args: None,
+                         workers=workers, multi_turn=multi_turn)
+    assert tokenizer.model_max_length == summary["tokenizer_model_max_length"] == 64
+    assert tokenizer.deprecation_warnings["unrelated-warning"] is False
+    assert summary["counts"]["user_rows_exceeding_tokenizer_limit"] == 1
+    assert summary["counts"]["output_rows_exceeding_tokenizer_limit"] == 1
+    assert summary["counts"]["prompt_rows_exceeding_tokenizer_limit"] == 2
+    assert "over-limit samples retained" in plain
+    with (out / "turns.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert [int(row["user_tokens"]) for row in rows] == [64, 65]
+    assert [int(row["output_tokens"]) for row in rows] == [65, 0]
+    expected_history = [] if not multi_turn else message("x" * 64, "y" * 65)
+    expected = len(Tokenizer().apply_chat_template(expected_history + message("x" * 65), True, True))
+    assert int(rows[1]["prompt_tokens"]) == expected > 64
 
 
 def message(user, response=None):
@@ -341,6 +386,6 @@ def test_cli_with_local_huggingface_tokenizer(tmp_path, capsys, monkeypatch):
     with (out / "turns.csv").open() as handle:
         turns = list(csv.DictReader(handle))
     expected = len(tokenizer.apply_chat_template(message("hello", "reply") + message("next"),
-                                                 tokenize=True, add_generation_prompt=True))
+                                                 tokenize=True, add_generation_prompt=True, return_dict=False))
     assert int(turns[1]["prompt_tokens"]) == expected
     assert "\033" not in (out / "report.txt").read_text()

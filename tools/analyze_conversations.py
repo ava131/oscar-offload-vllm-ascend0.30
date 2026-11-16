@@ -54,6 +54,11 @@ def configure_tokenizer_threads():
 def initialize_worker(tokenizer):
     global _WORKER_TOKENIZER
     configure_tokenizer_threads()
+    # These IDs are counted, never passed to a model. Silence only HF's
+    # model-execution length warning, independently in every spawned worker.
+    warnings = getattr(tokenizer, "deprecation_warnings", None)
+    if isinstance(warnings, dict):
+        warnings["sequence-length-is-longer-than-the-specified-maximum"] = True
     _WORKER_TOKENIZER = tokenizer
 
 
@@ -275,13 +280,13 @@ def tokenize_batch(task):
             response = messages[user_index + 1:]
             history.extend(messages[:user_index + 1])
             if not multi_turn or index >= first:
-                user_tokens = len(tokenizer.encode(messages[user_index]["content"], add_special_tokens=False))
-                output_tokens = (len(tokenizer.encode(response[0]["content"], add_special_tokens=False))
+                user_tokens = len(tokenizer.encode(messages[user_index]["content"], add_special_tokens=False, truncation=False))
+                output_tokens = (len(tokenizer.encode(response[0]["content"], add_special_tokens=False, truncation=False))
                                  if response else None)
                 # Prefix replay does no tokenization. Each requested prompt is still rendered
                 # in full, preserving template-dependent reasoning rules and BPE boundaries.
                 prompt_tokens = len(tokenizer.apply_chat_template(
-                    history, tokenize=True, add_generation_prompt=True))
+                    history, tokenize=True, add_generation_prompt=True, truncation=False, return_dict=False))
                 results.append((row_no, user_tokens, output_tokens, prompt_tokens))
             history.extend(response)
     return results
@@ -420,6 +425,7 @@ def distribution_task(task):
 
 def report(summary):
     multi_turn = summary["assumptions"]["multi_turn"]
+    limit = summary["tokenizer_model_max_length"]
     lines = ["CONVERSATION TOKEN STATISTICS", "", f"Tokenizer: {summary['model']}",
              f"CPU workers: {summary['execution']['workers']:,} (one tokenizer thread per worker)",
              ("Grouping: all history per (user_id, context_id); no inactivity cutoff." if multi_turn else
@@ -430,6 +436,8 @@ def report(summary):
               "Prompts: current row's system/user messages + model chat template; no prior requests."),
              "Output: recorded assistant text only; no inferred EOS or missing reasoning tokens.",
              "Percentiles: linear interpolation; P50 = median; P100 = maximum.", "", "DATA QUALITY / COVERAGE"]
+    lines.insert(4, f"Tokenizer context limit: {limit:,}; over-limit samples retained (counting only)." if limit else
+                 "Tokenizer context limit: unspecified; all token lengths retained.")
     lines.extend(f"  {key.replace('_', ' '):40} {value:>12,}" for key, value in summary["counts"].items())
     stats = summary["statistics"]
     def number(value):
@@ -478,6 +486,13 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn
             counts = stage(db, csv_path, progress, pool, workers, multi_turn)
             tokenize_requests(db, path, pool, workers, progress, multi_turn)
             counts.update(analyze(db, output, progress, multi_turn))
+            limit = getattr(tokenizer, "model_max_length", None)
+            # HF uses very large sentinel integers when no actual limit is supplied.
+            limit = limit if isinstance(limit, int) and 0 < limit < 10**20 else None
+            if limit is not None:
+                for metric in ("user", "output", "prompt"):
+                    counts[f"{metric}_rows_exceeding_tokenizer_limit"] = db.execute(
+                        f"SELECT COUNT(*) FROM metrics WHERE {metric}_tokens > ?", (limit,)).fetchone()[0]
             progress("Computing exact distributions…", True)
             results = dict(completed_tasks(pool, distribution_task,
                            ((path, key) for key in [*METRICS, "turns"]), workers, progress, "Distributions"))
@@ -489,6 +504,7 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn
                 writer.writerows(db.execute(f"SELECT turn,COUNT(*),{expressions} FROM metrics GROUP BY turn ORDER BY turn"))
             summary = dict(schema_version=2, csv=str(csv_path.resolve()), model=str(model),
                            chat_template=tokenizer.get_chat_template(),
+                           tokenizer_model_max_length=limit,
                            counts=dict(sorted(counts.items())), statistics=stats,
                            execution={"workers": workers, "start_method": "spawn" if workers > 1 else "serial",
                                       "tokenizer_threads_per_worker": 1, "turn_chunk_size": TURN_CHUNK_SIZE},

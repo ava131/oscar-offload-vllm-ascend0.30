@@ -12,6 +12,17 @@ tokenizer at the `model` path in `configs/target.json` (currently
 use an NPU, download files, start a server, or change serving configuration.
 The actual Qwen tokenizer assets must exist; no character-count fallback is used.
 
+This is a counting-only tool: requests longer than the tokenizer's model context
+limit are valid analysis samples. It does not run those sequences through the
+model. The repeated Hugging Face "Token indices sequence length is longer"
+model-execution warning is disabled in each worker; other warnings remain enabled.
+Tokenization explicitly disables truncation, and the original tokenizer limit is
+preserved. The report shows that limit and counts of user texts, assistant outputs,
+and prompts strictly exceeding it. An unspecified tokenizer limit is reported as
+unknown, not as zero violations. In multi-turn mode, reconstructed history can
+exceed the limit even when individual requests are short. Use `--no-multi-turn`
+when you want only independent requests, not to hide long samples.
+
 By default it uses **all logical CPUs available to the process** (respecting CPU
 affinity). No additional flag is needed. Limit CPU and memory usage explicitly:
 
