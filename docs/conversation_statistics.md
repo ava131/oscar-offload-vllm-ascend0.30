@@ -99,6 +99,48 @@ partial output directories are not successful reports.
 
 ## Definitions
 
+### Reading the combined results table
+
+The columns are `Metric | Unit | Samples (N) | Sample basis | Mean | Median (P50)
+| Min | Max (P100)`. **Samples (N)** is the number of non-missing observations used
+for that particular metric. Its population is given by **Sample basis**; N is
+never a token total. All other statistics use the row's **Unit**, repeated in each
+percentile block. For example, `Current user input | tokens | 100 | requests |
+42.5` means 100 requests have a mean user-text length of 42.5 tokens, not that
+there are 100 tokens. Fractions in interpolated percentiles are intentional even
+when the observations are integer token or request counts.
+
+| Result row | Unit | Sample basis | Meaning |
+| --- | --- | --- | --- |
+| Current user input | tokens | requests | Current row's user text, excluding history and chat-template overhead. |
+| Current assistant output | tokens | requests | Current row's recorded assistant response; missing responses excluded, explicitly empty responses measured as zero. |
+| Reconstructed input prompt | tokens | requests | Available preceding dialogue plus current system/user messages and the chat template. Independent mode uses only the current row. |
+| Previous assistant output | tokens | turn transitions | Recorded response from the immediately preceding request in the conversation. |
+| Input prompt growth | tokens | turn transitions | Current reconstructed prompt length minus its predecessor; may be negative. |
+| Time between requests | seconds | turn transitions | Difference between consecutive request creation timestamps; not response latency. |
+| Intervening requests | requests | turn transitions | Other chronologically intervening requests; adjacent turns have a gap of zero requests. |
+| Turns per conversation | turns/conversation | conversations | Request rows assigned to each conversation, including invalid message rows. Independent mode always gives one turn. |
+
+`N/A` means unavailable, not zero. Every first turn lacks preceding-turn metrics;
+missing responses and invalid prompts can further reduce sample counts. Each
+metric independently excludes missing values: a transition may have an elapsed
+time but no valid prompt-growth value. In independent mode, all transition metrics
+are unavailable. When sampling is enabled, all dialogue reconstruction and gaps
+refer only to selected rows, as stated in the report.
+
+The coverage/quality table separately shows **Value** and **Unit** (`rows` or
+`conversations`). For example, `Prompt rows above token limit = 12 rows` means
+12 requests exceeded the stated limit in tokens. It does not mean a length of
+12 tokens. Counters may overlap, so they must not be summed to calculate excluded
+rows. The report explains every displayed counter below its metric glossary.
+
+These definitions appear in both the terminal and `report.txt`. `summary.json`
+adds `metric_definitions` (label, unit, sample_basis, description) and
+`counter_definitions` (label, unit, description). Existing statistic keys and CSV
+columns are unchanged: JSON `count` and CSV `*_count` mean observation counts;
+JSON missing values remain `null`, and missing CSV cells remain blank. Only the
+human-readable report uses `N/A`.
+
 - A conversation is **all rows sharing `(user_id, context_id)`**, across all days.
   There is no inactivity cutoff. The CSV's placeholder `session_id` is ignored.
 - A turn is one CSV request row. Sort by `create_date`, then original row order.

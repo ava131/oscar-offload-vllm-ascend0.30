@@ -158,6 +158,27 @@ P10–P90, and maximum/P100. Reconstructed prompts are not measured original ser
 prompts. `--no-multi-turn` ignores user/context IDs, carries no history between
 rows, and leaves cross-request gap and prompt-growth statistics unavailable.
 
+The combined table has separate **Unit**, **Samples (N)**, and **Sample basis**
+columns. N counts non-missing observations; it is never the number of tokens.
+Mean, median, min/max, and percentiles use the unit on that metric's row.
+For example (illustrative values, not measurements):
+
+| Metric | Unit | Samples (N) | Sample basis | Mean |
+| --- | --- | --- | --- | --- |
+| Current user input | tokens | 100 | requests | 42.5 |
+| Time between requests | seconds | 72 | turn transitions | 12.5 |
+| Intervening requests | requests | 72 | turn transitions | 8 |
+| Turns per conversation | turns/conversation | 28 | conversations | 3.57 |
+
+Here, 100 requests contribute to the input-token average; **100 is not a token
+length**. `N/A` means unavailable, not zero. Each metric and coverage counter is
+explained directly below the tables. Coverage counters have their own units
+(`rows` or `conversations`); an over-limit counter counts rows, not tokens.
+First turns have no preceding-turn observation, and missing responses are
+excluded, so sample counts can differ by metric. CSV column names and numeric
+JSON fields remain stable; `summary.json` additionally includes
+`metric_definitions` and `counter_definitions` with labels, units, and explanations.
+
 | Argument | Behavior / default |
 | --- | --- |
 | `csv` | Required positional path to the input CSV. |

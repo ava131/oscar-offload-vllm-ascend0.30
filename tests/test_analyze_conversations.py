@@ -1,4 +1,5 @@
 import csv
+import copy
 import json
 import os
 import sqlite3
@@ -205,6 +206,74 @@ def test_empty_csv_sampling(tmp_path):
                      multi_turn=False, sample_rows=10)
     assert summary["sampling"]["source_rows"] == summary["sampling"]["selected_rows"] == 0
     assert summary["statistics"]["prompt_tokens"]["count"] == 0
+
+
+@pytest.mark.parametrize("multi_turn", [True, False])
+@pytest.mark.parametrize("sample_rows", [None, 3])
+def test_report_units_sample_bases_and_explanations(tmp_path, multi_turn, sample_rows):
+    source = tmp_path / "input.csv"
+    with source.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        for i, messages in enumerate([message("a", "b"), message("c"), message("d", "")]):
+            writer.writerow(["u", "x", f"2026-01-01 00:00:0{i}", json.dumps(messages)])
+    out = tmp_path / "out"
+    summary, plain = run(source, "fixture", out, Tokenizer(), lambda *args: None,
+                         multi_turn=multi_turn, sample_rows=sample_rows)
+    assert "Samples (N)" in plain and "Sample basis" in plain
+    assert "never a token total" in plain
+    assert "Median (P50)" in plain and "Max (P100)" in plain
+    assert "P50 (median)" in plain and "P100 (max)" in plain
+    assert "N/A means unavailable, not zero" in plain
+    assert "HOW TO READ THE METRIC ROWS" in plain
+    assert "HOW TO READ THE COVERAGE / QUALITY ROWS" in plain
+    expected = {
+        "user_tokens": ("tokens", "requests"), "output_tokens": ("tokens", "requests"),
+        "prompt_tokens": ("tokens", "requests"), "previous_output_tokens": ("tokens", "turn transitions"),
+        "prompt_growth_tokens": ("tokens", "turn transitions"), "gap_seconds": ("seconds", "turn transitions"),
+        "gap_requests": ("requests", "turn transitions"), "turns": ("turns/conversation", "conversations"),
+    }
+    for metric, (unit, basis) in expected.items():
+        definition = summary["metric_definitions"][metric]
+        assert (definition["unit"], definition["sample_basis"]) == (unit, basis)
+        assert f"{definition['label']} [{unit}]: {definition['description']}" in plain
+        # Each summary and percentile block identifies the unit again.
+        assert plain.count(definition["label"] + " " * (26 - len(definition["label"])) + " | " + unit) >= 3
+    assert "counter_definitions" in json.loads((out / "summary.json").read_text())
+    for key, definition in summary["counter_definitions"].items():
+        assert definition["unit"] == ("conversations" if key in ("conversations", "multi_turn_conversations") else "rows")
+        assert definition["description"] in plain
+    assert summary["statistics"]["user_tokens"]["count"] == 3
+    assert summary["statistics"]["output_tokens"]["count"] == 2
+    assert summary["statistics"]["output_tokens"]["mean"] == 0.5
+    if not multi_turn:
+        assert "no messages from other requests" in summary["metric_definitions"]["prompt_tokens"]["description"]
+        assert "Unavailable when multi-turn analysis is disabled" in plain
+        assert summary["statistics"]["gap_seconds"]["mean"] is None
+    if sample_rows is not None:
+        assert "Based on selected rows only" in plain
+    with (out / "turns.csv").open() as handle:
+        assert next(csv.reader(handle)) == ["row_no", "conversation", "turn", "create_date", "global_request_rank", "error",
+                                           "history_complete", *analyzer.METRICS]
+    with (out / "by_turn.csv").open() as handle:
+        assert next(csv.reader(handle)) == ["turn", "requests"] + [f"{key}_{stat}" for key in analyzer.METRICS for stat in ("count", "mean")]
+    frozen = copy.deepcopy(summary)
+    assert analyzer.report(summary) == plain
+    assert summary == frozen  # Presentation must not alter numeric data or nulls.
+
+
+def test_report_formats_negative_growth_and_missing_values_separately():
+    summary = {
+        "model": "fixture", "execution": {"workers": 1}, "tokenizer_model_max_length": 262144,
+        "assumptions": {"multi_turn": True, "gap_scope": "all requests"},
+        "sampling": {"requested_rows": None}, "counts": {}, "counter_definitions": {},
+        "metric_definitions": analyzer.metric_definitions(True, False),
+        "statistics": {"prompt_growth_tokens": {"count": 1, "mean": -5, "median": -5, "min": -5, "max": -5,
+                       **{f"p{p}": -5 for p in range(10, 100, 10)}}},
+    }
+    plain = analyzer.report(summary)
+    assert "262,144 tokens" in plain and "-5" in plain
+    assert "signed and possibly negative" in plain
 
 
 def test_parallel_matches_serial_across_turn_and_parse_batches(tmp_path):

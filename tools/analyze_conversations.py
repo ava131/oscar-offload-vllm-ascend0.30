@@ -32,6 +32,69 @@ METRICS = {
     "gap_seconds": "Request gap (seconds)",
     "gap_requests": "Intervening requests (count)",
 }
+METRIC_DEFINITIONS = {
+    "user_tokens": ("Current user input", "tokens", "requests",
+                    "Current row's user-message text; excludes history and chat-template overhead."),
+    "output_tokens": ("Current assistant output", "tokens", "requests",
+                      "Current row's recorded assistant response; missing responses are excluded, empty responses are zero tokens."),
+    "prompt_tokens": ("Reconstructed input prompt", "tokens", "requests",
+                      "Available preceding dialogue plus current system/user messages and the model chat template; not measured original service input."),
+    "previous_output_tokens": ("Previous assistant output", "tokens", "turn transitions",
+                               "Recorded assistant response from the immediately preceding request in the same conversation."),
+    "prompt_growth_tokens": ("Input prompt growth", "tokens", "turn transitions",
+                             "Current reconstructed prompt length minus the preceding prompt length; signed and possibly negative."),
+    "gap_seconds": ("Time between requests", "seconds", "turn transitions",
+                    "Difference between consecutive request creation timestamps; not response latency or user think time."),
+    "gap_requests": ("Intervening requests", "requests", "turn transitions",
+                     "Other requests between consecutive turns in chronological order; adjacent turns have a gap of zero requests."),
+    "turns": ("Turns per conversation", "turns/conversation", "conversations",
+              "Request rows assigned to each conversation, including rows with invalid messages; ungroupable rows are excluded."),
+}
+COUNTER_DEFINITIONS = {
+    "source_rows": ("Source CSV rows", "rows", "All data rows in the source file, excluding the header."),
+    "rows": ("Selected input rows", "rows", "Rows selected for analysis, before validation; all rows when sampling is off."),
+    "tokenized_requests": ("Rows successfully tokenized", "rows", "Requests with measured input and reconstructed-prompt lengths; response may be missing."),
+    "conversations": ("Conversations", "conversations", "Distinct assigned conversation groups, including groups with no valid message rows."),
+    "multi_turn_conversations": ("Multi-turn conversations", "conversations", "Conversation groups containing more than one request row."),
+    "invalid_timestamp": ("Rows with invalid timestamps", "rows", "Invalid creation timestamps; multi-turn mode excludes these rows from grouping."),
+    "missing_group_key": ("Rows missing grouping IDs", "rows", "Missing user_id or context_id; checked only in multi-turn mode."),
+    "invalid_history": ("Rows with invalid history", "rows", "Malformed JSON or unsupported message structure in the history column."),
+    "extra_csv_fields": ("Rows with extra CSV fields", "rows", "CSV records containing more fields than the header; excluded from token counting."),
+    "ungroupable_rows": ("Rows without a conversation", "rows", "Rows lacking valid timestamps or grouping IDs in multi-turn mode."),
+    "excluded_message_rows": ("Assigned rows excluded from tokens", "rows", "Rows assigned a conversation but rejected for token counting; ungroupable rows are counted separately."),
+    "missing_responses": ("Rows missing assistant responses", "rows", "Tokenized requests without a recorded response; not zero-token responses."),
+    "prompts_with_incomplete_history": ("Rows with incomplete prior history", "rows", "Tokenized requests preceded by invalid messages or missing responses within the analyzed history."),
+    "timestamp_ties_extra_rows": ("Extra rows at tied timestamps", "rows", "Beyond the first row at each shared timestamp; ties are ordered by original CSV row number."),
+    "user_rows_exceeding_tokenizer_limit": ("User-input rows above token limit", "rows", "Rows whose user-text token length strictly exceeds the tokenizer limit; this value counts rows, not tokens."),
+    "output_rows_exceeding_tokenizer_limit": ("Output rows above token limit", "rows", "Rows whose recorded response token length strictly exceeds the tokenizer limit; counts rows, not tokens."),
+    "prompt_rows_exceeding_tokenizer_limit": ("Prompt rows above token limit", "rows", "Rows whose reconstructed prompt token length strictly exceeds the tokenizer limit; counts rows, not tokens."),
+}
+
+
+def metric_definitions(multi_turn, sampled):
+    definitions = {key: dict(zip(("label", "unit", "sample_basis", "description"), values))
+                   for key, values in METRIC_DEFINITIONS.items()}
+    if not multi_turn:
+        definitions["prompt_tokens"]["description"] = (
+            "Current row's system/user messages plus the model chat template; no messages from other requests.")
+        definitions["turns"]["description"] = "One request row per conversation, including invalid message rows; always one turn."
+        for key in ("previous_output_tokens", "prompt_growth_tokens", "gap_seconds", "gap_requests"):
+            definitions[key]["description"] += " Unavailable when multi-turn analysis is disabled."
+    if sampled:
+        for key in ("prompt_tokens", "previous_output_tokens", "prompt_growth_tokens", "gap_seconds", "gap_requests", "turns"):
+            definitions[key]["description"] += " Based on selected rows only."
+    return definitions
+
+
+def text_table(headers, rows, numeric_columns=()):
+    rows = [[str(value) for value in row] for row in rows]
+    widths = [max([len(header), *(len(row[i]) for row in rows)]) for i, header in enumerate(headers)]
+    def line(row):
+        return " | ".join(value.rjust(widths[i]) if i in numeric_columns else value.ljust(widths[i])
+                          for i, value in enumerate(row))
+    return [line(headers), "-+-".join("-" * width for width in widths), *(line(row) for row in rows)]
+
+
 TURN_CHUNK_SIZE = 64
 _WORKER_TOKENIZER = None
 _READERS = {}
@@ -473,26 +536,43 @@ def report(summary):
               "Prompts: current row's system/user messages + model chat template; no prior requests."),
              "Output: recorded assistant text only; no inferred EOS or missing reasoning tokens.",
              "Percentiles: linear interpolation; P50 = median; P100 = maximum.", "", "DATA QUALITY / COVERAGE"]
-    lines.insert(4, f"Tokenizer context limit: {limit:,}; over-limit samples retained (counting only)." if limit else
+    lines.insert(4, f"Tokenizer context limit: {limit:,} tokens; over-limit samples retained (counting only)." if limit else
                  "Tokenizer context limit: unspecified; all token lengths retained.")
     if sampling["requested_rows"] is not None:
         lines[5:5] = [f"Random sample: {sampling['selected_rows']:,} / {sampling['source_rows']:,} rows; seed={sampling['seed']}.",
                       "Histories, turn counts, and request gaps use selected rows only; omitted rows are not reconstructed."]
-    lines.extend(f"  {key.replace('_', ' '):40} {value:>12,}" for key, value in summary["counts"].items())
+    counters = summary["counter_definitions"]
+    lines.extend(text_table(["Coverage / quality measure", "Value", "Unit"],
+                           [(counters[key]["label"], f"{value:,}", counters[key]["unit"])
+                            for key, value in summary["counts"].items()], numeric_columns=(1,)))
+    lines.append("Quality counters can overlap; do not add them to calculate excluded rows.")
     stats = summary["statistics"]
+    definitions = summary["metric_definitions"]
     def number(value):
-        return "—" if value is None else f"{value:,.2f}".removesuffix(".00")
-    for title, keys in [("LENGTHS AND GAPS", ["count", "mean", "median", "min", "max"]),
-                        ("DECILES (PERCENTILE BOUNDARIES)", [f"p{i}" for i in range(10, 100, 10)])]:
-        lines.extend(["", title])
-        for subset in (keys[:5], keys[5:]):
-            if not subset:
-                continue
-            lines.append(f"{'Metric':34}" + "".join(f"{k.upper():>14}" for k in subset))
-            lines.append("─" * (34 + 14 * len(subset)))
-            for metric, stat in stats.items():
-                label = METRICS.get(metric, "Conversation turns (count)")
-                lines.append(f"{label:34}" + "".join(f"{number(stat[k]):>14}" for k in subset))
+        return "N/A" if value is None else f"{value:,.2f}".removesuffix(".00")
+    lines.extend(["", "COMBINED METRIC SUMMARY",
+                  "Samples (N) = non-missing observations, counted in the Sample basis column; never a token total.",
+                  "Mean, median, min, max and percentiles use the row's Unit. N/A means unavailable, not zero."])
+    lines.extend(text_table(["Metric", "Unit", "Samples (N)", "Sample basis", "Mean", "Median (P50)", "Min", "Max (P100)"],
+                           [(definitions[key]["label"], definitions[key]["unit"], f"{stat['count']:,}",
+                             definitions[key]["sample_basis"], *(number(stat[k]) for k in ("mean", "median", "min", "max")))
+                            for key, stat in stats.items()], numeric_columns=(2, 4, 5, 6, 7)))
+    for percentiles in ((10, 20, 30, 40, 50), (60, 70, 80, 90, 100)):
+        lines.extend(["", "PERCENTILE BOUNDARIES — VALUES USE EACH ROW'S UNIT"])
+        headers = ["Metric", "Unit", *("P50 (median)" if p == 50 else "P100 (max)" if p == 100 else f"P{p}" for p in percentiles)]
+        lines.extend(text_table(headers,
+                               [(definitions[key]["label"], definitions[key]["unit"],
+                                 *(number(stat["max" if p == 100 else f"p{p}"]) for p in percentiles))
+                                for key, stat in stats.items()], numeric_columns=tuple(range(2, 7))))
+    lines.extend(["", "HOW TO READ THE METRIC ROWS"])
+    for definition in definitions.values():
+        lines.append(f"  {definition['label']} [{definition['unit']}]: {definition['description']}")
+    lines.extend(["", "HOW TO READ THE COVERAGE / QUALITY ROWS"])
+    for definition in counters.values():
+        lines.append(f"  {definition['label']} [{definition['unit']}]: {definition['description']}")
+    lines.extend(["", "The first request in each conversation has no previous-turn observations.",
+                  "Missing responses are excluded from output statistics; sample counts may differ by metric.",
+                  "Each metric uses its own non-missing values; a transition can have a time gap but no valid prompt growth."])
     lines.extend(["", "Per-turn-position averages: by_turn.csv. Individual metrics: turns.csv.",
                   "Conversation totals: conversations.csv. Machine-readable summary: summary.json.",
                   "Missing values are excluded per metric; first-turn gaps are unavailable."])
@@ -551,6 +631,9 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn
                                      "source_rows": counts["source_rows"], "selected_rows": counts["rows"],
                                      "method": "uniform reservoir without replacement" if sample_rows is not None else "all rows"},
                            counts=dict(sorted(counts.items())), statistics=stats,
+                           metric_definitions=metric_definitions(multi_turn, sample_rows is not None),
+                           counter_definitions={key: dict(zip(("label", "unit", "description"), COUNTER_DEFINITIONS[key]))
+                                                for key in sorted(counts)},
                            execution={"workers": workers, "start_method": "spawn" if workers > 1 else "serial",
                                       "tokenizer_threads_per_worker": 1, "turn_chunk_size": TURN_CHUNK_SIZE},
                            assumptions={"multi_turn": multi_turn,
