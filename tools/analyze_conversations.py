@@ -153,16 +153,23 @@ class Progress:
             self.last = now
 
 
-def parse_batch(batch):
+def message_error(error, multi_turn):
+    # Independent requests can be tokenized even without usable timing metadata.
+    return bool(error) if multi_turn else any(e not in ("", "invalid_timestamp") for e in error.split(";"))
+
+
+def parse_batch(task):
+    batch, multi_turn = task
     records, counts = [], collections.Counter()
     for n, user, context, date, history, extra in batch:
         counts["rows"] += 1
         stamp, messages, errors = None, None, []
-        try:
-            stamp = timestamp(date or "")
-        except ValueError:
-            errors.append("invalid_timestamp")
-        if not user or not context:
+        if date or multi_turn:
+            try:
+                stamp = timestamp(date or "")
+            except ValueError:
+                errors.append("invalid_timestamp")
+        if multi_turn and (not user or not context):
             errors.append("missing_group_key")
         try:
             messages = json.dumps(parse_history(history or ""), ensure_ascii=False)
@@ -175,30 +182,30 @@ def parse_batch(batch):
     return records, counts
 
 
-def csv_batches(reader):
+def csv_batches(reader, multi_turn=True):
     batch, size = [], 0
     for n, row in enumerate(reader, 1):
         batch.append((n, row.get("user_id"), row.get("context_id"), row.get("create_date"),
                       row.get("history"), None in row))
         size += len(row.get("history") or "")
         if len(batch) >= 256 or size >= 1024 * 1024:
-            yield batch
+            yield batch, multi_turn
             batch, size = [], 0
     if batch:
-        yield batch
+        yield batch, multi_turn
 
 
-def stage(db, path, progress, pool=None, workers=1):
+def stage(db, path, progress, pool=None, workers=1, multi_turn=True):
     db.execute("CREATE TABLE requests (row_no INTEGER PRIMARY KEY, user_id TEXT, context_id TEXT, stamp TEXT, messages TEXT, error TEXT, rank INTEGER)")
     counts = collections.Counter()
     csv.field_size_limit(sys.maxsize)
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
-        required = {"user_id", "context_id", "create_date", "history"}
+        required = {"user_id", "context_id", "create_date", "history"} if multi_turn else {"history"}
         if not required.issubset(reader.fieldnames or []):
             raise ValueError(f"CSV missing columns: {sorted(required - set(reader.fieldnames or []))}")
         uncommitted = 0
-        for records, batch_counts in completed_tasks(pool, parse_batch, csv_batches(reader),
+        for records, batch_counts in completed_tasks(pool, parse_batch, csv_batches(reader, multi_turn),
                                                      workers, progress, "Parsing CSV"):
             counts.update(batch_counts)
             db.executemany("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, NULL)", records)
@@ -208,6 +215,8 @@ def stage(db, path, progress, pool=None, workers=1):
                 uncommitted = 0
             progress(f"Reading/parsing CSV: {counts['rows']:,} requests")
     db.commit()
+    if not multi_turn:
+        return counts  # No cross-request ordering, ranks, or group index needed.
     progress("Sorting requests on disk…", True)
     db.execute("CREATE INDEX request_time ON requests(stamp, row_no)")
     db.execute("CREATE TABLE ranks AS SELECT row_no, ROW_NUMBER() OVER (ORDER BY stamp, row_no) AS rank FROM requests WHERE stamp IS NOT NULL")
@@ -222,7 +231,12 @@ def stage(db, path, progress, pool=None, workers=1):
     return counts
 
 
-def token_tasks(db, path):
+def token_tasks(db, path, multi_turn=True):
+    if not multi_turn:
+        last = db.execute("SELECT COALESCE(MAX(row_no),0) FROM requests").fetchone()[0]
+        for first in range(1, last + 1, 256):
+            yield path, [(None, None, first, first + 256)], False
+        return
     # Start expensive ranges first to avoid one large conversation at the tail.
     query = """SELECT user_id,context_id,COUNT(*) AS n FROM requests
                WHERE stamp IS NOT NULL AND COALESCE(user_id,'')<>'' AND COALESCE(context_id,'')<>''
@@ -233,14 +247,14 @@ def token_tasks(db, path):
             batch.append((user, context, first, min(first + TURN_CHUNK_SIZE, turns)))
             # Amortize IPC for short conversations, while dispatching long ranges individually.
             if turns > TURN_CHUNK_SIZE or len(batch) >= 16:
-                yield path, batch
+                yield path, batch, True
                 batch = []
     if batch:
-        yield path, batch
+        yield path, batch, True
 
 
 def tokenize_batch(task):
-    path, ranges = task
+    path, ranges, multi_turn = task
     db = reader_connection(path)
     tokenizer = _WORKER_TOKENIZER
     results = []
@@ -249,14 +263,18 @@ def tokenize_batch(task):
                ORDER BY stamp,row_no LIMIT ?"""
     for user, context, first, stop in ranges:
         history = []
-        for index, (row_no, raw, error) in enumerate(db.execute(query, (user, context, stop))):
-            if raw is None or error:
+        rows = (db.execute(query, (user, context, stop)) if multi_turn else db.execute(
+            "SELECT row_no,messages,error FROM requests WHERE row_no>=? AND row_no<? ORDER BY row_no", (first, stop)))
+        for index, (row_no, raw, error) in enumerate(rows):
+            if raw is None or message_error(error, multi_turn):
                 continue
+            if not multi_turn:
+                history = []
             messages = json.loads(raw)
             user_index = next(i for i, m in enumerate(messages) if m["role"] == "user")
             response = messages[user_index + 1:]
             history.extend(messages[:user_index + 1])
-            if index >= first:
+            if not multi_turn or index >= first:
                 user_tokens = len(tokenizer.encode(messages[user_index]["content"], add_special_tokens=False))
                 output_tokens = (len(tokenizer.encode(response[0]["content"], add_special_tokens=False))
                                  if response else None)
@@ -269,11 +287,11 @@ def tokenize_batch(task):
     return results
 
 
-def tokenize_requests(db, path, pool, workers, progress):
+def tokenize_requests(db, path, pool, workers, progress, multi_turn=True):
     db.execute("CREATE TABLE token_counts (row_no INTEGER PRIMARY KEY, user_tokens INTEGER, output_tokens INTEGER, prompt_tokens INTEGER)")
     db.commit()
     total = uncommitted = 0
-    for records in completed_tasks(pool, tokenize_batch, token_tasks(db, path), workers, progress, "Tokenizing"):
+    for records in completed_tasks(pool, tokenize_batch, token_tasks(db, path, multi_turn), workers, progress, "Tokenizing"):
         db.executemany("INSERT INTO token_counts VALUES (?,?,?,?)", records)
         total += len(records)
         uncommitted += len(records)
@@ -284,7 +302,7 @@ def tokenize_requests(db, path, pool, workers, progress):
     db.commit()
 
 
-def analyze(db, output, progress):
+def analyze(db, output, progress, multi_turn=True):
     columns = ", ".join(f"{name} REAL" for name in METRICS)
     db.execute(f"CREATE TABLE metrics (conversation INTEGER, turn INTEGER, {columns})")
     db.execute("CREATE TABLE conversations (conversation INTEGER, turns INTEGER)")
@@ -304,32 +322,37 @@ def analyze(db, output, progress):
         def finish():
             if group is not None:
                 db.execute("INSERT INTO conversations VALUES (?, ?)", (conversation, turn))
-                conv_writer.writerow([conversation, turn, valid, (end - start).total_seconds()])
+                conv_writer.writerow([conversation, turn, valid, (end - start).total_seconds() if multi_turn else 0])
 
         # Missing timestamps/keys cannot be placed in a conversation; preserve diagnostics.
-        for row_no, error in db.execute("SELECT row_no, error FROM requests WHERE stamp IS NULL OR COALESCE(user_id,'')='' OR COALESCE(context_id,'')='' ORDER BY row_no"):
-            writer.writerow({"row_no": row_no, "error": error})
-            counts["ungroupable_rows"] += 1
+        if multi_turn:
+            for row_no, error in db.execute("SELECT row_no, error FROM requests WHERE stamp IS NULL OR COALESCE(user_id,'')='' OR COALESCE(context_id,'')='' ORDER BY row_no"):
+                writer.writerow({"row_no": row_no, "error": error})
+                counts["ungroupable_rows"] += 1
         query = """SELECT r.row_no,user_id,context_id,stamp,error,rank,t.user_tokens,t.output_tokens,t.prompt_tokens
                    FROM requests r LEFT JOIN token_counts t ON r.row_no=t.row_no
                    WHERE stamp IS NOT NULL AND COALESCE(user_id,'')<>'' AND COALESCE(context_id,'')<>''
                    ORDER BY user_id,context_id,stamp,r.row_no"""
+        if not multi_turn:
+            query = """SELECT r.row_no,user_id,context_id,stamp,error,rank,t.user_tokens,t.output_tokens,t.prompt_tokens
+                       FROM requests r LEFT JOIN token_counts t ON r.row_no=t.row_no ORDER BY r.row_no"""
         processed = 0
         for row_no, user, context, stamp, error, rank, user_tokens, output_tokens, prompt_tokens in db.execute(query):
-            if (user, context) != group:
+            key = (user, context) if multi_turn else row_no
+            if key != group:
                 finish()
-                group, previous, complete = (user, context), None, True
+                group, previous, complete = key, None, True
                 conversation += 1
                 turn = valid = 0
-                start = dt.datetime.fromisoformat(stamp)
-            end = dt.datetime.fromisoformat(stamp)
+                start = dt.datetime.fromisoformat(stamp) if stamp else None
+            end = dt.datetime.fromisoformat(stamp) if stamp else None
             turn += 1
             values = dict.fromkeys(METRICS)
             if previous is not None:
                 values["gap_seconds"] = (end - previous[0]).total_seconds()
                 values["gap_requests"] = rank - previous[1] - 1
                 values["previous_output_tokens"] = previous[2]
-            if not error:
+            if not message_error(error, multi_turn):
                 if user_tokens is None or prompt_tokens is None:
                     raise RuntimeError(f"Missing tokenization result for CSV row {row_no}")
                 values["user_tokens"] = user_tokens
@@ -396,11 +419,15 @@ def distribution_task(task):
 
 
 def report(summary):
+    multi_turn = summary["assumptions"]["multi_turn"]
     lines = ["CONVERSATION TOKEN STATISTICS", "", f"Tokenizer: {summary['model']}",
              f"CPU workers: {summary['execution']['workers']:,} (one tokenizer thread per worker)",
-             "Grouping: all history per (user_id, context_id); no inactivity cutoff.",
-             "Gaps: start-to-start seconds and intervening requests across the entire dataset.",
-             "Prompts: reconstructed available history + model chat template; no truncation.",
+             ("Grouping: all history per (user_id, context_id); no inactivity cutoff." if multi_turn else
+              "Grouping: one conversation per CSV request; user_id and context_id ignored."),
+             ("Gaps: start-to-start seconds and intervening requests across the entire dataset." if multi_turn else
+              "Multi-turn analysis disabled: no request gaps, previous outputs, or prompt growth."),
+             ("Prompts: reconstructed available history + model chat template; no truncation." if multi_turn else
+              "Prompts: current row's system/user messages + model chat template; no prior requests."),
              "Output: recorded assistant text only; no inferred EOS or missing reasoning tokens.",
              "Percentiles: linear interpolation; P50 = median; P100 = maximum.", "", "DATA QUALITY / COVERAGE"]
     lines.extend(f"  {key.replace('_', ' '):40} {value:>12,}" for key, value in summary["counts"].items())
@@ -420,13 +447,16 @@ def report(summary):
                 lines.append(f"{label:34}" + "".join(f"{number(stat[k]):>14}" for k in subset))
     lines.extend(["", "Per-turn-position averages: by_turn.csv. Individual metrics: turns.csv.",
                   "Conversation totals: conversations.csv. Machine-readable summary: summary.json.",
-                  "Missing values are excluded per metric; first-turn gaps are unavailable.",
-                  "Invalid message rows remain in traffic ordering. Later prompts use known history",
-                  "and are marked incomplete. Tied timestamps use original CSV row order."])
+                  "Missing values are excluded per metric; first-turn gaps are unavailable."])
+    if multi_turn:
+        lines.extend(["Invalid message rows remain in traffic ordering. Later prompts use known history",
+                      "and are marked incomplete. Tied timestamps use original CSV row order."])
+    else:
+        lines.append("Every row has turn=1; invalid message rows are counted but have no token metrics.")
     return "\n".join(lines) + "\n"
 
 
-def run(csv_path, model, output, tokenizer, progress=None, workers=1):
+def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn=True):
     if workers < 1:
         raise ValueError("workers must be positive")
     progress = progress or Progress()
@@ -445,9 +475,9 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1):
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA temp_store=FILE")
             db.execute("PRAGMA cache_size=-32768")
-            counts = stage(db, csv_path, progress, pool, workers)
-            tokenize_requests(db, path, pool, workers, progress)
-            counts.update(analyze(db, output, progress))
+            counts = stage(db, csv_path, progress, pool, workers, multi_turn)
+            tokenize_requests(db, path, pool, workers, progress, multi_turn)
+            counts.update(analyze(db, output, progress, multi_turn))
             progress("Computing exact distributions…", True)
             results = dict(completed_tasks(pool, distribution_task,
                            ((path, key) for key in [*METRICS, "turns"]), workers, progress, "Distributions"))
@@ -462,9 +492,12 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1):
                            counts=dict(sorted(counts.items())), statistics=stats,
                            execution={"workers": workers, "start_method": "spawn" if workers > 1 else "serial",
                                       "tokenizer_threads_per_worker": 1, "turn_chunk_size": TURN_CHUNK_SIZE},
-                           assumptions={"grouping": ["user_id", "context_id"],
-                                        "timestamp_ties": "CSV row order", "gap_scope": "all requests",
-                                        "prompt": "reconstructed available history, tokenizer default template options",
+                           assumptions={"multi_turn": multi_turn,
+                                        "grouping": ["user_id", "context_id"] if multi_turn else ["row_no"],
+                                        "timestamp_ties": "CSV row order" if multi_turn else None,
+                                        "gap_scope": "all requests" if multi_turn else None,
+                                        "prompt": ("reconstructed available history, tokenizer default template options" if multi_turn else
+                                                   "current row system/user messages, tokenizer default template options"),
                                         "quantile_method": "linear", "truncation": False})
             (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             plain = report(summary)
@@ -480,6 +513,8 @@ def main(argv=None):
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     parser.add_argument("--workers", type=int, default=0,
                         help="CPU worker processes; 0 (default) uses all CPUs available to this process")
+    parser.add_argument("--no-multi-turn", action="store_true",
+                        help="Treat each CSV request as a separate conversation; ignore user/context IDs and prior requests")
     args = parser.parse_args(argv)
     if args.workers < 0:
         parser.error("--workers must be 0 (all available CPUs) or a positive integer")
@@ -500,7 +535,7 @@ def main(argv=None):
     print(f"Loading local tokenizer: {args.model}", file=sys.stderr, flush=True)
     tokenizer = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True)
     tokenizer.get_chat_template()  # Fail before processing if chat assets are missing.
-    _, plain = run(args.csv, args.model, output, tokenizer, workers=workers)
+    _, plain = run(args.csv, args.model, output, tokenizer, workers=workers, multi_turn=not args.no_multi_turn)
     colored = args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     if colored:
         plain = "\n".join(f"\033[1;36m{line}\033[0m" if line and line == line.upper() else line

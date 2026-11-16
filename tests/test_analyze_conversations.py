@@ -168,7 +168,8 @@ def test_native_tokenizer_serialization_across_spawn(tmp_path):
 
 
 @pytest.mark.parametrize("color", ["always", "never", "auto"])
-def test_cli_output_and_offline_loading(tmp_path, capsys, monkeypatch, color):
+@pytest.mark.parametrize("multi_turn", [True, False])
+def test_cli_output_and_offline_loading(tmp_path, capsys, monkeypatch, color, multi_turn):
     def load(path, **kwargs):
         assert path == str(tmp_path)
         assert kwargs == {"local_files_only": True}
@@ -183,11 +184,71 @@ def test_cli_output_and_offline_loading(tmp_path, capsys, monkeypatch, color):
         writer.writerow(["u", "c", "2026-01-01 00:00:00", json.dumps(message("a", "b"))])
     out = tmp_path / "out"
     assert main([str(source), "--model", str(tmp_path), "--output-dir", str(out),
-                 "--color", color, "--workers", "1"]) == 0
+                 "--color", color, "--workers", "1"] + ([] if multi_turn else ["--no-multi-turn"])) == 0
     captured = capsys.readouterr()
     assert ("\033[1;36m" in captured.out) == (color == "always")
     assert "Reports saved to:" in captured.out
     assert "\033" not in (out / "report.txt").read_text()
+    assert json.loads((out / "summary.json").read_text())["assumptions"]["multi_turn"] is multi_turn
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_independent_requests_ignore_ids_and_history(tmp_path, workers):
+    source = tmp_path / "input.csv"
+    fixture = Tokenizer()
+    expected = {}
+    with source.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        for i in range(270):
+            messages = message(f"request {i}", None if i == 5 else "recorded answer")
+            if i == 0:
+                messages.insert(0, {"role": "system", "content": "system for this row only"})
+            raw = "broken" if i == 2 else json.dumps(messages)
+            writer.writerow(["same_user" if i != 3 else "", "same_context" if i != 3 else "",
+                             "invalid date" if i == 4 else "2026-08-01 00:00:00", raw])
+            if i != 2:
+                prompt = messages[:-1] if messages[-1]["role"] == "assistant" else messages
+                expected[i + 1] = len(fixture.apply_chat_template(prompt, True, True))
+    output = tmp_path / "result"
+    summary, plain = run(source, "fixture", output, fixture, lambda *args: None,
+                         workers=workers, multi_turn=False)
+    assert summary["counts"]["conversations"] == 270
+    assert summary["counts"]["multi_turn_conversations"] == 0
+    assert summary["counts"]["tokenized_requests"] == 269
+    assert summary["counts"]["excluded_message_rows"] == 1
+    assert summary["counts"].get("missing_group_key", 0) == 0
+    assert summary["counts"].get("prompts_with_incomplete_history", 0) == 0
+    assert summary["statistics"]["turns"]["min"] == summary["statistics"]["turns"]["max"] == 1
+    assert summary["assumptions"]["grouping"] == ["row_no"]
+    assert "Multi-turn analysis disabled" in plain
+    with (output / "turns.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    for i, row in enumerate(rows, 1):
+        assert int(row["row_no"]) == int(row["conversation"]) == i
+        assert row["turn"] == "1"
+        for metric in ("gap_seconds", "gap_requests", "previous_output_tokens", "prompt_growth_tokens"):
+            assert row[metric] == ""
+            assert summary["statistics"][metric]["count"] == 0
+        assert row["global_request_rank"] == ""
+        if i in expected:
+            assert int(row["prompt_tokens"]) == expected[i]
+            assert row["history_complete"] == "1"
+    assert rows[4]["error"] == "invalid_timestamp"
+    assert rows[2]["prompt_tokens"] == ""
+
+
+def test_independent_requests_only_require_history_column(tmp_path):
+    source = tmp_path / "input.csv"
+    with source.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["history"])
+        writer.writerow([json.dumps(message("hello", "answer"))])
+    summary, _ = run(source, "fixture", tmp_path / "single", Tokenizer(), lambda *args: None, multi_turn=False)
+    assert summary["counts"]["tokenized_requests"] == 1
+    assert summary["counts"].get("invalid_timestamp", 0) == 0
+    with pytest.raises(ValueError, match="CSV missing columns"):
+        run(source, "fixture", tmp_path / "multi", Tokenizer(), lambda *args: None)
 
 
 @pytest.mark.parametrize("workers", [1, 2])

@@ -22,6 +22,24 @@ python3 -m tools.analyze_conversations /path/to/conversations.csv --workers 16
 `--workers 0` means automatic/all available CPUs; `--workers 1` runs serially.
 The terminal header and `summary.json` record the worker count.
 
+To disable multi-turn analysis and treat **every CSV request as its own conversation**:
+
+```bash
+python3 -m tools.analyze_conversations /path/to/conversations.csv --no-multi-turn
+```
+
+This ignores `user_id` and `context_id`, never carries messages from other rows,
+and still uses all available CPU workers. Each prompt uses only that row's
+system/user messages with the model chat template; its assistant response is
+counted separately. Every row has one turn, and gap, previous-output, and
+prompt-growth metrics are unavailable (blank CSV cells, zero statistical samples).
+Rows are exported in original CSV order; `global_request_rank` is blank because
+cross-request ordering is disabled. This mode requires only the `history` column:
+missing IDs or timestamps do not exclude a request. Supplied invalid timestamps
+are reported but do not prevent token counting. Invalid message rows still count
+as one conversation but have no token metrics. The report and JSON identify the
+selected mode. Omitting the flag preserves the multi-turn behavior described below.
+
 The CSV path is a required positional argument. Model and output overrides:
 
 ```bash
@@ -107,6 +125,8 @@ Percentiles use disk-sorted frequency counts.
 
 - CSV JSON parsing runs in bounded process batches. The parent reads CSV records
   safely, including embedded newlines, and assigns stable original row numbers.
+- With `--no-multi-turn`, tokenization runs in independent batches of 256 request
+  rows, without history replay, cross-request sorting, or group indexes.
 - Tokenization jobs split long conversations into ranges of 64 turns, with longer
   conversations and later ranges scheduled first. Different ranges of the same
   conversation can run simultaneously. Each worker reconstructs preceding messages
