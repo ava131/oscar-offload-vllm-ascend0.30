@@ -1,6 +1,8 @@
 # Offline LongBench v2 length statistics
 
-Run with Python 3; no additional packages, AISBench execution, model, or NPU are required:
+Run with Python 3. Saved token counts need only the standard library. Older
+exports without token counts additionally need Transformers and the local
+model tokenizer; model weights, inference, and an NPU are never used:
 
 ```bash
 python3 tools/longbench_length_stats.py /path/to/ais_bench.log
@@ -70,12 +72,61 @@ relative glob; they are never silently pooled:
 
 ```bash
 python3 tools/longbench_length_stats.py /path/to/ais_bench.log \
-  --result-glob 'results/vllm-api-stream-chat/LongBenchv2.json'
+  --result-glob 'predictions/vllm-api-stream-chat/LongBenchv2.jsonl'
 ```
 
 Use `--inspect` with the log to print discovered files and their record schemas.
 The full saved outputs must remain accessible; the console log alone cannot
 recover per-sample lengths and correctness.
+
+## Native AISBench prediction exports
+
+AISBench's January 2026 accuracy exporter writes `prediction`, `gold`,
+`origin_prompt`, `success`, and `uuid` (plus the writer's sample `id`). It does
+not write a `correct` flag or input token count. Its LongBenchv2 evaluator
+normally writes only aggregate scores to `results/.../LongBenchv2.json`.
+These are valid benchmark files, not corrupt data. The previous script lacked
+this adapter, and incorrectly described them as having no usable samples.
+
+For `LongBenchv2*.json[l]`, the script now scores saved `prediction` against
+`gold` using AISBench's `first_option_postprocess(options='ABCD')`. It preserves
+the upstream pattern order and cushion fallback, rather than treating the last
+letter as the answer. Empty or unextractable predictions count as incorrect.
+The standard vllm-api-stream-chat model postprocessor removes completed thinking
+sections first. Plain archived `models`/`datasets` assignments are read with AST
+inspection without executing configurations: supported saved model settings
+override that default, and unknown postprocessors are rejected explicitly.
+If no readable saved config exists, the standard-config assumption is printed.
+
+Existing numeric token counts take precedence. Otherwise, a local tokenizer is
+looked up from the matching archived model config or supplied explicitly:
+
+```bash
+python ../new_oscar_ascend/tools/longbench_length_stats.py \
+  oscar_pc_fulllongbenchv2_bench_20261113.log \
+  --tokenizer /path/to/the/model-used-in-this-run
+```
+
+Tokenization runs on CPU with `local_files_only=True` and no remote-code loading.
+The saved text messages are converted from HUMAN/BOT roles to user/assistant,
+then passed through the tokenizer's default chat template with a generation
+prompt. Such counts are labeled **reconstructed**, not server-measured: use the
+same tokenizer/template as the original service; server-specific template
+overrides cannot be recovered from these prediction files. No approximate
+character-to-token ratio is used. Unsupported multimodal prompts are reported.
+
+For discovered predictions, a matching aggregate result is used to display
+saved versus replayed overall accuracy (`MATCH` or a highlighted `MISMATCH`).
+A mismatch means scoring has not been verified against the original run; check
+custom postprocessing or excluded requests before interpreting the intervals.
+Aggregate-only result JSONs are informational and no longer counted as rejected
+sample files. Error statistics remain at the end.
+
+Implementation references (AISBench `v3.1-20260119-master`, Apache-2.0):
+
+- [Prediction exporter](https://github.com/AISBench/benchmark/blob/v3.1-20260119-master/ais_bench/benchmark/openicl/icl_inferencer/output_handler/gen_inferencer_output_handler.py)
+- [Answer extraction](https://github.com/AISBench/benchmark/blob/v3.1-20260119-master/ais_bench/benchmark/utils/postprocess/text_postprocessors.py)
+- [Reasoning postprocessor](https://github.com/AISBench/benchmark/blob/v3.1-20260119-master/ais_bench/benchmark/utils/postprocess/model_postprocessors.py)
 
 ## Saved result formats
 
@@ -122,8 +173,9 @@ python3 tools/longbench_length_stats.py /path/to/results.json \
 ```
 
 Choices must be A/B/C/D (case and surrounding whitespace are ignored); an
-empty prediction counts as incorrect. Generated prose is rejected rather
-than scored using a guessed evaluator rule.
+empty prediction counts as incorrect. These explicit field options expect
+already extracted choices; native LongBenchv2 prediction exports use the
+AISBench adapter described above.
 
 Missing or invalid per-sample data is excluded and counted in the final error
 summary. Use `--strict` if partial statistics are not wanted.
@@ -132,6 +184,5 @@ Aggregate `accuracy`/`accuracy_short` summaries and console logs do not
 contain enough information to reconstruct new length bins. If correctness
 and lengths are in separate files, first join the per-sample data by verified
 sample IDs into one JSON/JSONL file. This tool does not infer positional
-matches, tokenize prompts, or rerun inference. Compatibility with a particular
-AISBench export must be checked with `--inspect`; no full per-sample export
-was available in this repository for validation.
+matches or rerun inference. Tests cover fixtures based on the upstream exporter
+and evaluator. The user's complete saved outputs were not available locally.

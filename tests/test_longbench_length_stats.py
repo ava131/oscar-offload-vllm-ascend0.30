@@ -241,3 +241,111 @@ def test_request_error_excluded_even_with_score(tmp_path, capsys):
     assert main([str(path)]) == 0
     text = capsys.readouterr().out
     assert '100.00%' in text and 'Records skipped in selected results: 2' in text
+
+
+def aisbench_run(tmp_path, rows, accuracy=50):
+    run = tmp_path / 'outputs/default/20261113_100001'
+    predictions = run / 'predictions/vllm-api-stream-chat'
+    predictions.mkdir(parents=True)
+    result = run / 'results/vllm-api-stream-chat'
+    result.mkdir(parents=True)
+    (predictions / 'LongBenchv2.jsonl').write_text('\n'.join(json.dumps(row) for row in rows))
+    (result / 'LongBenchv2.json').write_text(json.dumps({'accuracy': accuracy, 'accuracy_short': accuracy}))
+    log = tmp_path / 'bench.log'
+    log.write_text('Current exp folder: outputs/default/20261113_100001\n')
+    return log, run
+
+
+def test_actual_aisbench_predictions_and_aggregate(tmp_path, capsys):
+    rows = [
+        {'id': 0, 'success': True, 'uuid': 'x', 'input_tokens': 4096,
+         'origin_prompt': [{'role': 'HUMAN', 'prompt': 'Question'}],
+         'prediction': '<think>The correct answer is A</think>The correct answer is (B)', 'gold': 'B'},
+        {'id': 1, 'success': True, 'input_tokens': 4096,
+         'origin_prompt': 'Question', 'prediction': '', 'gold': 'A'},
+    ]
+    log, _ = aisbench_run(tmp_path, rows)
+    assert main([str(log)]) == 0
+    text = capsys.readouterr().out
+    assert '50.00%' in text and '— MATCH' in text
+    assert 'Rejected candidate files: 0' in text
+    assert 'Records skipped in selected results: 0' in text
+    assert 'aggregate scores only (normal AISBench output)' in text
+
+
+def test_old_aisbench_without_token_counts_explains_tokenizer(tmp_path, capsys):
+    log, _ = aisbench_run(tmp_path, [{'id': 0, 'success': True,
+                                    'origin_prompt': 'Question', 'prediction': 'A', 'gold': 'A'}], 100)
+    assert main([str(log)]) == 2
+    text = capsys.readouterr().out
+    assert '--tokenizer /local/model/path' in text
+    assert 'Expected a list' not in text
+
+
+def test_local_tokenizer_and_saved_no_reasoning_processor(tmp_path, capsys, monkeypatch):
+    import sys
+    import types
+    from tools.longbench_length_stats import TOKENIZERS
+    tokenizer_path = tmp_path / 'model'
+    tokenizer_path.mkdir()
+    (tokenizer_path / 'tokenizer_config.json').write_text('{}')
+    calls = []
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            calls.append((messages, kwargs))
+            return [1] * 4096
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            assert path == str(tokenizer_path)
+            assert kwargs == {'local_files_only': True, 'trust_remote_code': False}
+            return Tokenizer()
+
+    monkeypatch.setitem(sys.modules, 'transformers', types.SimpleNamespace(AutoTokenizer=AutoTokenizer))
+    rows = [{'id': 0, 'success': True, 'origin_prompt': [{'role': 'HUMAN', 'prompt': 'Question'}],
+             'prediction': '<think>The correct answer is (A)</think>The correct answer is (B)', 'gold': 'A'}]
+    log, run = aisbench_run(tmp_path, rows, 100)
+    configs = run / 'configs'
+    configs.mkdir()
+    (configs / 'run.py').write_text(
+        'raise RuntimeError("must not execute saved config")\n'
+        f'models = [dict(abbr="vllm-api-stream-chat", path={str(tokenizer_path)!r})]\n'
+        'datasets = [dict(abbr="LongBenchv2", eval_cfg=dict(pred_postprocessor=dict(type="first_option_postprocess", options="ABCD")))]\n')
+    try:
+        assert main([str(log)]) == 0
+        text = capsys.readouterr().out
+        assert '100.00%' in text and 'reconstructed chat prompt tokens' in text
+        assert 'saved model config' in text and '— MATCH' in text
+        assert calls[0] == ([{'role': 'user', 'content': 'Question'}], {'tokenize': True, 'add_generation_prompt': True})
+    finally:
+        TOKENIZERS.pop(str(tokenizer_path), None)
+
+
+def test_aisbench_mismatch_is_visible(tmp_path, capsys):
+    log, _ = aisbench_run(tmp_path, [{'input_tokens': 1, 'prediction': 'A', 'gold': 'A'}], 0)
+    assert main([str(log)]) == 0
+    assert 'MISMATCH' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(('prediction', 'choice'), [
+    ('The correct answer is (C)', 'C'),
+    ('The answer is: **B**', 'B'),
+    ('答案是 D', 'D'),
+    # Upstream gives its end-of-text pattern priority over the answer phrase.
+    ('The correct answer is B. Later the correct answer is A.', 'A'),
+    ('no answer', ''),
+    ('', ''),
+])
+def test_upstream_answer_extraction(prediction, choice):
+    from tools.longbench_length_stats import first_option_postprocess
+    assert first_option_postprocess(prediction, 'ABCD') == choice
+
+
+def test_unsupported_archived_processor_not_guessed(tmp_path, capsys):
+    log, run = aisbench_run(tmp_path, [{'input_tokens': 1, 'prediction': 'A', 'gold': 'A'}], 100)
+    (run / 'configs').mkdir()
+    (run / 'configs/run.py').write_text('models = [dict(abbr="vllm-api-stream-chat", pred_postprocessor=dict(type="custom"))]')
+    assert main([str(log)]) == 2
+    assert 'Unsupported saved model postprocessor' in capsys.readouterr().out

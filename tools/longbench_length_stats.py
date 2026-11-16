@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Offline per-sample accuracy by token length; Python standard library only.
+"""Offline per-sample accuracy by token length.
 
 Reads saved results only. Does not load a model or run AISBench evaluation.
+Uses the standard library, plus an optional local Transformers tokenizer for
+older AISBench predictions that did not save input token counts.
 Archive context: #173/#174 distinguish saved quality evidence from new acceptance.
 """
 from __future__ import annotations
 
 import argparse
+import ast
+import copy
 import csv
 import json
 import os
@@ -28,6 +32,90 @@ class InvalidRecord:
         self.reason = reason
 
 
+# AISBench v3.1-20260119-master, text_postprocessors.py (Apache-2.0).
+# Preserve pattern order and cushion behavior, including upstream concatenation.
+# https://github.com/AISBench/benchmark/blob/v3.1-20260119-master/ais_bench/benchmark/utils/postprocess/text_postprocessors.py
+def first_option_postprocess(text: str, options: str, cushion=True) -> str:
+    """Find first valid option for text."""
+
+    # yapf: disable
+    # flake8: noqa: W605
+    patterns = [
+        rf'答案是?\s*([{options}])',
+        rf'答案是?\s*：\s*([{options}])',
+        rf'答案是?\s*:\s*([{options}])',
+        rf'答案选项应?该?是\s*([{options}])',
+        rf'答案选项应?该?为\s*([{options}])',
+        rf'答案应该?是\s*([{options}])',
+        rf'答案应该?选\s*([{options}])',
+        rf'答案选项为?\s*：\s*([{options}])',
+        rf'答案选项为?\s+\(?\*?\*?([{options}])\*?\*?\)?',
+        rf'答案选项是?\s*:\s*([{options}])',
+        rf'答案为\s*([{options}])',
+        rf'答案选\s*([{options}])',
+        rf'选择?\s*([{options}])',
+        rf'故选?\s*([{options}])'
+        rf'只有选?项?\s?([{options}])\s?是?对',
+        rf'只有选?项?\s?([{options}])\s?是?错',
+        rf'只有选?项?\s?([{options}])\s?不?正确',
+        rf'只有选?项?\s?([{options}])\s?错误',
+        rf'说法不?对选?项?的?是\s?([{options}])',
+        rf'说法不?正确选?项?的?是\s?([{options}])',
+        rf'说法错误选?项?的?是\s?([{options}])',
+        rf'([{options}])\s?是正确的',
+        rf'([{options}])\s?是正确答案',
+        rf'选项\s?([{options}])\s?正确',
+        rf'所以答\s?([{options}])',
+        rf'所以\s?([{options}][.。$]?$)',
+        rf'所有\s?([{options}][.。$]?$)',
+        rf'[\s，：:,]([{options}])[。，,\.]?$',
+        rf'[\s，,：:][故即]([{options}])[。\.]?$',
+        rf'[\s，,：:]因此([{options}])[。\.]?$',
+        rf'[是为。]\s?([{options}])[。\.]?$',
+        rf'因此\s?([{options}])[。\.]?$',
+        rf'显然\s?([{options}])[。\.]?$',
+        r'答案是\s?(\S+)(?:。|$)',
+        r'答案应该是\s?(\S+)(?:。|$)',
+        r'答案为\s?(\S+)(?:。|$)',
+        rf'(?i)ANSWER\s*:\s*([{options}])',
+        rf'[Tt]he answer is:?\s+\(?([{options}])\)?',
+        rf'[Tt]he answer is:?\s+\(?\*?\*?([{options}])\*?\*?\)?',
+        rf'[Tt]he answer is option:?\s+\(?([{options}])\)?',
+        rf'[Tt]he correct answer is:?\s+\(?([{options}])\)?',
+        rf'[Tt]he correct answer is option:?\s+\(?([{options}])\)?',
+        rf'[Tt]he correct answer is:?.*?boxed{{([{options}])}}',
+        rf'[Tt]he correct option is:?.*?boxed{{([{options}])}}',
+        rf'[Tt]he correct answer option is:?.*?boxed{{([{options}])}}',
+        rf'[Tt]he answer to the question is:?\s+\(?([{options}])\)?',
+        rf'^选项\s?([{options}])',
+        rf'^([{options}])\s?选?项',
+        rf'(\s|^)[{options}][\s。，,：:\.$]',
+        r'1.\s?(.*?)$',
+        rf'1.\s?([{options}])[.。$]?$',
+    ]
+    cushion_patterns = [
+        rf'([{options}]):',
+        rf'([{options}])',
+    ]
+    # flake8: noqa
+    # yapf: enable
+
+    if cushion:
+        patterns.extend(cushion_patterns)
+    for pattern in patterns:
+        text = text.strip()
+        match = re.search(pattern, text, re.DOTALL)
+        if match:
+            if match.group(1) is not None and match.group(1) != '':
+                outputs = match.group(1)
+            else:
+                outputs = match.group(0)
+            for i in options:
+                if i in outputs:
+                    return i
+    return ''
+
+
 def field(record, path):
     value = record
     for part in path.split('.'):
@@ -35,6 +123,129 @@ def field(record, path):
             raise ValueError(f"missing field {path!r}")
         value = value[part]
     return value
+
+
+def config_literal(node):
+    """Read plain saved config values without importing or executing configs."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [config_literal(x) for x in node.elts]
+    if isinstance(node, ast.Dict):
+        return {config_literal(k): config_literal(v) for k, v in zip(node.keys, node.values) if k is not None}
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'dict':
+        return {k.arg: config_literal(k.value) for k in node.keywords if k.arg}
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def aisbench_args(path, args):
+    result = copy.copy(args)
+    result.aisbench_raw = path.stem.lower().startswith('longbenchv2')
+    result.model_postprocess = 'extract_non_reasoning_content'
+    result.model_postprocess_options = {}
+    result.scoring_basis = 'AISBench standard config (saved config unavailable)'
+    result.tokenizer_path = args.tokenizer
+    if not result.aisbench_raw:
+        return result
+    prediction_root = next((p for p in path.parents if p.name == 'predictions'), None)
+    if prediction_root:
+        config_dir = prediction_root.parent / 'configs'
+        for config in sorted(config_dir.glob('*.py')):
+            tree = ast.parse(config.read_text(encoding='utf-8'))
+            for statement in tree.body:
+                if not isinstance(statement, ast.Assign):
+                    continue
+                names = [t.id for t in statement.targets if isinstance(t, ast.Name)]
+                if 'models' not in names and 'datasets' not in names:
+                    continue
+                values = config_literal(statement.value)
+                if not isinstance(values, list):
+                    continue
+                for entry in values:
+                    if not isinstance(entry, dict):
+                        continue
+                    if 'models' in names and entry.get('abbr') == path.parent.name:
+                        proc = entry.get('pred_postprocessor') or {}
+                        if not isinstance(proc, dict):
+                            raise ValueError('Saved model postprocessor is not a plain dictionary')
+                        name = proc.get('type') if isinstance(proc, dict) else None
+                        if isinstance(name, str):
+                            name = name.rsplit('.', 1)[-1]
+                        if name not in (None, 'extract_non_reasoning_content', 'extract-non-reasoning-content'):
+                            raise ValueError(f'Unsupported saved model postprocessor {name!r}; cannot faithfully score raw predictions')
+                        result.model_postprocess = name
+                        result.model_postprocess_options = {k: v for k, v in proc.items() if k != 'type'}
+                        if set(result.model_postprocess_options) - {'think_start_token', 'think_end_token'}:
+                            raise ValueError('Unsupported saved reasoning postprocessor options')
+                        result.scoring_basis = f'AISBench saved model config: {config.name}'
+                        if result.tokenizer_path is None:
+                            for key in ('tokenizer_path', 'path', 'model'):
+                                value = entry.get(key)
+                                if isinstance(value, str) and value:
+                                    candidate = Path(value)
+                                    if candidate.is_dir() and (candidate / 'tokenizer_config.json').exists():
+                                        result.tokenizer_path = candidate
+                                        break
+                    if 'datasets' in names and entry.get('abbr') == 'LongBenchv2':
+                        evaluation = entry.get('eval_cfg') or {}
+                        if not isinstance(evaluation, dict):
+                            raise ValueError('Saved LongBenchv2 eval_cfg is not a plain dictionary')
+                        proc = evaluation.get('pred_postprocessor') or {}
+                        if not isinstance(proc, dict):
+                            raise ValueError('Saved LongBenchv2 postprocessor is not a plain dictionary')
+                        if str(proc.get('type')).rsplit('.', 1)[-1] != 'first_option_postprocess' or proc.get('options') != 'ABCD' or proc.get('cushion', True) is not True:
+                            raise ValueError('Unsupported saved LongBenchv2 answer postprocessor; cannot faithfully score raw predictions')
+    return result
+
+
+TOKENIZERS = {}
+
+
+def sample_length(record, args):
+    if args.length_field or any(p.split('.')[-1] in LENGTHS for p, _ in leaves(record)):
+        return select(record, args.length_field, LENGTHS, '--length-field')
+    if not getattr(args, 'aisbench_raw', False):
+        return select(record, None, LENGTHS, '--length-field')
+    tokenizer_path = getattr(args, 'tokenizer_path', None)
+    if not tokenizer_path:
+        raise ValueError('saved prediction has no token count; pass --tokenizer /local/model/path for offline prompt tokenization')
+    key = str(Path(tokenizer_path).resolve())
+    if key not in TOKENIZERS:
+        if not Path(key).is_dir():
+            raise ValueError('--tokenizer must be an existing local model/tokenizer directory')
+        try:
+            from transformers import AutoTokenizer
+            TOKENIZERS[key] = AutoTokenizer.from_pretrained(key, local_files_only=True, trust_remote_code=False)
+        except (ImportError, OSError, ValueError) as exc:
+            raise ValueError(f'Cannot load local CPU tokenizer: {exc}') from exc
+    tokenizer = TOKENIZERS[key]
+    prompt = record.get('origin_prompt')
+    roles = {'HUMAN': 'user', 'USER': 'user', 'BOT': 'assistant', 'ASSISTANT': 'assistant', 'SYSTEM': 'system'}
+    if isinstance(prompt, str):
+        messages = [{'role': 'user', 'content': prompt}]
+    elif isinstance(prompt, list):
+        messages = []
+        for item in prompt:
+            if not isinstance(item, dict):
+                raise ValueError('unsupported origin_prompt message; expected role and text prompt/content')
+            role = roles.get(str(item.get('role', '')).upper())
+            content = item.get('prompt', item.get('content'))
+            if role is None or not isinstance(content, str):
+                raise ValueError('unsupported origin_prompt message role or non-text content')
+            messages.append({'role': role, 'content': content})
+    else:
+        raise ValueError('missing origin_prompt for offline tokenization')
+    if not messages:
+        raise ValueError('empty origin_prompt')
+    try:
+        tokens = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f'Cannot reconstruct chat prompt tokens: {exc}') from exc
+    return len(tokens), f'reconstructed chat prompt tokens ({key}; tokenizer default chat template)'
 
 
 def leaves(value, prefix=""):
@@ -90,7 +301,7 @@ def records(path, records_field=None, skip_invalid=False):
             raise ValueError('Multiple record containers; use --records-field: ' + ', '.join(wrappers))
         if wrappers:
             yield from collection(value[wrappers[0]])
-        elif any(p.split('.')[-1] in LENGTHS + CORRECT for p, _ in leaves(value)) and not all(
+        elif any(p.split('.')[-1] in LENGTHS + CORRECT + ('prediction', 'gold', 'origin_prompt') for p, _ in leaves(value)) and not all(
                 isinstance(v, dict) for v in value.values()):
             yield value
         else:
@@ -172,13 +383,34 @@ def discover_result(run, args, file_errors=None, record_errors=None):
     usable, diagnostics = [], []
     for path in candidates:
         try:
-            report = summarize(records(path, args.records_field, args.skip_invalid), args)
+            if path.suffix.lower() == '.json' and 'results' in path.relative_to(run).parts:
+                with path.open(encoding='utf-8-sig') as handle:
+                    result = json.load(handle)
+                if isinstance(result, dict) and 'accuracy' in result and not any(k in result for k in WRAPPERS):
+                    args.notices.append(f'{path}: aggregate scores only (normal AISBench output); using predictions for length bins')
+                    continue
+            adapted = aisbench_args(path, args)
+            report = summarize(records(path, args.records_field, args.skip_invalid), adapted)
             if not report[0]:
                 if record_errors is not None:
                     record_errors.update(report[1])
-                raise ValueError('No usable samples')
+                reasons = '; '.join(f'{n} × {reason}' for reason, n in report[1].items())
+                raise ValueError('No analyzable samples: ' + (reasons or 'empty records'))
+            if adapted.aisbench_raw:
+                args.notices.append(f'{path}: {adapted.scoring_basis}')
+                if 'predictions' in path.relative_to(run).parts:
+                    companion = run / 'results' / path.relative_to(run / 'predictions').with_suffix('.json')
+                    if companion.exists():
+                        with companion.open(encoding='utf-8-sig') as handle:
+                            saved = json.load(handle)
+                        expected = saved.get('accuracy') if isinstance(saved, dict) else None
+                        if isinstance(expected, (int, float)):
+                            bins = report[0]
+                            replayed = 100 * sum(c for _, c in bins.values()) / sum(n for n, _ in bins.values())
+                            state = 'MATCH' if abs(replayed - expected) < 1e-6 else 'MISMATCH (check saved config and excluded records)'
+                            args.notices.append(f'{path.parent.name}/{path.name}: saved accuracy={expected:.6f}%, replayed included-record accuracy={replayed:.6f}% — {state}')
             usable.append((path, report))
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, SyntaxError) as exc:
             diagnostics.append(f'{path.relative_to(run)}: {str(exc).splitlines()[0]}')
             if file_errors is not None:
                 file_errors.append((str(path), str(exc).splitlines()[0]))
@@ -211,6 +443,23 @@ def outcome(record, args):
         if not isinstance(prediction, str) or (prediction.strip() and prediction.strip().upper() not in ('A', 'B', 'C', 'D')):
             raise ValueError('prediction must be an extracted A/B/C/D choice or empty string, not generated prose')
         return int(prediction.strip().upper() == reference.strip().upper()), 'choice comparison'
+    if (getattr(args, 'aisbench_raw', False) and not args.correct_field
+            and not any(p.split('.')[-1] in CORRECT for p, _ in leaves(record))):
+        prediction, reference = record.get('prediction'), record.get('gold')
+        if not isinstance(prediction, str) or not isinstance(reference, str) or reference not in ('A', 'B', 'C', 'D'):
+            raise ValueError('AISBench prediction requires string prediction and single A/B/C/D gold')
+        if args.model_postprocess:
+            start = args.model_postprocess_options.get('think_start_token', '<think>')
+            end = args.model_postprocess_options.get('think_end_token', '</think>')
+            if not isinstance(start, str) or not isinstance(end, str):
+                raise ValueError('unsupported saved reasoning delimiters')
+            if start not in prediction and end in prediction:
+                prediction = prediction.split(end)[-1].strip()
+            else:
+                prediction = re.sub(rf'{start}(.*?){end}', '', prediction, flags=re.DOTALL).strip()
+        choice = first_option_postprocess(prediction, 'ABCD')
+        # Empty / unextractable answers are wrong answers, not invalid records.
+        return int(choice == reference), 'AISBench first_option_postprocess(prediction) == gold'
     value, source = select(record, args.correct_field, CORRECT, '--correct-field')
     if not isinstance(value, (bool, int, float)) or value not in (0, 1):
         raise ValueError(f'{source}: correctness must be boolean or numeric 0/1')
@@ -230,7 +479,7 @@ def summarize(source, args):
                 raise ValueError('record is not an object')
             if record.get('error') or record.get('success') is False:
                 raise ValueError('record reports a request error or success=false')
-            length, length_source = select(record, args.length_field, LENGTHS, '--length-field')
+            length, length_source = sample_length(record, args)
             if isinstance(length, bool) or not isinstance(length, (int, float)) or not (0 <= length < float('inf')) or int(length) != length:
                 raise ValueError(f'{length_source}: length must be a nonnegative integer token count')
             correct, score_source = outcome(record, args)
@@ -260,6 +509,7 @@ def parser():
     p.add_argument('--bin-size', type=int, default=4096, help='tokens per interval (default: 4096)')
     p.add_argument('--records-field', help='dotted path to JSON record container')
     p.add_argument('--length-field', help='dotted numeric length field; printed verbatim as length basis')
+    p.add_argument('--tokenizer', type=Path, help='local model/tokenizer directory for CPU tokenization when input_tokens were not saved (no downloads/inference)')
     p.add_argument('--correct-field', help='dotted boolean or numeric 0/1 field')
     p.add_argument('--prediction-field', help='dotted field containing an already extracted choice')
     p.add_argument('--reference-field', help='dotted A/B/C/D reference field; requires --prediction-field')
@@ -276,6 +526,7 @@ def parser():
 def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
+    args.notices = []
     if args.bin_size <= 0:
         p.error('--bin-size must be positive')
     if bool(args.prediction_field) != bool(args.reference_field) or (args.correct_field and args.prediction_field):
@@ -286,6 +537,10 @@ def main(argv=None):
     skipped_runs, file_errors = [], []
     rejected_records = Counter()
     def error_summary(used, errors):
+        if args.notices:
+            print(color('\nAISBench format / scoring notes', '1;36'))
+            for notice in args.notices:
+                print(color(f'  {notice}', '1;33' if 'MISMATCH' in notice else '0'))
         print(color('\nError / skip summary', '1;33'))
         print(f'Runs used: {used} | Runs skipped: {len(skipped_runs)}')
         print(f'Records skipped in selected results: {sum(errors.values())}')
@@ -335,12 +590,13 @@ def main(argv=None):
         else:
             path = resolve(args.result_path)
             try:
-                report = summarize(records(path, args.records_field, args.skip_invalid), args)
+                adapted = aisbench_args(path, args)
+                report = summarize(records(path, args.records_field, args.skip_invalid), adapted)
                 if not report[0]:
                     rejected_records.update(report[1])
                     raise ValueError('No usable samples')
                 selected = [(path, report)]
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, SyntaxError) as exc:
                 if not args.skip_invalid:
                     raise
                 skipped_runs.append((str(path), str(exc)))
