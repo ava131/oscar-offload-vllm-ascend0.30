@@ -19,8 +19,10 @@ from pathlib import Path
 import sys
 import threading
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
+from numbers import Integral
 
 
 LENGTHS = ("prompt_tokens", "input_tokens", "input_token_count", "prompt_token_count",
@@ -32,6 +34,10 @@ WRAPPERS = ("details", "results", "data", "records", "samples", "predictions")
 class InvalidRecord:
     def __init__(self, reason):
         self.reason = reason
+
+
+class TokenizerLoadError(RuntimeError):
+    """Infrastructure failure: reject the file, never just its first sample."""
 
 
 # AISBench v3.1-20260119-master, text_postprocessors.py (Apache-2.0).
@@ -206,6 +212,7 @@ def aisbench_args(path, args):
 
 TOKENIZERS = {}
 WORKER_STATE = threading.local()
+TOKENIZER_LOAD_LOCK = threading.Lock()
 TARGET_CONFIG = Path(__file__).resolve().parents[1] / 'configs' / 'target.json'
 
 
@@ -234,6 +241,25 @@ def tokenizer_location(args):
     return path, f'{TARGET_CONFIG} model'
 
 
+def token_count(encoded):
+    """Count input IDs, never BatchEncoding keys or a batch dimension."""
+    if isinstance(encoded, Mapping):
+        if 'input_ids' not in encoded:
+            raise ValueError('tokenizer output dictionary has no input_ids')
+        encoded = encoded['input_ids']
+    if hasattr(encoded, 'tolist'):
+        encoded = encoded.tolist()
+    if not isinstance(encoded, (list, tuple)):
+        raise ValueError('tokenizer output must contain token IDs, not text or a scalar')
+    if encoded and isinstance(encoded[0], (list, tuple)):
+        if len(encoded) != 1:
+            raise ValueError('expected one tokenized prompt, received multiple sequences')
+        encoded = encoded[0]
+    if not encoded or any(isinstance(t, bool) or not isinstance(t, Integral) or t < 0 for t in encoded):
+        raise ValueError('tokenizer returned empty or invalid token IDs')
+    return len(encoded)
+
+
 def sample_length(record, args):
     if args.length_field or any(p.split('.')[-1] in LENGTHS for p, _ in leaves(record)):
         return select(record, args.length_field, LENGTHS, '--length-field')
@@ -246,10 +272,13 @@ def sample_length(record, args):
         if not Path(key).is_dir():
             raise ValueError(f'Tokenizer directory not found: {key} (from {tokenizer_source}); pass --tokenizer /local/model/path to override')
         try:
-            from transformers import AutoTokenizer
-            cache[key] = AutoTokenizer.from_pretrained(key, local_files_only=True, trust_remote_code=False)
-        except (ImportError, OSError, ValueError) as exc:
-            raise ValueError(f'Cannot load local CPU tokenizer: {exc}') from exc
+            # Transformers uses lazy imports. Serialize class resolution and
+            # construction, while keeping subsequent tokenization parallel.
+            with TOKENIZER_LOAD_LOCK:
+                from transformers import AutoTokenizer
+                cache[key] = AutoTokenizer.from_pretrained(key, local_files_only=True, trust_remote_code=False)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            raise TokenizerLoadError(f'Cannot load local CPU tokenizer (whole file excluded): {exc}') from exc
     tokenizer = cache[key]
     prompt = record.get('origin_prompt')
     roles = {'HUMAN': 'user', 'USER': 'user', 'BOT': 'assistant', 'ASSISTANT': 'assistant', 'SYSTEM': 'system'}
@@ -270,10 +299,13 @@ def sample_length(record, args):
     if not messages:
         raise ValueError('empty origin_prompt')
     try:
-        tokens = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+        tokens = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                               return_dict=False, return_tensors=None,
+                                               truncation=False, padding=False)
+        length = token_count(tokens)
     except (ValueError, TypeError) as exc:
         raise ValueError(f'Cannot reconstruct chat prompt tokens: {exc}') from exc
-    return len(tokens), f'reconstructed chat prompt tokens ({key}; source: {tokenizer_source}; tokenizer default chat template)'
+    return length, f'reconstructed chat prompt tokens ({key}; source: {tokenizer_source}; tokenizer default chat template)'
 
 
 def leaves(value, prefix=""):
@@ -438,7 +470,7 @@ def discover_result(run, args, file_errors=None, record_errors=None):
                             state = 'MATCH' if abs(replayed - expected) < 1e-6 else 'MISMATCH (check saved config and excluded records)'
                             args.notices.append(f'{path.parent.name}/{path.name}: saved accuracy={expected:.6f}%, replayed included-record accuracy={replayed:.6f}% — {state}')
             usable.append((path, report))
-        except (ValueError, OSError, SyntaxError) as exc:
+        except (ValueError, OSError, SyntaxError, TokenizerLoadError) as exc:
             diagnostics.append(f'{path.relative_to(run)}: {str(exc).splitlines()[0]}')
             if file_errors is not None:
                 file_errors.append((str(path), str(exc).splitlines()[0]))
@@ -455,7 +487,7 @@ def discover_result(run, args, file_errors=None, record_errors=None):
 def average_runs(reports):
     """Equal weight per run with samples in a bin; never treat empty bins as zero."""
     values = defaultdict(list)
-    for bins, _, _, _ in reports:
+    for bins, _, _, _, _ in reports:
         for index, (n, c) in bins.items():
             values[index].append(Fraction(c, n))
     return {i: sum(v) / len(v) for i, v in values.items()}, {i: len(v) for i, v in values.items()}
@@ -531,6 +563,7 @@ def summarize(source, args):
     bins = defaultdict(lambda: [0, 0])
     errors, lengths, scores = Counter(), Counter(), Counter()
     total = 0
+    span = {'min': None, 'max': None}
     for record in source:
         total += 1
         try:
@@ -549,6 +582,8 @@ def summarize(source, args):
             bins[index][1] += correct
             lengths[length_source] += 1
             scores[score_source] += 1
+            span['min'] = int(length) if span['min'] is None else min(span['min'], int(length))
+            span['max'] = int(length) if span['max'] is None else max(span['max'], int(length))
         except ValueError as exc:
             errors[str(exc)] += 1
     if not total and not args.skip_invalid:
@@ -559,7 +594,7 @@ def summarize(source, args):
                          '\nUse --inspect or explicit field arguments; --skip-invalid permits partial statistics.')
     if not bins and not args.skip_invalid:
         raise ValueError('No usable samples; need per-sample correctness and numeric token lengths. Aggregate scores cannot recover interval accuracy.')
-    return bins, errors, lengths, scores
+    return bins, errors, lengths, scores, span
 
 
 def parser():
@@ -665,7 +700,7 @@ def main(argv=None):
                     rejected_records.update(report[1])
                     raise ValueError('No usable samples')
                 selected = [(path, report)]
-            except (ValueError, OSError, SyntaxError) as exc:
+            except (ValueError, OSError, SyntaxError, TokenizerLoadError) as exc:
                 if not args.skip_invalid:
                     raise
                 skipped_runs.append((str(path), str(exc)))
@@ -679,7 +714,7 @@ def main(argv=None):
         means, contributing = average_runs(reports)
         bins = defaultdict(lambda: [0, 0])
         errors, lengths, scores = Counter(), Counter(), Counter()
-        for run_bins, run_errors, run_lengths, run_scores in reports:
+        for run_bins, run_errors, run_lengths, run_scores, _ in reports:
             for i, (n, c) in run_bins.items():
                 bins[i][0] += n
                 bins[i][1] += c
@@ -691,11 +726,13 @@ def main(argv=None):
         count = sum(n for n, _ in bins.values())
         correct = sum(c for _, c in bins.values())
         overall = sum(Fraction(sum(c for _, c in b.values()), sum(n for n, _ in b.values()))
-                      for b, _, _, _ in reports) / len(reports)
+                      for b, _, _, _, _ in reports) / len(reports)
         print(color('\nLongBench v2 · Accuracy by length', '1;36'))
         print(f'Input: {args.result_path}\nRuns: {len(reports)}\nLength basis: {", ".join(lengths)} (tokens)\nCorrectness: {", ".join(scores)}')
-        for index, (path, _) in enumerate(selected, 1):
+        for index, (path, report) in enumerate(selected, 1):
+            span = report[4]
             print(f'  Run {index}: {path}')
+            print(f'    Measured prompt length: min={span["min"]:,}, max={span["max"]:,} tokens; nonempty bins={len(report[0])}')
         print('Accuracy = arithmetic mean of per-run accuracies; each contributing run has equal weight.')
         print('Samples / Correct are totals across runs (including repeated questions).')
         print(f'Bin width: {args.bin_size:,} tokens · lower inclusive, upper exclusive')

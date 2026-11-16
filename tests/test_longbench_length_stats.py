@@ -318,7 +318,9 @@ def test_local_tokenizer_and_saved_no_reasoning_processor(tmp_path, capsys, monk
         text = capsys.readouterr().out
         assert '100.00%' in text and 'reconstructed chat prompt tokens' in text
         assert 'saved model config' in text and '— MATCH' in text
-        assert calls[0] == ([{'role': 'user', 'content': 'Question'}], {'tokenize': True, 'add_generation_prompt': True})
+        assert calls[0] == ([{'role': 'user', 'content': 'Question'}],
+                            {'tokenize': True, 'add_generation_prompt': True, 'return_dict': False,
+                             'return_tensors': None, 'truncation': False, 'padding': False})
     finally:
         TOKENIZERS.pop(str(tokenizer_path), None)
 
@@ -478,3 +480,111 @@ def test_invalid_worker_limit(workers):
     with pytest.raises(SystemExit) as exc:
         main(['unused.log', '--workers', workers])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize('encoded', [
+    [1] * 8192,
+    [[1] * 8192],
+    {'input_ids': [1] * 8192, 'attention_mask': [1] * 8192},
+    {'input_ids': [[1] * 8192], 'attention_mask': [[1] * 8192]},
+])
+def test_token_count_uses_ids_not_dictionary_or_batch_size(encoded):
+    from collections import UserDict
+    from tools.longbench_length_stats import token_count
+    assert token_count(encoded) == 8192
+    if isinstance(encoded, dict):
+        assert token_count(UserDict(encoded)) == 8192
+
+
+@pytest.mark.parametrize('encoded', [[], {}, {'attention_mask': [1]}, [[1], [2]], 'abc', 1, [True], [-1], [[[1]]]])
+def test_bad_tokenizer_shape_rejected(encoded):
+    from tools.longbench_length_stats import token_count
+    with pytest.raises(ValueError):
+        token_count(encoded)
+
+
+def test_dictionary_default_no_longer_collapses_long_prompts(tmp_path, monkeypatch, capsys):
+    from collections import UserDict
+    from tools import longbench_length_stats as stats
+    model = tmp_path / 'model'
+    model.mkdir()
+
+    class DictDefaultTokenizer:
+        def apply_chat_template(self, messages, return_dict=True, **kwargs):
+            # Mimic the Transformers default which len() miscounted as 2.
+            tokens = [1] * int(messages[0]['content'])
+            assert kwargs['truncation'] is False and kwargs['padding'] is False
+            return UserDict(input_ids=tokens, attention_mask=tokens) if return_dict else tokens
+
+    monkeypatch.setitem(stats.TOKENIZERS, str(model), DictDefaultTokenizer())
+    rows = [{'prediction': 'A', 'gold': 'A', 'origin_prompt': str(n)} for n in (5000, 16000, 33000)]
+    log, _ = aisbench_run(tmp_path, rows, 100)
+    output = tmp_path / 'bins.csv'
+    assert main([str(log), '--tokenizer', str(model), '--csv', str(output)]) == 0
+    text = capsys.readouterr().out
+    assert 'min=5,000, max=33,000 tokens; nonempty bins=3' in text
+    with output.open() as handle:
+        populated = [r for r in csv.DictReader(handle) if int(r['samples'])]
+    assert [r['lower_inclusive'] for r in populated] == ['4096', '12288', '32768']
+
+
+def test_tokenizer_load_failure_excludes_whole_file(tmp_path, monkeypatch, capsys):
+    import sys
+    import types
+    model = tmp_path / 'model'
+    model.mkdir()
+    calls = []
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            calls.append(1)
+            raise ImportError('test tokenizer import failure')
+
+    monkeypatch.setitem(sys.modules, 'transformers', types.SimpleNamespace(AutoTokenizer=AutoTokenizer))
+    rows = [{'prediction': 'A', 'gold': 'A', 'origin_prompt': 'Question'}] * 5
+    log, _ = aisbench_run(tmp_path, rows, 100)
+    assert main([str(log), '--tokenizer', str(model)]) == 2
+    text = capsys.readouterr().out
+    assert len(calls) == 1  # Not retried per record, dropping just the first answer.
+    assert 'whole file excluded' in text and 'accuracy is N/A' in text
+    assert 'Records skipped in selected results: 0' in text
+
+
+def test_tokenizer_construction_is_serialized(tmp_path, monkeypatch):
+    import sys
+    import threading
+    import types
+    import time
+    active, maximum = 0, 0
+    lock = threading.Lock()
+    model = tmp_path / 'model'
+    model.mkdir()
+
+    class Tokenizer:
+        def apply_chat_template(self, *args, **kwargs):
+            return [1] * 5000
+
+    class AutoTokenizer:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            nonlocal active, maximum
+            with lock:
+                active += 1
+                maximum = max(maximum, active)
+            time.sleep(0.03)  # Release the GIL while another worker tries loading.
+            with lock:
+                active -= 1
+            return Tokenizer()
+
+    monkeypatch.setitem(sys.modules, 'transformers', types.SimpleNamespace(AutoTokenizer=AutoTokenizer))
+    lines = []
+    for name in ('one', 'two'):
+        root = tmp_path / name
+        root.mkdir()
+        _, run = aisbench_run(root, [{'prediction': 'A', 'gold': 'A', 'origin_prompt': 'Question'}], 100)
+        lines.append(f'Current exp folder: {run}\n')
+    log = tmp_path / 'bench.log'
+    log.write_text(''.join(lines))
+    assert main([str(log), '--workers', '2', '--tokenizer', str(model)]) == 0
+    assert maximum == 1

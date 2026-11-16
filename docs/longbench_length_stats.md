@@ -41,6 +41,11 @@ run/file and `--inspect` remain sequential. Speedup depends on I/O and tokenizer
 work; Python-only scoring remains subject to the GIL. No benchmark speedup is
 claimed from this offline implementation.
 
+Tokenizer class import and construction are serialized to avoid races in
+Transformers' lazy initialization; encoding remains parallel. A tokenizer-load
+failure rejects the entire affected result file instead of silently losing its
+first sample and retrying on later samples.
+
 ## Multiple runs in an AISBench log
 
 The script reads `Current exp folder:` and `write summary to` lines to locate
@@ -149,6 +154,17 @@ prompt. Such counts are labeled **reconstructed**, not server-measured: use the
 same tokenizer/template as the original service; server-specific template
 overrides cannot be recovered from these prediction files. No approximate
 character-to-token ratio is used. Unsupported multimodal prompts are reported.
+
+The script explicitly requests token IDs with `return_dict=False`, no tensors,
+no truncation, and no padding. It also validates/normalizes mapping and
+single-sequence batched outputs by counting `input_ids`. This fixes the previous
+`len(apply_chat_template(...))` bug: newer Transformers versions return a
+`BatchEncoding` mapping by default, whose length counts fields (often 2), not
+tokens. That could incorrectly put every prompt into the first 4K bin while
+answer accuracy still matched. Each run now prints its measured minimum and
+maximum prompt length and number of nonempty bins to make length issues visible.
+Old length-bin reports from the affected version must be regenerated from the
+saved files; no benchmark inference needs rerunning.
 
 For discovered predictions, a matching aggregate result is used to display
 saved versus replayed overall accuracy (`MATCH` or a highlighted `MISMATCH`).
