@@ -588,3 +588,116 @@ def test_tokenizer_construction_is_serialized(tmp_path, monkeypatch):
     log.write_text(''.join(lines))
     assert main([str(log), '--workers', '2', '--tokenizer', str(model)]) == 0
     assert maximum == 1
+
+
+def test_no_answer_distinct_from_wrong_answer_and_request_error(tmp_path, capsys):
+    rows = [
+        {'input_tokens': 5000, 'prediction': 'A', 'gold': 'A'},
+        {'input_tokens': 5000, 'prediction': 'B', 'gold': 'A'},
+        {'input_tokens': 5000, 'prediction': '', 'gold': 'A'},
+        {'input_tokens': 5000, 'prediction': '<think>some reasoning about A</think>', 'gold': 'A', 'output_tokens': 100},
+        {'input_tokens': 5000, 'prediction': '', 'gold': 'A', 'success': False},
+        {'input_tokens': 9000, 'prediction': 'A', 'gold': 'A'},
+    ]
+    log, _ = aisbench_run(tmp_path, rows, 40)
+    output = tmp_path / 'stats.csv'
+    assert main([str(log), '--csv', str(output)]) == 0
+    text = capsys.readouterr().out
+    with output.open() as handle:
+        bins = list(csv.DictReader(handle))
+    first = bins[1]
+    assert first['samples'] == first['answer_classified_samples'] == '4'
+    assert first['no_answer_count'] == '2'
+    assert first['no_answer_rate_percent'] == '50.0'
+    assert first['accuracy_percent'] == '25.0'
+    assert first['failed_output_tokens_mean'] == '50.0'
+    assert first['failed_output_length_count'] == '2'
+    assert bins[2]['no_answer_rate_percent'] == '0.0'
+    assert bins[2]['failed_output_tokens_mean'] == ''
+    assert 'Records skipped in selected results: 1' in text
+
+
+def test_no_answer_rate_macro_and_output_length_pooled(tmp_path, capsys):
+    run_rows = [
+        [{'input_tokens': 5000, 'prediction': 'no reply', 'gold': 'A', 'output_tokens': 10},
+         {'input_tokens': 5000, 'prediction': 'A', 'gold': 'A'}],
+        [{'input_tokens': 5000, 'prediction': 'no reply', 'gold': 'A', 'output_tokens': n} for n in (100, 200, 300)],
+    ]
+    lines = []
+    for i, rows in enumerate(run_rows):
+        root = tmp_path / str(i)
+        root.mkdir()
+        _, run = aisbench_run(root, rows, 0)
+        lines.append(f'Current exp folder: {run}\n')
+    log = tmp_path / 'all.log'
+    log.write_text(''.join(lines))
+    output = tmp_path / 'stats.csv'
+    assert main([str(log), '--workers', '2', '--csv', str(output)]) == 0
+    capsys.readouterr()
+    with output.open() as handle:
+        row = list(csv.DictReader(handle))[1]
+    assert row['no_answer_rate_percent'] == '75.0'  # mean of 50% and 100%
+    assert row['no_answer_count'] == '4'
+    assert row['no_answer_rate_runs'] == '2'
+    assert row['failed_output_tokens_mean'] == '152.5'  # 610 / 4 replies
+
+
+def test_failed_reply_tokenization_preserves_reasoning(tmp_path, monkeypatch, capsys):
+    from tools import longbench_length_stats as stats
+    model = tmp_path / 'model'
+    model.mkdir()
+    raw = '<think>reasoning that mentions A and B</think>'
+    calls = []
+
+    class Tokenizer:
+        def encode(self, text, **kwargs):
+            calls.append((text, kwargs))
+            return {'input_ids': [1] * 120, 'attention_mask': [1] * 120}
+
+    monkeypatch.setitem(stats.TOKENIZERS, str(model), Tokenizer())
+    log, _ = aisbench_run(tmp_path, [{'input_tokens': 5000, 'prediction': raw, 'gold': 'A'}], 0)
+    output = tmp_path / 'stats.csv'
+    assert main([str(log), '--tokenizer', str(model), '--csv', str(output)]) == 0
+    capsys.readouterr()
+    assert calls == [(raw, {'add_special_tokens': False, 'truncation': False})]
+    with output.open() as handle:
+        row = list(csv.DictReader(handle))[1]
+    assert row['no_answer_rate_percent'] == '100.0'
+    assert row['failed_output_tokens_mean'] == '120.0'
+
+
+def test_unavailable_output_length_does_not_drop_accuracy_or_failure(tmp_path, capsys):
+    log, _ = aisbench_run(tmp_path, [{'input_tokens': 5000, 'prediction': 'no reply', 'gold': 'A', 'output_tokens': -1}], 0)
+    output = tmp_path / 'stats.csv'
+    assert main([str(log), '--csv', str(output)]) == 0
+    text = capsys.readouterr().out
+    with output.open() as handle:
+        row = list(csv.DictReader(handle))[1]
+    assert row['samples'] == row['no_answer_count'] == '1'
+    assert row['no_answer_rate_percent'] == '100.0'
+    assert row['failed_output_length_count'] == '0'
+    assert row['failed_output_tokens_mean'] == ''
+    assert 'No-answer replies with unavailable output length: 1' in text
+    assert 'Records skipped in selected results: 0' in text
+
+
+def test_score_only_records_have_unknown_answer_status(tmp_path, capsys):
+    path = save(tmp_path, [{'prompt_tokens': 5000, 'correct': 0}])
+    output = tmp_path / 'stats.csv'
+    assert main([str(path), '--csv', str(output)]) == 0
+    capsys.readouterr()
+    with output.open() as handle:
+        row = list(csv.DictReader(handle))[1]
+    assert row['answer_classified_samples'] == '0'
+    assert row['no_answer_rate_percent'] == ''
+
+
+def test_explicit_no_answer_fields(tmp_path, capsys):
+    path = save(tmp_path, [{'prompt_tokens': 5000, 'choice': '', 'ref': 'A', 'usage': {'out': 17}}])
+    output = tmp_path / 'stats.csv'
+    assert main([str(path), '--prediction-field', 'choice', '--reference-field', 'ref',
+                 '--output-length-field', 'usage.out', '--csv', str(output)]) == 0
+    capsys.readouterr()
+    with output.open() as handle:
+        row = list(csv.DictReader(handle))[1]
+    assert row['failed_output_tokens_mean'] == '17.0'

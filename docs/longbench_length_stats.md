@@ -20,6 +20,46 @@ Use `--bin-size 8192` to change interval width. Colors are disabled when output
 is redirected, when `NO_COLOR` is set, or with `--no-color`. CSV is uncolored;
 an existing output file is never overwritten.
 
+## No-answer rate and failed-reply output lengths
+
+The same command now prints a second table over the **same prompt-length bins**:
+
+- **No answer:** saved replies for which the scoring extractor produces no
+  A/B/C/D choice after the configured reasoning postprocessor. Empty replies
+  count as no answer. A wrong extracted choice is an answer and is not included.
+- **Mean rate:** compute `no-answer / classified replies` within each run/bin,
+  then average those rates with equal weight across contributing runs. A run
+  with classified replies but no failures contributes 0%. A bin with no
+  classified replies has rate `N/A`.
+- **Avg out tok:** sum output tokens over no-answer replies with known lengths,
+  divided by their count, pooled across runs. This is the mean length of those
+  replies, not a mean of per-run means. No failures or no known lengths gives
+  `N/A`; a known empty reply contributes zero tokens.
+- **Classified** and **Tok coverage:** classified/all included samples and
+  known-length/all no-answer replies. Correctness-only records cannot establish
+  whether a reply contained an answer, so their answer status is unknown.
+
+Failure classification follows the AISBench extractor (including its fallback
+patterns); it is not a semantic refusal/truncation detector. For example, a
+letter extracted from an unfinished reasoning reply can count as an answer if
+AISBench's rules do so. Request errors, invalid records, and missing files remain
+in the skip summary and are not silently treated as saved no-answer replies.
+
+Output length prefers saved `output_tokens`/`completion_tokens` (or
+`output_token_count`/`completion_token_count`). Without these, it tokenizes the
+**full raw reply, including reasoning**, with the same local tokenizer, using
+no chat template, added special tokens, or truncation. Reconstructed lengths
+cannot recover generated tokens omitted from saved text, such as stripped EOS.
+The report prints the saved/reconstructed length sources. Missing output lengths
+are excluded only from the length mean; accuracy and no-answer counts remain
+unchanged, with reasons listed in the final error summary.
+
+Optional `--output-length-field usage.my_count` and `--reply-field raw_reply`
+handle custom saved schemas. CSV includes `answer_classified_samples`,
+`no_answer_count`, `no_answer_rate_percent`, `no_answer_rate_runs`,
+`failed_output_tokens_mean`, `failed_output_length_count`, and
+`failed_output_tokens_total` alongside the existing accuracy fields.
+
 ## Multithreading
 
 Runs are processed concurrently: discovery, file reads, answer scoring, and

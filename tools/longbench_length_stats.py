@@ -28,6 +28,7 @@ from numbers import Integral
 LENGTHS = ("prompt_tokens", "input_tokens", "input_token_count", "prompt_token_count",
            "input_token_len", "input_tokens_len", "prompt_length")
 CORRECT = ("correct", "is_correct", "correctness", "is_correct_answer", "score")
+OUTPUT_LENGTHS = ('output_tokens', 'completion_tokens', 'output_token_count', 'completion_token_count')
 WRAPPERS = ("details", "results", "data", "records", "samples", "predictions")
 
 
@@ -241,7 +242,7 @@ def tokenizer_location(args):
     return path, f'{TARGET_CONFIG} model'
 
 
-def token_count(encoded):
+def token_count(encoded, allow_empty=False):
     """Count input IDs, never BatchEncoding keys or a batch dimension."""
     if isinstance(encoded, Mapping):
         if 'input_ids' not in encoded:
@@ -255,16 +256,12 @@ def token_count(encoded):
         if len(encoded) != 1:
             raise ValueError('expected one tokenized prompt, received multiple sequences')
         encoded = encoded[0]
-    if not encoded or any(isinstance(t, bool) or not isinstance(t, Integral) or t < 0 for t in encoded):
+    if (not encoded and not allow_empty) or any(isinstance(t, bool) or not isinstance(t, Integral) or t < 0 for t in encoded):
         raise ValueError('tokenizer returned empty or invalid token IDs')
     return len(encoded)
 
 
-def sample_length(record, args):
-    if args.length_field or any(p.split('.')[-1] in LENGTHS for p, _ in leaves(record)):
-        return select(record, args.length_field, LENGTHS, '--length-field')
-    if not getattr(args, 'aisbench_raw', False):
-        return select(record, None, LENGTHS, '--length-field')
+def local_tokenizer(args):
     tokenizer_path, tokenizer_source = tokenizer_location(args)
     key = str(Path(tokenizer_path).resolve())
     cache = getattr(WORKER_STATE, 'tokenizers', TOKENIZERS)
@@ -280,6 +277,15 @@ def sample_length(record, args):
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             raise TokenizerLoadError(f'Cannot load local CPU tokenizer (whole file excluded): {exc}') from exc
     tokenizer = cache[key]
+    return tokenizer, key, tokenizer_source
+
+
+def sample_length(record, args):
+    if args.length_field or any(p.split('.')[-1] in LENGTHS for p, _ in leaves(record)):
+        return select(record, args.length_field, LENGTHS, '--length-field')
+    if not getattr(args, 'aisbench_raw', False):
+        return select(record, None, LENGTHS, '--length-field')
+    tokenizer, key, tokenizer_source = local_tokenizer(args)
     prompt = record.get('origin_prompt')
     roles = {'HUMAN': 'user', 'USER': 'user', 'BOT': 'assistant', 'ASSISTANT': 'assistant', 'SYSTEM': 'system'}
     if isinstance(prompt, str):
@@ -306,6 +312,22 @@ def sample_length(record, args):
     except (ValueError, TypeError) as exc:
         raise ValueError(f'Cannot reconstruct chat prompt tokens: {exc}') from exc
     return length, f'reconstructed chat prompt tokens ({key}; source: {tokenizer_source}; tokenizer default chat template)'
+
+
+def failed_output_length(record, args):
+    if args.output_length_field or any(p.split('.')[-1] in OUTPUT_LENGTHS for p, _ in leaves(record)):
+        value, source = select(record, args.output_length_field, OUTPUT_LENGTHS, '--output-length-field')
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 <= value < float('inf')) or int(value) != value:
+            raise ValueError(f'{source}: output length must be a nonnegative integer token count')
+        return int(value), f'saved {source}'
+    reply = field(record, args.reply_field) if args.reply_field else record.get('prediction')
+    if not isinstance(reply, str):
+        raise ValueError('no saved output token count or raw prediction text; use --reply-field for raw reply text')
+    if not reply:
+        return 0, 'empty raw reply (0 tokens)'
+    tokenizer, key, _ = local_tokenizer(args)
+    tokens = tokenizer.encode(reply, add_special_tokens=False, truncation=False)
+    return token_count(tokens, allow_empty=True), f'reconstructed full reply tokens ({key}; includes reasoning, no chat template or special tokens)'
 
 
 def leaves(value, prefix=""):
@@ -487,10 +509,31 @@ def discover_result(run, args, file_errors=None, record_errors=None):
 def average_runs(reports):
     """Equal weight per run with samples in a bin; never treat empty bins as zero."""
     values = defaultdict(list)
-    for bins, _, _, _, _ in reports:
+    for bins, _, _, _, _, _ in reports:
         for index, (n, c) in bins.items():
             values[index].append(Fraction(c, n))
     return {i: sum(v) / len(v) for i, v in values.items()}, {i: len(v) for i, v in values.items()}
+
+
+def aggregate_replies(reports):
+    totals, rates = defaultdict(Counter), defaultdict(list)
+    errors, sources = Counter(), Counter()
+    overall_rates = []
+    for report in reports:
+        reply_stats = report[5]
+        run_total = Counter()
+        for index, values in reply_stats['bins'].items():
+            totals[index].update(values)
+            run_total.update(values)
+            if values['classified']:
+                rates[index].append(Fraction(values['no_answer'], values['classified']))
+        if run_total['classified']:
+            overall_rates.append(Fraction(run_total['no_answer'], run_total['classified']))
+        errors.update(reply_stats['errors'])
+        sources.update(reply_stats['sources'])
+    means = {i: sum(v) / len(v) for i, v in rates.items()}
+    overall = sum(overall_rates) / len(overall_rates) if overall_rates else None
+    return totals, means, {i: len(v) for i, v in rates.items()}, overall, errors, sources
 
 
 def analyze_run(run, args):
@@ -526,6 +569,21 @@ def default_workers():
     return max(1, min(8, cpus))
 
 
+def aisbench_choice(prediction, args):
+    if not isinstance(prediction, str):
+        raise ValueError('AISBench prediction must be text')
+    if args.model_postprocess:
+        start = args.model_postprocess_options.get('think_start_token', '<think>')
+        end = args.model_postprocess_options.get('think_end_token', '</think>')
+        if not isinstance(start, str) or not isinstance(end, str):
+            raise ValueError('unsupported saved reasoning delimiters')
+        if start not in prediction and end in prediction:
+            prediction = prediction.split(end)[-1].strip()
+        else:
+            prediction = re.sub(rf'{start}(.*?){end}', '', prediction, flags=re.DOTALL).strip()
+    return first_option_postprocess(prediction, 'ABCD')
+
+
 def outcome(record, args):
     if args.prediction_field:
         prediction = field(record, args.prediction_field)
@@ -535,28 +593,22 @@ def outcome(record, args):
             raise ValueError('reference must be a single A/B/C/D choice')
         if not isinstance(prediction, str) or (prediction.strip() and prediction.strip().upper() not in ('A', 'B', 'C', 'D')):
             raise ValueError('prediction must be an extracted A/B/C/D choice or empty string, not generated prose')
-        return int(prediction.strip().upper() == reference.strip().upper()), 'choice comparison'
+        return int(prediction.strip().upper() == reference.strip().upper()), 'choice comparison', not prediction.strip()
     if (getattr(args, 'aisbench_raw', False) and not args.correct_field
             and not any(p.split('.')[-1] in CORRECT for p, _ in leaves(record))):
         prediction, reference = record.get('prediction'), record.get('gold')
         if not isinstance(prediction, str) or not isinstance(reference, str) or reference not in ('A', 'B', 'C', 'D'):
             raise ValueError('AISBench prediction requires string prediction and single A/B/C/D gold')
-        if args.model_postprocess:
-            start = args.model_postprocess_options.get('think_start_token', '<think>')
-            end = args.model_postprocess_options.get('think_end_token', '</think>')
-            if not isinstance(start, str) or not isinstance(end, str):
-                raise ValueError('unsupported saved reasoning delimiters')
-            if start not in prediction and end in prediction:
-                prediction = prediction.split(end)[-1].strip()
-            else:
-                prediction = re.sub(rf'{start}(.*?){end}', '', prediction, flags=re.DOTALL).strip()
-        choice = first_option_postprocess(prediction, 'ABCD')
+        choice = aisbench_choice(prediction, args)
         # Empty / unextractable answers are wrong answers, not invalid records.
-        return int(choice == reference), 'AISBench first_option_postprocess(prediction) == gold'
+        return int(choice == reference), 'AISBench first_option_postprocess(prediction) == gold', not choice
     value, source = select(record, args.correct_field, CORRECT, '--correct-field')
     if not isinstance(value, (bool, int, float)) or value not in (0, 1):
         raise ValueError(f'{source}: correctness must be boolean or numeric 0/1')
-    return int(value), source
+    no_answer = None
+    if getattr(args, 'aisbench_raw', False) and isinstance(record.get('prediction'), str):
+        no_answer = not aisbench_choice(record['prediction'], args)
+    return int(value), source, no_answer
 
 
 def summarize(source, args):
@@ -564,6 +616,7 @@ def summarize(source, args):
     errors, lengths, scores = Counter(), Counter(), Counter()
     total = 0
     span = {'min': None, 'max': None}
+    replies = {'bins': defaultdict(Counter), 'errors': Counter(), 'sources': Counter()}
     for record in source:
         total += 1
         try:
@@ -576,7 +629,7 @@ def summarize(source, args):
             length, length_source = sample_length(record, args)
             if isinstance(length, bool) or not isinstance(length, (int, float)) or not (0 <= length < float('inf')) or int(length) != length:
                 raise ValueError(f'{length_source}: length must be a nonnegative integer token count')
-            correct, score_source = outcome(record, args)
+            correct, score_source, no_answer = outcome(record, args)
             index = int(length) // args.bin_size
             bins[index][0] += 1
             bins[index][1] += correct
@@ -584,6 +637,19 @@ def summarize(source, args):
             scores[score_source] += 1
             span['min'] = int(length) if span['min'] is None else min(span['min'], int(length))
             span['max'] = int(length) if span['max'] is None else max(span['max'], int(length))
+            reply_bin = replies['bins'][index]
+            if no_answer is not None:
+                reply_bin['classified'] += 1
+                reply_bin['no_answer'] += int(no_answer)
+            if no_answer:
+                try:
+                    output_length, output_source = failed_output_length(record, args)
+                    reply_bin['output_known'] += 1
+                    reply_bin['output_tokens'] += output_length
+                    replies['sources'][output_source] += 1
+                except (ValueError, TypeError, TokenizerLoadError) as exc:
+                    # Missing reply lengths do not change accuracy or no-answer rate.
+                    replies['errors'][str(exc)] += 1
         except ValueError as exc:
             errors[str(exc)] += 1
     if not total and not args.skip_invalid:
@@ -594,7 +660,7 @@ def summarize(source, args):
                          '\nUse --inspect or explicit field arguments; --skip-invalid permits partial statistics.')
     if not bins and not args.skip_invalid:
         raise ValueError('No usable samples; need per-sample correctness and numeric token lengths. Aggregate scores cannot recover interval accuracy.')
-    return bins, errors, lengths, scores, span
+    return bins, errors, lengths, scores, span, replies
 
 
 def parser():
@@ -611,6 +677,8 @@ def parser():
     p.add_argument('--correct-field', help='dotted boolean or numeric 0/1 field')
     p.add_argument('--prediction-field', help='dotted field containing an already extracted choice')
     p.add_argument('--reference-field', help='dotted A/B/C/D reference field; requires --prediction-field')
+    p.add_argument('--output-length-field', help='dotted output token count field for no-answer replies')
+    p.add_argument('--reply-field', help='dotted raw reply text field for output tokenization (include reasoning)')
     policy = p.add_mutually_exclusive_group()
     policy.add_argument('--skip-invalid', dest='skip_invalid', action='store_true', default=True,
                         help='skip unusable records/runs and report errors at the end (default)')
@@ -636,7 +704,7 @@ def main(argv=None):
         return f'\033[{code}m{text}\033[0m' if colored else text
     skipped_runs, file_errors = [], []
     rejected_records = Counter()
-    def error_summary(used, errors):
+    def error_summary(used, errors, output_errors=None):
         if args.notices:
             print(color('\nAISBench format / scoring notes', '1;36'))
             for notice in args.notices:
@@ -645,6 +713,9 @@ def main(argv=None):
         print(f'Runs used: {used} | Runs skipped: {len(skipped_runs)}')
         print(f'Records skipped in selected results: {sum(errors.values())}')
         for reason, n in errors.items():
+            print(f'  {n} × {reason}')
+        print(f'No-answer replies with unavailable output length: {sum((output_errors or {}).values())}')
+        for reason, n in (output_errors or {}).items():
             print(f'  {n} × {reason}')
         print(f'Rejected candidate files: {len(file_errors)} | Invalid records in rejected files: {sum(rejected_records.values())}')
         for reason, n in rejected_records.items():
@@ -712,9 +783,10 @@ def main(argv=None):
             return 2
         reports = [report for _, report in selected]
         means, contributing = average_runs(reports)
+        reply_totals, reply_means, reply_runs, overall_no_answer, output_errors, output_sources = aggregate_replies(reports)
         bins = defaultdict(lambda: [0, 0])
         errors, lengths, scores = Counter(), Counter(), Counter()
-        for run_bins, run_errors, run_lengths, run_scores, _ in reports:
+        for run_bins, run_errors, run_lengths, run_scores, _, _ in reports:
             for i, (n, c) in run_bins.items():
                 bins[i][0] += n
                 bins[i][1] += c
@@ -726,7 +798,7 @@ def main(argv=None):
         count = sum(n for n, _ in bins.values())
         correct = sum(c for _, c in bins.values())
         overall = sum(Fraction(sum(c for _, c in b.values()), sum(n for n, _ in b.values()))
-                      for b, _, _, _, _ in reports) / len(reports)
+                      for b, _, _, _, _, _ in reports) / len(reports)
         print(color('\nLongBench v2 · Accuracy by length', '1;36'))
         print(f'Input: {args.result_path}\nRuns: {len(reports)}\nLength basis: {", ".join(lengths)} (tokens)\nCorrectness: {", ".join(scores)}')
         for index, (path, report) in enumerate(selected, 1):
@@ -752,19 +824,54 @@ def main(argv=None):
             coverage = f'{contributing.get(i, 0)}/{len(reports)}'
             line = f'{f"[{lo:,}, {hi:,})":<25} {coverage:>7} {n:>9,} {c:>9,} {accuracy:>10}  {"BEST" if winner else ""}'
             print(color(line, '1;32' if winner else '2' if not n else '0'))
-            rows.append((lo, hi, n, c, 100 * float(means[i]) if n else '', winner, contributing.get(i, 0), len(reports)))
+            reply = reply_totals[i]
+            output_average = reply['output_tokens'] / reply['output_known'] if reply['output_known'] else ''
+            rows.append((lo, hi, n, c, 100 * float(means[i]) if n else '', winner, contributing.get(i, 0), len(reports),
+                         reply['classified'], reply['no_answer'],
+                         100 * float(reply_means[i]) if i in reply_means else '', reply_runs.get(i, 0),
+                         output_average, reply['output_known'], reply['output_tokens']))
         print('─' * 78)
         print(color(f'{"Overall (run mean)":<25} {len(reports):>7} {count:>9,} {correct:>9,} {100 * float(overall):>9.2f}%', '1;36'))
         print('\nBEST = highest observed mean accuracy; compare sample counts and run coverage.')
         print('Empty run/bin combinations are excluded from the mean, not counted as zero.')
+        print(color('\nNo-answer replies by prompt length', '1;36'))
+        print('No answer = no choice extracted by the same scoring rule; a wrong extracted choice is an answer.')
+        print('Mean rate = equal-weight per-run no-answer rate among classified replies.')
+        print('Avg out tok = pooled token mean over no-answer replies with known lengths, including reasoning.')
+        print('Coverage columns show classified/all samples and known-length/all no-answer replies.')
+        print(f'{"Token interval":<25} {"Classified":>12} {"No answer":>10} {"Rate runs":>10} {"Mean rate":>10} {"Avg out tok":>12} {"Tok coverage":>13}')
+        print('─' * 100)
+        overall_replies = Counter()
+        for i in range(max(bins) + 1):
+            reply = reply_totals[i]
+            overall_replies.update(reply)
+            n = bins.get(i, (0, 0))[0]
+            rate = f'{100 * float(reply_means[i]):.2f}%' if i in reply_means else 'N/A'
+            output_average = f'{reply["output_tokens"] / reply["output_known"]:,.2f}' if reply['output_known'] else 'N/A'
+            interval = f'[{i * args.bin_size:,}, {(i + 1) * args.bin_size:,})'
+            classified = f'{reply["classified"]}/{n}'
+            coverage = f'{reply["output_known"]}/{reply["no_answer"]}'
+            runs = f'{reply_runs.get(i, 0)}/{len(reports)}'
+            failures = str(reply['no_answer']) if reply['classified'] else 'N/A'
+            line = f'{interval:<25} {classified:>12} {failures:>10} {runs:>10} {rate:>10} {output_average:>12} {coverage:>13}'
+            print(color(line, '33' if reply['no_answer'] else '0'))
+        print('─' * 100)
+        rate = f'{100 * float(overall_no_answer):.2f}%' if overall_no_answer is not None else 'N/A'
+        avg = f'{overall_replies["output_tokens"] / overall_replies["output_known"]:,.2f}' if overall_replies['output_known'] else 'N/A'
+        print(f'Overall: no-answer replies={overall_replies["no_answer"]}, mean rate={rate}, avg out tokens={avg}')
+        for source in output_sources:
+            print(f'Output length basis: {source}')
+        print('Skipped request errors/missing files remain in the error summary; they are not classified as saved no-answer replies.')
         if args.csv:
             # Exclusive creation also protects the source and existing reports.
             with args.csv.open('x', newline='', encoding='utf-8') as handle:
                 writer = csv.writer(handle)
-                writer.writerow(('lower_inclusive', 'upper_exclusive', 'samples', 'correct', 'accuracy_percent', 'best', 'contributing_runs', 'total_runs'))
+                writer.writerow(('lower_inclusive', 'upper_exclusive', 'samples', 'correct', 'accuracy_percent', 'best', 'contributing_runs', 'total_runs',
+                                 'answer_classified_samples', 'no_answer_count', 'no_answer_rate_percent', 'no_answer_rate_runs',
+                                 'failed_output_tokens_mean', 'failed_output_length_count', 'failed_output_tokens_total'))
                 writer.writerows(rows)
             print(f'CSV: {args.csv}')
-        error_summary(len(reports), errors)
+        error_summary(len(reports), errors, output_errors)
         return 0
     except (OSError, ValueError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
