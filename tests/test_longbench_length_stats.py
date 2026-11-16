@@ -117,3 +117,72 @@ def test_color_control(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv('NO_COLOR', '')
     assert main([str(path)]) == 0
     assert '\x1b' not in capsys.readouterr().out
+
+
+def make_run(root, name, data):
+    run = root / 'outputs' / 'default' / name
+    target = run / 'results' / 'model'
+    target.mkdir(parents=True)
+    (target / 'LongBenchv2.json').write_text(json.dumps({'details': data}))
+    summary = run / 'summary'
+    summary.mkdir()
+    (summary / 'summary.json').write_text(json.dumps({'accuracy': 50}))
+    return run
+
+
+def test_log_macro_average_not_pooled_and_dedup(tmp_path, capsys):
+    # Run one: 100%; run two: 0% with three samples. Mean=50%, pooled=25%.
+    make_run(tmp_path, 'run1', [{'prompt_tokens': 100, 'correct': 1}])
+    make_run(tmp_path, 'run2', [{'prompt_tokens': 100, 'correct': 0}] * 3 +
+             [{'prompt_tokens': 8192, 'correct': 1}])
+    log = tmp_path / 'bench.log'
+    log.write_text('Current exp folder: outputs/default/run1\n'
+                   'Current exp folder: outputs/default/run2\n'
+                   'Current exp folder: outputs/default/run1\n')
+    output = tmp_path / 'bins.csv'
+    assert main([str(log), '--csv', str(output)]) == 0
+    text = capsys.readouterr().out
+    assert 'Runs: 2' in text and '50.00%' in text and '1/2' in text
+    with output.open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]['accuracy_percent'] == '50.0'
+    assert rows[0]['samples'] == '4'
+    assert rows[0]['contributing_runs'] == '2'
+    assert rows[1]['accuracy_percent'] == ''
+    assert rows[2]['contributing_runs'] == '1'
+    assert rows[2]['best'] == 'True'
+    assert '62.50%' in text  # Overall mean: (100% + 25%)/2.
+
+
+def test_log_absolute_summary_and_relocation(tmp_path):
+    run = make_run(tmp_path / 'benchmark', 'run1', [{'prompt_tokens': 1, 'correct': 1}])
+    log = tmp_path / 'bench.log'
+    log.write_text(f'Current exp folder: outputs/default/run1\nwrite summary to {run}/summary/report.txt\n')
+    assert main([str(log)]) == 0
+    log.write_text('Current exp folder: /old/location/outputs/default/run1\n')
+    assert main([str(log), '--bench-root', str(tmp_path / 'benchmark')]) == 0
+
+
+def test_log_missing_run_fails_not_silently_excluded(tmp_path, capsys):
+    make_run(tmp_path, 'run1', [{'prompt_tokens': 1, 'correct': 1}])
+    log = tmp_path / 'bench.log'
+    log.write_text('Current exp folder: outputs/default/run1\nCurrent exp folder: outputs/default/missing\n')
+    assert main([str(log), '--skip-invalid']) == 2
+    assert 'missing' in capsys.readouterr().err
+
+
+def test_log_model_ambiguity_and_glob(tmp_path, capsys):
+    run = make_run(tmp_path, 'run1', [{'prompt_tokens': 1, 'correct': 1}])
+    (run / 'other.json').write_text(json.dumps([{'prompt_tokens': 1, 'correct': 0}]))
+    log = tmp_path / 'bench.log'
+    log.write_text('Current exp folder: outputs/default/run1\n')
+    assert main([str(log)]) == 2
+    assert 'multiple usable' in capsys.readouterr().err
+    assert main([str(log), '--result-glob', 'results/model/*.json']) == 0
+    assert main([str(log), '--inspect', '--result-glob', 'results/model/*.json']) == 0
+
+
+def test_log_no_experiment_paths(tmp_path):
+    path = tmp_path / 'bench.log'
+    path.write_text('accuracy: 50%\n')
+    assert main([str(path)]) == 2

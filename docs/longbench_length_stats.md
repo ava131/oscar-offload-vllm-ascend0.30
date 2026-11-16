@@ -3,13 +3,13 @@
 Run with Python 3; no additional packages, AISBench execution, model, or NPU are required:
 
 ```bash
-python3 tools/longbench_length_stats.py /path/to/results.json
-python3 tools/longbench_length_stats.py /path/to/results.json --csv length_accuracy.csv
+python3 tools/longbench_length_stats.py /path/to/ais_bench.log
+python3 tools/longbench_length_stats.py /path/to/ais_bench.log --csv length_accuracy.csv
 ```
 
 The colored terminal table shows samples, correct answers, and accuracy for
 4096-token intervals: `[0, 4096)`, `[4096, 8192)`, etc. Green `BEST` rows share
-the highest observed accuracy; cyan highlights the overall result. Empty bins
+the highest observed mean accuracy; cyan highlights the overall result. Empty bins
 show `N/A`. Compare sample counts before interpreting the winner: question
 difficulty and small samples can explain differences. This is descriptive
 accuracy, not evidence that length causes accuracy changes.
@@ -18,12 +18,50 @@ Use `--bin-size 8192` to change interval width. Colors are disabled when output
 is redirected, when `NO_COLOR` is set, or with `--no-color`. CSV is uncolored;
 an existing output file is never overwritten.
 
+## Multiple runs in an AISBench log
+
+The script reads `Current exp folder:` and `write summary to` lines to locate
+each run. It searches those experiment directories for saved per-sample JSONs,
+ignoring summary/config directories and files without usable length/score data.
+Repeated references to the same experiment directory count only once.
+
+Relative paths are resolved from the current directory or the log's directory;
+absolute summary paths are also used. If outputs were moved or the log lives
+elsewhere, specify the benchmark root (the directory containing `outputs/`):
+
+```bash
+python3 tools/longbench_length_stats.py /path/to/ais_bench.log \
+  --bench-root /workspace/benchmark-3.1-20260119-master
+```
+
+For each interval, accuracy is computed separately per run, then averaged with
+equal weight across runs that have samples in that interval. For example,
+1/1 correct in run 1 and 0/3 in run 2 yields **50% mean accuracy**, not 25%.
+`Runs` shows contributing/total runs; empty run/bin pairs are excluded, not
+treated as zero. Samples and correct counts are totals including repeated
+questions. Overall accuracy is likewise the mean of run-level overall scores.
+CSV `accuracy_percent` holds this mean, with `contributing_runs` and `total_runs`.
+All runs are included, without selecting the best runs or top three.
+
+A missing run or an unusable run fails rather than silently biasing the mean.
+If multiple models/datasets yield usable files in one run, select one with a
+relative glob; they are never silently pooled:
+
+```bash
+python3 tools/longbench_length_stats.py /path/to/ais_bench.log \
+  --result-glob 'results/vllm-api-stream-chat/LongBenchv2.json'
+```
+
+Use `--inspect` with the log to print discovered files and their record schemas.
+The full saved outputs must remain accessible; the console log alone cannot
+recover per-sample lengths and correctness.
+
 ## Saved result formats
 
-The positional argument accepts JSON, JSONL/NDJSON, or a directory containing a
+Direct input still accepts JSON, JSONL/NDJSON, or a directory containing a
 single candidate file. For a directory with multiple files the tool lists
-candidates; choose a per-sample file explicitly. Runs and variants are never
-automatically pooled. JSONL is streamed; regular JSON is loaded into memory.
+candidates; choose a per-sample file explicitly. JSONL is streamed; regular
+JSON is loaded into memory. Log input discovers runs as described above.
 
 JSON supports lists, sample-ID-keyed objects, and a single container named
 `details`, `results`, `data`, `records`, `samples`, or `predictions`. Use
@@ -40,7 +78,7 @@ numeric length fields include `prompt_tokens`, `input_tokens`,
 `input_token_count`, `prompt_token_count`, `input_token_len`,
 `input_tokens_len`, and `prompt_length`, also nested under objects such as
 `usage`. Correctness fields include `correct`, `is_correct`, `correctness`,
-and `is_correct_answer`; values must be booleans or numeric 0/1.
+`is_correct_answer`, and `score`; values must be booleans or numeric 0/1.
 Ambiguous fields require explicit selection:
 
 ```bash

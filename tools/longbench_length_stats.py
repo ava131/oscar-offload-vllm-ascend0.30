@@ -10,6 +10,7 @@ import argparse
 import csv
 import json
 import os
+import re
 from pathlib import Path
 import sys
 from collections import Counter, defaultdict
@@ -18,7 +19,7 @@ from fractions import Fraction
 
 LENGTHS = ("prompt_tokens", "input_tokens", "input_token_count", "prompt_token_count",
            "input_token_len", "input_tokens_len", "prompt_length")
-CORRECT = ("correct", "is_correct", "correctness", "is_correct_answer")
+CORRECT = ("correct", "is_correct", "correctness", "is_correct_answer", "score")
 WRAPPERS = ("details", "results", "data", "records", "samples", "predictions")
 
 
@@ -101,6 +102,83 @@ def resolve(path):
     return path
 
 
+def log_runs(path, bench_root=None):
+    """Find experiments in log order; summary paths provide absolute locations."""
+    experiments = []
+    current = None
+    with path.open(encoding='utf-8-sig') as handle:
+        for line in handle:
+            line = re.sub(r'\x1b\[[0-9;]*m', '', line)
+            match = re.search(r'Current exp folder:\s*(.+?)\s*$', line)
+            if match:
+                current = [Path(match.group(1).strip().strip('"\''))]
+                experiments.append(current)
+            match = re.search(r'write summary to\s+(.+?)\s*$', line)
+            if match:
+                summary = Path(match.group(1).strip().strip('"\''))
+                if summary.parent.name == 'summary':
+                    if current is None:
+                        current = []
+                        experiments.append(current)
+                    current.append(summary.parent.parent)
+    if not experiments:
+        raise ValueError('No AISBench experiment paths found (expected "Current exp folder:" or "write summary to")')
+    found, missing = [], []
+    for hints in experiments:
+        candidates = []
+        for hint in hints:
+            if bench_root:
+                # Explicit relocation wins over paths on the original machine.
+                if 'outputs' in hint.parts:
+                    candidates.append(bench_root.joinpath(*hint.parts[hint.parts.index('outputs'):]))
+                elif not hint.is_absolute():
+                    candidates.append(bench_root / hint)
+            elif hint.is_absolute():
+                candidates.append(hint)
+            else:
+                candidates.extend((Path.cwd() / hint, path.resolve().parent / hint))
+        existing = list(dict.fromkeys(p.resolve() for p in candidates if p.is_dir()))
+        if len(existing) != 1:
+            missing.append(f'{hints[0]}: ' + ('ambiguous locations: ' + ', '.join(map(str, existing)) if existing else
+                                           'directory not found; tried ' + ', '.join(map(str, candidates))))
+        elif existing[0] not in found:
+            found.append(existing[0])
+    if missing:
+        raise ValueError('Cannot resolve every logged run. Use --bench-root /path/to/benchmark for moved outputs.\n  ' + '\n  '.join(missing))
+    return found
+
+
+def discover_result(run, args):
+    """Choose a usable per-sample result, never an aggregate summary or config."""
+    candidates = sorted(p for p in run.glob(args.result_glob or '**/*')
+                        if p.is_file() and p.suffix.lower() in ('.json', '.jsonl', '.ndjson')
+                        and not {'summary', 'configs'}.intersection(p.relative_to(run).parts))
+    usable, diagnostics = [], []
+    for path in candidates:
+        try:
+            report = summarize(records(path, args.records_field), args)
+            usable.append((path, report))
+        except (ValueError, OSError) as exc:
+            diagnostics.append(f'{path.relative_to(run)}: {str(exc).splitlines()[0]}')
+    if len(usable) == 1:
+        return usable[0]
+    if len(usable) > 1:
+        raise ValueError(f'{run}: multiple usable result files; select one model/dataset with --result-glob.\n  ' +
+                         '\n  '.join(str(p.relative_to(run)) for p, _ in usable))
+    raise ValueError(f'{run}: no usable per-sample results among {len(candidates)} JSON files.\n  ' +
+                     '\n  '.join(diagnostics[:20]) +
+                     '\nUse --inspect and field overrides. Correctness and token lengths must be present in the records.')
+
+
+def average_runs(reports):
+    """Equal weight per run with samples in a bin; never treat empty bins as zero."""
+    values = defaultdict(list)
+    for bins, _, _, _ in reports:
+        for index, (n, c) in bins.items():
+            values[index].append(Fraction(c, n))
+    return {i: sum(v) / len(v) for i, v in values.items()}, {i: len(v) for i, v in values.items()}
+
+
 def outcome(record, args):
     if args.prediction_field:
         prediction = field(record, args.prediction_field)
@@ -150,7 +228,9 @@ def summarize(source, args):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('result_path', type=Path, help='saved JSON/JSONL file or experiment directory')
+    p.add_argument('result_path', type=Path, help='AISBench console log, saved JSON/JSONL file, or experiment directory')
+    p.add_argument('--bench-root', type=Path, help='benchmark directory containing outputs/ (for relative or relocated log paths)')
+    p.add_argument('--result-glob', help='per-run relative glob selecting one model/dataset, e.g. results/model/LongBenchv2.json')
     p.add_argument('--bin-size', type=int, default=4096, help='tokens per interval (default: 4096)')
     p.add_argument('--records-field', help='dotted path to JSON record container')
     p.add_argument('--length-field', help='dotted numeric length field; printed verbatim as length basis')
@@ -175,25 +255,55 @@ def main(argv=None):
     def color(text, code):
         return f'\033[{code}m{text}\033[0m' if colored else text
     try:
-        path = resolve(args.result_path)
-        source = records(path, args.records_field)
+        is_log = args.result_path.is_file() and args.result_path.suffix.lower() not in ('.json', '.jsonl', '.ndjson')
+        run_dirs = log_runs(args.result_path, args.bench_root) if is_log else []
         if args.inspect:
-            print(f'File: {path}\nRecord structure (text values omitted):')
-            for i, record in enumerate(source):
-                print(f'  Record {i + 1}:')
-                for name, value in leaves(record):
-                    detail = f' ({len(value)} items)' if isinstance(value, (list, str)) else ''
-                    print(f'    {name}: {type(value).__name__}{detail}')
-                if i == 2:
-                    break
+            if run_dirs:
+                paths = [p for run in run_dirs for p in sorted(run.glob(args.result_glob or '**/*'))
+                         if p.is_file() and p.suffix.lower() in ('.json', '.jsonl', '.ndjson')]
+            else:
+                paths = [resolve(args.result_path)]
+            for path in paths:
+                print(f'File: {path}\nRecord structure (text values omitted):')
+                try:
+                    for i, record in enumerate(records(path, args.records_field)):
+                        print(f'  Record {i + 1}:')
+                        for name, value in leaves(record):
+                            detail = f' ({len(value)} items)' if isinstance(value, (list, str)) else ''
+                            print(f'    {name}: {type(value).__name__}{detail}')
+                        if i == 2:
+                            break
+                except ValueError as exc:
+                    print(f'  Not a recognized sample container: {exc}')
             return 0
-        bins, errors, lengths, scores = summarize(source, args)
-        best = max(Fraction(c, n) for n, c in bins.values())
-        winners = [i for i, (n, c) in sorted(bins.items()) if Fraction(c, n) == best]
+        if run_dirs:
+            selected = [discover_result(run, args) for run in run_dirs]
+        else:
+            path = resolve(args.result_path)
+            selected = [(path, summarize(records(path, args.records_field), args))]
+        reports = [report for _, report in selected]
+        means, contributing = average_runs(reports)
+        bins = defaultdict(lambda: [0, 0])
+        errors, lengths, scores = Counter(), Counter(), Counter()
+        for run_bins, run_errors, run_lengths, run_scores in reports:
+            for i, (n, c) in run_bins.items():
+                bins[i][0] += n
+                bins[i][1] += c
+            errors.update(run_errors)
+            lengths.update(run_lengths)
+            scores.update(run_scores)
+        best = max(means.values())
+        winners = [i for i, mean in means.items() if mean == best]
         count = sum(n for n, _ in bins.values())
         correct = sum(c for _, c in bins.values())
+        overall = sum(Fraction(sum(c for _, c in b.values()), sum(n for n, _ in b.values()))
+                      for b, _, _, _ in reports) / len(reports)
         print(color('\nLongBench v2 · Accuracy by length', '1;36'))
-        print(f'File: {path}\nLength basis: {", ".join(lengths)} (tokens)\nCorrectness: {", ".join(scores)}')
+        print(f'Input: {args.result_path}\nRuns: {len(reports)}\nLength basis: {", ".join(lengths)} (tokens)\nCorrectness: {", ".join(scores)}')
+        for index, (path, _) in enumerate(selected, 1):
+            print(f'  Run {index}: {path}')
+        print('Accuracy = arithmetic mean of per-run accuracies; each contributing run has equal weight.')
+        print('Samples / Correct are totals across runs (including repeated questions).')
         print(f'Bin width: {args.bin_size:,} tokens · lower inclusive, upper exclusive')
         if errors:
             print(color(f'PARTIAL REPORT: {sum(errors.values())} records skipped', '1;33'))
@@ -203,24 +313,26 @@ def main(argv=None):
         # Avoid unbounded empty-bin output for a mistaken length field.
         if max(bins) > 10000:
             raise ValueError('More than 10,000 intervals; check --length-field or increase --bin-size')
-        print('\n' + f'{"Token interval":<25} {"Samples":>9} {"Correct":>9} {"Accuracy":>10}  Rank')
-        print('─' * 68)
+        print('\n' + f'{"Token interval":<25} {"Runs":>7} {"Samples":>9} {"Correct":>9} {"Mean acc.":>10}  Rank')
+        print('─' * 78)
         for i in range(max(bins) + 1):
             n, c = bins.get(i, (0, 0))
             lo, hi = i * args.bin_size, (i + 1) * args.bin_size
-            accuracy = f'{100 * c / n:.2f}%' if n else 'N/A'
+            accuracy = f'{100 * float(means[i]):.2f}%' if n else 'N/A'
             winner = i in winners
-            line = f'{f"[{lo:,}, {hi:,})":<25} {n:>9,} {c:>9,} {accuracy:>10}  {"BEST" if winner else ""}'
+            coverage = f'{contributing.get(i, 0)}/{len(reports)}'
+            line = f'{f"[{lo:,}, {hi:,})":<25} {coverage:>7} {n:>9,} {c:>9,} {accuracy:>10}  {"BEST" if winner else ""}'
             print(color(line, '1;32' if winner else '2' if not n else '0'))
-            rows.append((lo, hi, n, c, 100 * c / n if n else '', winner))
-        print('─' * 68)
-        print(color(f'{"Overall":<25} {count:>9,} {correct:>9,} {100 * correct / count:>9.2f}%', '1;36'))
-        print('\nBEST = highest observed accuracy on these samples; compare sample counts.')
+            rows.append((lo, hi, n, c, 100 * float(means[i]) if n else '', winner, contributing.get(i, 0), len(reports)))
+        print('─' * 78)
+        print(color(f'{"Overall (run mean)":<25} {len(reports):>7} {count:>9,} {correct:>9,} {100 * float(overall):>9.2f}%', '1;36'))
+        print('\nBEST = highest observed mean accuracy; compare sample counts and run coverage.')
+        print('Empty run/bin combinations are excluded from the mean, not counted as zero.')
         if args.csv:
             # Exclusive creation also protects the source and existing reports.
             with args.csv.open('x', newline='', encoding='utf-8') as handle:
                 writer = csv.writer(handle)
-                writer.writerow(('lower_inclusive', 'upper_exclusive', 'samples', 'correct', 'accuracy_percent', 'best'))
+                writer.writerow(('lower_inclusive', 'upper_exclusive', 'samples', 'correct', 'accuracy_percent', 'best', 'contributing_runs', 'total_runs'))
                 writer.writerows(rows)
             print(f'CSV: {args.csv}')
         return 0
