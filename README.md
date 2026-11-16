@@ -4,6 +4,49 @@
 
 已实现 FULL 层 INT2 缓存、真正的 Cube/Vector attention、融合旋转/裁剪/写入、精确窗口、MTP 位置修正、固定图缓冲、外部插件及一键安装/探针/服务流程。GDN 使用原生状态和 reshape。新增代码不覆盖原生 vLLM/Ascend 源文件。
 
+## LongBench v2 离线统计：按输入长度分析准确率与无答案回复
+
+使用已完成的 AISBench 日志和对应 `outputs/` 结果，无需重跑 benchmark、启动模型或连接 NPU。脚本从日志自动查找各轮保存的结果，默认按 **4096 token** 分桶，并使用最多 **8 个工作线程**并行分析。
+
+在 AISBench 目录执行（本工程位于相邻的 `new_oscar_ascend` 目录）：
+
+```bash
+python ../new_oscar_ascend/tools/longbench_length_stats.py \
+  oscar_pc_fulllongbenchv2_bench_20261113.log
+```
+
+也可在本工程目录执行，并导出 CSV：
+
+```bash
+python tools/longbench_length_stats.py /path/to/ais_bench.log \
+  --bench-root /path/to/benchmark \
+  --workers 8 --bin-size 4096 --csv length_stats.csv
+```
+
+`--bench-root` 指向包含 `outputs/` 的 AISBench 根目录，仅在日志中的结果路径无法直接找到或已搬迁时需要。CSV 路径必须尚不存在，以免覆盖已有报告。
+
+终端以彩色表格输出相同输入长度区间的以下指标：
+
+| 指标 | 统计口径 |
+| --- | --- |
+| 准确率 | 每轮先计算区间准确率，再对有样本的轮次等权平均；标出最高准确率区间 |
+| 无答案数量与比例 | AISBench 提取规则未提取出 A/B/C/D 的回复；错误选项仍算已给出答案。比例按每轮区间比例等权平均 |
+| 无答案回复平均输出长度 | 对该区间所有已知长度的无答案回复汇总求平均，包含 reasoning；不是各轮均值的再次平均 |
+| 覆盖率与错误统计 | 显示参与轮次、可分类样本及输出长度覆盖率；末尾汇总跳过的轮次/记录、路径和原因 |
+
+优先使用保存的输入/输出 token 数。缺少计数时，在 CPU 上用本地 tokenizer 重建：路径优先级为 **`--tokenizer` → 保存的 AISBench 模型配置 → 本工程 `configs/target.json` 的 `model`**，无需手动重复传入当前模型路径。此时需要当前 Python 环境已安装 Transformers；不加载模型权重、不下载文件。重建长度会明确标注，各轮打印输入长度最小值/最大值；原服务若使用自定义 chat template，需注意其与本地默认模板的差异。
+
+常用选项：
+
+- `--workers 1`：串行分析；线程数范围为 1–32。
+- `--tokenizer /path/to/model`：分析其他模型时显式覆盖 tokenizer 路径。
+- `--inspect`：仅查看结果文件字段结构，不打印大段 prompt。
+- `--result-glob 'predictions/vllm-api-stream-chat/LongBenchv2.jsonl'`：一轮包含多个模型/数据集时指定结果。
+- `--no-color`：关闭颜色；重定向输出时也会自动关闭颜色。
+- `--strict`：遇到不可用记录/轮次时失败；默认跳过并在末尾报告。输出长度缺失不会删除已知的准确率或无答案统计。
+
+没有可用样本时显示 `N/A` 并返回非零状态，不生成虚假的准确率。无答案判定沿用 AISBench 提取器，不是语义拒答或截断检测；缺失/请求失败记录单独计入错误汇总。完整字段说明、分母、计分一致性检查及自定义字段用法见 [LongBench 长度统计使用说明](docs/longbench_length_stats.md)。
+
 ## fe0 精度基准与历史复用实验
 
 用户最新candidate完整耗时约19分钟，8分钟目标尚未达到。本轮已实现q4/q1/C4共用的精确fast unpack候选（位平面布局和FP16 metadata批量转换），CANN编译与官方CPU-debug22/22通过；目标NPU精度/图/净收益仍须短probe。完整方案与边界见[fast unpack](docs/fast_unpack.md)。
