@@ -23,6 +23,11 @@ CORRECT = ("correct", "is_correct", "correctness", "is_correct_answer", "score")
 WRAPPERS = ("details", "results", "data", "records", "samples", "predictions")
 
 
+class InvalidRecord:
+    def __init__(self, reason):
+        self.reason = reason
+
+
 def field(record, path):
     value = record
     for part in path.split('.'):
@@ -60,7 +65,7 @@ def collection(value):
         raise ValueError("Expected a list or sample-ID-keyed object; select a container with --records-field")
 
 
-def records(path, records_field=None):
+def records(path, records_field=None, skip_invalid=False):
     with path.open(encoding='utf-8-sig') as handle:
         if path.suffix.lower() in ('.jsonl', '.ndjson'):
             if records_field:
@@ -70,7 +75,9 @@ def records(path, records_field=None):
                     try:
                         yield json.loads(line)
                     except json.JSONDecodeError as exc:
-                        raise ValueError(f'Malformed JSONL at line {line_number}') from exc
+                        if not skip_invalid:
+                            raise ValueError(f'Malformed JSONL at line {line_number}') from exc
+                        yield InvalidRecord('malformed JSONL record')
             return
         value = json.load(handle)
     if records_field:
@@ -102,7 +109,7 @@ def resolve(path):
     return path
 
 
-def log_runs(path, bench_root=None):
+def log_runs(path, bench_root=None, skipped=None):
     """Find experiments in log order; summary paths provide absolute locations."""
     experiments = []
     current = None
@@ -124,7 +131,12 @@ def log_runs(path, bench_root=None):
     if not experiments:
         raise ValueError('No AISBench experiment paths found (expected "Current exp folder:" or "write summary to")')
     found, missing = [], []
+    seen_hints = set()
     for hints in experiments:
+        identity = str(hints[0])
+        if identity in seen_hints:
+            continue
+        seen_hints.add(identity)
         candidates = []
         for hint in hints:
             if bench_root:
@@ -139,16 +151,20 @@ def log_runs(path, bench_root=None):
                 candidates.extend((Path.cwd() / hint, path.resolve().parent / hint))
         existing = list(dict.fromkeys(p.resolve() for p in candidates if p.is_dir()))
         if len(existing) != 1:
-            missing.append(f'{hints[0]}: ' + ('ambiguous locations: ' + ', '.join(map(str, existing)) if existing else
-                                           'directory not found; tried ' + ', '.join(map(str, candidates))))
+            reason = ('ambiguous locations: ' + ', '.join(map(str, existing)) if existing else
+                      'directory not found; tried ' + ', '.join(map(str, candidates)))
+            missing.append((str(hints[0]), reason))
         elif existing[0] not in found:
             found.append(existing[0])
     if missing:
-        raise ValueError('Cannot resolve every logged run. Use --bench-root /path/to/benchmark for moved outputs.\n  ' + '\n  '.join(missing))
+        if skipped is None:
+            raise ValueError('Cannot resolve every logged run. Use --bench-root /path/to/benchmark for moved outputs.\n  ' +
+                             '\n  '.join(f'{path}: {reason}' for path, reason in missing))
+        skipped.extend(missing)
     return found
 
 
-def discover_result(run, args):
+def discover_result(run, args, file_errors=None, record_errors=None):
     """Choose a usable per-sample result, never an aggregate summary or config."""
     candidates = sorted(p for p in run.glob(args.result_glob or '**/*')
                         if p.is_file() and p.suffix.lower() in ('.json', '.jsonl', '.ndjson')
@@ -156,10 +172,16 @@ def discover_result(run, args):
     usable, diagnostics = [], []
     for path in candidates:
         try:
-            report = summarize(records(path, args.records_field), args)
+            report = summarize(records(path, args.records_field, args.skip_invalid), args)
+            if not report[0]:
+                if record_errors is not None:
+                    record_errors.update(report[1])
+                raise ValueError('No usable samples')
             usable.append((path, report))
         except (ValueError, OSError) as exc:
             diagnostics.append(f'{path.relative_to(run)}: {str(exc).splitlines()[0]}')
+            if file_errors is not None:
+                file_errors.append((str(path), str(exc).splitlines()[0]))
     if len(usable) == 1:
         return usable[0]
     if len(usable) > 1:
@@ -202,8 +224,12 @@ def summarize(source, args):
     for record in source:
         total += 1
         try:
+            if isinstance(record, InvalidRecord):
+                raise ValueError(record.reason)
             if not isinstance(record, dict):
                 raise ValueError('record is not an object')
+            if record.get('error') or record.get('success') is False:
+                raise ValueError('record reports a request error or success=false')
             length, length_source = select(record, args.length_field, LENGTHS, '--length-field')
             if isinstance(length, bool) or not isinstance(length, (int, float)) or not (0 <= length < float('inf')) or int(length) != length:
                 raise ValueError(f'{length_source}: length must be a nonnegative integer token count')
@@ -215,13 +241,13 @@ def summarize(source, args):
             scores[score_source] += 1
         except ValueError as exc:
             errors[str(exc)] += 1
-    if not total:
+    if not total and not args.skip_invalid:
         raise ValueError('No sample records found')
     if errors and not args.skip_invalid:
         raise ValueError(f'{sum(errors.values())}/{total} unusable records; no statistics emitted.\n' +
                          '\n'.join(f'  {n} × {reason}' for reason, n in errors.items()) +
                          '\nUse --inspect or explicit field arguments; --skip-invalid permits partial statistics.')
-    if not bins:
+    if not bins and not args.skip_invalid:
         raise ValueError('No usable samples; need per-sample correctness and numeric token lengths. Aggregate scores cannot recover interval accuracy.')
     return bins, errors, lengths, scores
 
@@ -237,7 +263,10 @@ def parser():
     p.add_argument('--correct-field', help='dotted boolean or numeric 0/1 field')
     p.add_argument('--prediction-field', help='dotted field containing an already extracted choice')
     p.add_argument('--reference-field', help='dotted A/B/C/D reference field; requires --prediction-field')
-    p.add_argument('--skip-invalid', action='store_true', help='explicitly allow a partial report')
+    policy = p.add_mutually_exclusive_group()
+    policy.add_argument('--skip-invalid', dest='skip_invalid', action='store_true', default=True,
+                        help='skip unusable records/runs and report errors at the end (default)')
+    policy.add_argument('--strict', dest='skip_invalid', action='store_false', help='fail on unusable records or runs')
     p.add_argument('--inspect', action='store_true', help='show structure of first three records without text values')
     p.add_argument('--csv', type=Path, help='write interval table to a new CSV file')
     p.add_argument('--no-color', action='store_true', help='disable terminal colors')
@@ -254,11 +283,28 @@ def main(argv=None):
     colored = sys.stdout.isatty() and not args.no_color and 'NO_COLOR' not in os.environ
     def color(text, code):
         return f'\033[{code}m{text}\033[0m' if colored else text
+    skipped_runs, file_errors = [], []
+    rejected_records = Counter()
+    def error_summary(used, errors):
+        print(color('\nError / skip summary', '1;33'))
+        print(f'Runs used: {used} | Runs skipped: {len(skipped_runs)}')
+        print(f'Records skipped in selected results: {sum(errors.values())}')
+        for reason, n in errors.items():
+            print(f'  {n} × {reason}')
+        print(f'Rejected candidate files: {len(file_errors)} | Invalid records in rejected files: {sum(rejected_records.values())}')
+        for reason, n in rejected_records.items():
+            print(f'  {n} × {reason}')
+        for path, reason in skipped_runs:
+            print(color(f'  SKIPPED RUN {path}: {reason.splitlines()[0]}', '33'))
+        for path, reason in file_errors:
+            print(f'  REJECTED FILE {path}: {reason}')
+        if skipped_runs or file_errors:
+            print('Sample counts in missing/unreadable files are unknown, not zero. Use --inspect to check saved formats.')
     try:
         is_log = args.result_path.is_file() and args.result_path.suffix.lower() not in ('.json', '.jsonl', '.ndjson')
-        run_dirs = log_runs(args.result_path, args.bench_root) if is_log else []
+        run_dirs = log_runs(args.result_path, args.bench_root, skipped_runs if args.skip_invalid else None) if is_log else []
         if args.inspect:
-            if run_dirs:
+            if is_log:
                 paths = [p for run in run_dirs for p in sorted(run.glob(args.result_glob or '**/*'))
                          if p.is_file() and p.suffix.lower() in ('.json', '.jsonl', '.ndjson')]
             else:
@@ -275,12 +321,35 @@ def main(argv=None):
                             break
                 except ValueError as exc:
                     print(f'  Not a recognized sample container: {exc}')
+            error_summary(0, Counter())
             return 0
-        if run_dirs:
-            selected = [discover_result(run, args) for run in run_dirs]
+        if is_log:
+            selected = []
+            for run in run_dirs:
+                try:
+                    selected.append(discover_result(run, args, file_errors, rejected_records))
+                except (ValueError, OSError) as exc:
+                    if not args.skip_invalid:
+                        raise
+                    skipped_runs.append((str(run), str(exc)))
         else:
             path = resolve(args.result_path)
-            selected = [(path, summarize(records(path, args.records_field), args))]
+            try:
+                report = summarize(records(path, args.records_field, args.skip_invalid), args)
+                if not report[0]:
+                    rejected_records.update(report[1])
+                    raise ValueError('No usable samples')
+                selected = [(path, report)]
+            except (ValueError, OSError) as exc:
+                if not args.skip_invalid:
+                    raise
+                skipped_runs.append((str(path), str(exc)))
+                file_errors.append((str(path), str(exc).splitlines()[0]))
+                selected = []
+        if not selected:
+            print(color('No usable samples remain; accuracy is N/A.', '1;33'))
+            error_summary(0, Counter())
+            return 2
         reports = [report for _, report in selected]
         means, contributing = average_runs(reports)
         bins = defaultdict(lambda: [0, 0])
@@ -305,10 +374,8 @@ def main(argv=None):
         print('Accuracy = arithmetic mean of per-run accuracies; each contributing run has equal weight.')
         print('Samples / Correct are totals across runs (including repeated questions).')
         print(f'Bin width: {args.bin_size:,} tokens · lower inclusive, upper exclusive')
-        if errors:
-            print(color(f'PARTIAL REPORT: {sum(errors.values())} records skipped', '1;33'))
-            for reason, n in errors.items():
-                print(color(f'  {n} × {reason}', '33'))
+        if errors or skipped_runs:
+            print(color('PARTIAL REPORT: unusable records/runs excluded; see error summary below.', '1;33'))
         rows = []
         # Avoid unbounded empty-bin output for a mistaken length field.
         if max(bins) > 10000:
@@ -335,6 +402,7 @@ def main(argv=None):
                 writer.writerow(('lower_inclusive', 'upper_exclusive', 'samples', 'correct', 'accuracy_percent', 'best', 'contributing_runs', 'total_runs'))
                 writer.writerows(rows)
             print(f'CSV: {args.csv}')
+        error_summary(len(reports), errors)
         return 0
     except (OSError, ValueError) as exc:
         print(f'Error: {exc}', file=sys.stderr)

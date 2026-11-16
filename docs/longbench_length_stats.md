@@ -43,7 +43,28 @@ questions. Overall accuracy is likewise the mean of run-level overall scores.
 CSV `accuracy_percent` holds this mean, with `contributing_runs` and `total_runs`.
 All runs are included, without selecting the best runs or top three.
 
-A missing run or an unusable run fails rather than silently biasing the mean.
+Missing directories, runs with no JSON files, and runs with no usable results
+are skipped by default. Invalid sample records, explicit request errors
+(`error` or `success=false`), and malformed JSONL lines are also skipped.
+Subsequent runs and JSONL records are still processed. A malformed regular
+JSON file is rejected as a whole because its record boundaries are unavailable.
+
+The terminal marks incomplete results `PARTIAL REPORT` and prints an
+**Error / skip summary at the end**: runs used/skipped, invalid records in
+selected results by reason, rejected candidate files, invalid records counted
+in rejected files, and each skipped run/file's path and reason. Record counts
+inside missing or unreadable files are unknown; they are never invented.
+Rejected candidate files can include unrelated JSON discovered during scanning;
+their record counts are reported separately from the selected benchmark results.
+
+Means use only valid records and usable runs; the table's run denominator is
+the number of usable runs, and the footer shows how many were excluded.
+If no usable samples remain, the tool prints `accuracy is N/A` and the error
+summary, exits with status 2, and does not create an accuracy CSV.
+Otherwise, it exits with status 0, including for a partial report.
+Use `--strict` to restore fail-on-error behavior. `--skip-invalid` remains
+accepted for compatibility but is now the default.
+
 If multiple models/datasets yield usable files in one run, select one with a
 relative glob; they are never silently pooled:
 
@@ -104,9 +125,8 @@ Choices must be A/B/C/D (case and surrounding whitespace are ignored); an
 empty prediction counts as incorrect. Generated prose is rejected rather
 than scored using a guessed evaluator rule.
 
-By default, missing or invalid per-sample data fails the report. The error
-lists reasons and counts. `--skip-invalid` explicitly enables a partial
-report with the skipped counts displayed; malformed JSON still fails.
+Missing or invalid per-sample data is excluded and counted in the final error
+summary. Use `--strict` if partial statistics are not wanted.
 
 Aggregate `accuracy`/`accuracy_short` summaries and console logs do not
 contain enough information to reconstruct new length bins. If correctness

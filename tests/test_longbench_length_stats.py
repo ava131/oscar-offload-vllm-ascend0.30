@@ -61,10 +61,13 @@ def test_explicit_fields_and_choices(tmp_path, capsys):
 @pytest.mark.parametrize('bad', [None, 'yes', 0.5, 100])
 def test_invalid_scores_fail_or_explicit_partial(tmp_path, capsys, bad):
     path = save(tmp_path, [{'prompt_tokens': 10, 'correct': True}, {'prompt_tokens': 10, 'correct': bad}])
-    assert main([str(path)]) == 2
+    assert main([str(path), '--strict']) == 2
     assert '1/2 unusable' in capsys.readouterr().err
-    assert main([str(path), '--skip-invalid']) == 0
-    assert 'PARTIAL REPORT' in capsys.readouterr().out
+    assert main([str(path)]) == 0
+    text = capsys.readouterr().out
+    assert 'PARTIAL REPORT' in text
+    assert 'Records skipped in selected results: 1' in text
+    assert text.index('Error / skip summary') > text.index('Overall (run mean)')
 
 
 @pytest.mark.parametrize('length', [-1, True, 2.5, 'short', float('inf')])
@@ -99,10 +102,13 @@ def test_no_prose_answer_guessing(tmp_path):
     assert main([str(path), '--prediction-field', 'pred', '--reference-field', 'ref']) == 2
 
 
-def test_malformed_jsonl_fails_even_with_skip(tmp_path):
+def test_malformed_jsonl_skipped_and_later_records_processed(tmp_path, capsys):
     path = tmp_path / 'bad.jsonl'
-    path.write_text('{"prompt_tokens": 1, "correct": 1}\n{broken}\n')
-    assert main([str(path), '--skip-invalid']) == 2
+    path.write_text('{"prompt_tokens": 1, "correct": 1}\n{broken}\n{"prompt_tokens": 2, "correct": 0}\n')
+    assert main([str(path)]) == 0
+    text = capsys.readouterr().out
+    assert '50.00%' in text and '1 × malformed JSONL record' in text
+    assert main([str(path), '--strict']) == 2
 
 
 def test_color_control(tmp_path, capsys, monkeypatch):
@@ -163,12 +169,14 @@ def test_log_absolute_summary_and_relocation(tmp_path):
     assert main([str(log), '--bench-root', str(tmp_path / 'benchmark')]) == 0
 
 
-def test_log_missing_run_fails_not_silently_excluded(tmp_path, capsys):
+def test_log_missing_run_reported_and_skipped(tmp_path, capsys):
     make_run(tmp_path, 'run1', [{'prompt_tokens': 1, 'correct': 1}])
     log = tmp_path / 'bench.log'
     log.write_text('Current exp folder: outputs/default/run1\nCurrent exp folder: outputs/default/missing\n')
-    assert main([str(log), '--skip-invalid']) == 2
-    assert 'missing' in capsys.readouterr().err
+    assert main([str(log)]) == 0
+    text = capsys.readouterr().out
+    assert 'Runs used: 1 | Runs skipped: 1' in text and 'missing' in text
+    assert main([str(log), '--strict']) == 2
 
 
 def test_log_model_ambiguity_and_glob(tmp_path, capsys):
@@ -176,7 +184,7 @@ def test_log_model_ambiguity_and_glob(tmp_path, capsys):
     (run / 'other.json').write_text(json.dumps([{'prompt_tokens': 1, 'correct': 0}]))
     log = tmp_path / 'bench.log'
     log.write_text('Current exp folder: outputs/default/run1\n')
-    assert main([str(log)]) == 2
+    assert main([str(log), '--strict']) == 2
     assert 'multiple usable' in capsys.readouterr().err
     assert main([str(log), '--result-glob', 'results/model/*.json']) == 0
     assert main([str(log), '--inspect', '--result-glob', 'results/model/*.json']) == 0
@@ -186,3 +194,50 @@ def test_log_no_experiment_paths(tmp_path):
     path = tmp_path / 'bench.log'
     path.write_text('accuracy: 50%\n')
     assert main([str(path)]) == 2
+
+
+def test_zero_json_run_does_not_abort_following_runs(tmp_path, capsys):
+    (tmp_path / 'outputs/default/20261113_092706').mkdir(parents=True)
+    make_run(tmp_path, 'good', [{'prompt_tokens': 1, 'correct': 1},
+                              {'prompt_tokens': 2, 'correct': None}])
+    log = tmp_path / 'bench.log'
+    log.write_text('Current exp folder: outputs/default/20261113_092706\n'
+                   'Current exp folder: outputs/default/good\n')
+    assert main([str(log)]) == 0
+    text = capsys.readouterr().out
+    assert '100.00%' in text
+    assert 'Runs used: 1 | Runs skipped: 1' in text
+    assert 'Records skipped in selected results: 1' in text
+    assert 'among 0 JSON files' in text
+
+
+def test_all_missing_no_accuracy_and_no_csv(tmp_path, capsys):
+    log = tmp_path / 'bench.log'
+    log.write_text('Current exp folder: outputs/default/missing\n' * 2)
+    csv_path = tmp_path / 'stats.csv'
+    assert main([str(log), '--csv', str(csv_path)]) == 2
+    text = capsys.readouterr().out
+    assert 'accuracy is N/A' in text and 'Runs used: 0 | Runs skipped: 1' in text
+    assert not csv_path.exists()
+
+
+def test_corrupt_json_and_all_invalid_run_reported(tmp_path, capsys):
+    broken = make_run(tmp_path, 'broken', [])
+    (broken / 'results/model/LongBenchv2.json').write_text('{broken')
+    make_run(tmp_path, 'invalid', [{'prompt_tokens': 1, 'correct': None}] * 2)
+    make_run(tmp_path, 'good', [{'prompt_tokens': 1, 'correct': 0}])
+    log = tmp_path / 'bench.log'
+    log.write_text(''.join(f'Current exp folder: outputs/default/{name}\n' for name in ('broken', 'invalid', 'good')))
+    assert main([str(log)]) == 0
+    text = capsys.readouterr().out
+    assert 'Runs used: 1 | Runs skipped: 2' in text
+    assert 'Rejected candidate files: 2 | Invalid records in rejected files: 2' in text
+
+
+def test_request_error_excluded_even_with_score(tmp_path, capsys):
+    path = save(tmp_path, [{'prompt_tokens': 1, 'correct': 1},
+                           {'prompt_tokens': 1, 'correct': 0, 'error': 'timeout'},
+                           {'prompt_tokens': 1, 'correct': 0, 'success': False}])
+    assert main([str(path)]) == 0
+    text = capsys.readouterr().out
+    assert '100.00%' in text and 'Records skipped in selected results: 2' in text
