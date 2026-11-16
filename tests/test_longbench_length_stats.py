@@ -349,3 +349,63 @@ def test_unsupported_archived_processor_not_guessed(tmp_path, capsys):
     (run / 'configs/run.py').write_text('models = [dict(abbr="vllm-api-stream-chat", pred_postprocessor=dict(type="custom"))]')
     assert main([str(log)]) == 2
     assert 'Unsupported saved model postprocessor' in capsys.readouterr().out
+
+
+def test_target_json_fallback_from_other_working_directory(tmp_path, capsys, monkeypatch):
+    from tools import longbench_length_stats as stats
+    repo = tmp_path / 'repo'
+    (repo / 'configs').mkdir(parents=True)
+    target = repo / 'configs/target.json'
+    target.write_text(json.dumps({'model': 'models/qwen'}))
+    model = repo / 'models/qwen'
+    model.mkdir(parents=True)
+    calls = []
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            calls.append(messages)
+            return [0] * 4096
+
+    monkeypatch.setattr(stats, 'TARGET_CONFIG', target)
+    monkeypatch.setitem(stats.TOKENIZERS, str(model), Tokenizer())
+    log, _ = aisbench_run(tmp_path, [{'prediction': 'The correct answer is (A)',
+                                    'gold': 'A', 'origin_prompt': 'Question'}], 100)
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert main([str(log)]) == 0
+    text = capsys.readouterr().out
+    assert '100.00%' in text and str(target) in text and str(model) in text
+    assert calls == [[{'role': 'user', 'content': 'Question'}]]
+
+
+def test_tokenizer_override_does_not_read_target(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tools import longbench_length_stats as stats
+    target = tmp_path / 'target.json'
+    target.write_text('{broken')
+    monkeypatch.setattr(stats, 'TARGET_CONFIG', target)
+    path, _ = stats.tokenizer_location(SimpleNamespace(tokenizer_path=tmp_path / 'explicit'))
+    assert path == tmp_path / 'explicit'
+    with pytest.raises(ValueError, match='Cannot read tokenizer fallback'):
+        stats.tokenizer_location(SimpleNamespace(tokenizer_path=None))
+
+
+def test_saved_lengths_do_not_require_target_or_tokenizer(tmp_path, monkeypatch):
+    from tools import longbench_length_stats as stats
+    target = tmp_path / 'target.json'
+    target.write_text('{broken')
+    monkeypatch.setattr(stats, 'TARGET_CONFIG', target)
+    log, _ = aisbench_run(tmp_path, [{'prediction': 'A', 'gold': 'A', 'input_tokens': 10}], 100)
+    assert main([str(log)]) == 0
+
+
+@pytest.mark.parametrize('model', [None, '', 123])
+def test_invalid_target_model(tmp_path, monkeypatch, model):
+    from types import SimpleNamespace
+    from tools import longbench_length_stats as stats
+    target = tmp_path / 'target.json'
+    target.write_text(json.dumps({'model': model}))
+    monkeypatch.setattr(stats, 'TARGET_CONFIG', target)
+    with pytest.raises(ValueError, match='model must be a nonempty local path'):
+        stats.tokenizer_location(SimpleNamespace(tokenizer_path=None))

@@ -98,8 +98,22 @@ inspection without executing configurations: supported saved model settings
 override that default, and unknown postprocessors are rejected explicitly.
 If no readable saved config exists, the standard-config assumption is printed.
 
-Existing numeric token counts take precedence. Otherwise, a local tokenizer is
-looked up from the matching archived model config or supplied explicitly:
+Existing numeric token counts take precedence. When tokenization is needed,
+the tokenizer path is selected in this order: explicit `--tokenizer`, matching
+archived AISBench model config, then this repository's `configs/target.json`
+`model` field. The target file is located relative to the script, independent
+of your working directory; relative model paths resolve from the repository
+root. The report prints the selected path and its source. Invalid or missing
+paths produce an actionable error without downloading anything.
+
+With `target.json` pointing to the original model, no extra argument is needed:
+
+```bash
+python ../new_oscar_ascend/tools/longbench_length_stats.py \
+  oscar_pc_fulllongbenchv2_bench_20261113.log
+```
+
+To override the tokenizer (for example, when analyzing a different model):
 
 ```bash
 python ../new_oscar_ascend/tools/longbench_length_stats.py \

@@ -203,6 +203,26 @@ def aisbench_args(path, args):
 
 
 TOKENIZERS = {}
+TARGET_CONFIG = Path(__file__).resolve().parents[1] / 'configs' / 'target.json'
+
+
+def tokenizer_location(args):
+    path = getattr(args, 'tokenizer_path', None)
+    if path is not None:
+        return Path(path), 'explicit --tokenizer or saved AISBench model config'
+    if not TARGET_CONFIG.exists():
+        raise ValueError(f'no saved token count or tokenizer path; {TARGET_CONFIG} missing; pass --tokenizer /local/model/path')
+    try:
+        config = json.loads(TARGET_CONFIG.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'Cannot read tokenizer fallback {TARGET_CONFIG}: {exc}') from exc
+    model = config.get('model') if isinstance(config, dict) else None
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(f'{TARGET_CONFIG}: model must be a nonempty local path; override with --tokenizer')
+    path = Path(model).expanduser()
+    if not path.is_absolute():
+        path = TARGET_CONFIG.parent.parent / path
+    return path, f'{TARGET_CONFIG} model'
 
 
 def sample_length(record, args):
@@ -210,13 +230,11 @@ def sample_length(record, args):
         return select(record, args.length_field, LENGTHS, '--length-field')
     if not getattr(args, 'aisbench_raw', False):
         return select(record, None, LENGTHS, '--length-field')
-    tokenizer_path = getattr(args, 'tokenizer_path', None)
-    if not tokenizer_path:
-        raise ValueError('saved prediction has no token count; pass --tokenizer /local/model/path for offline prompt tokenization')
+    tokenizer_path, tokenizer_source = tokenizer_location(args)
     key = str(Path(tokenizer_path).resolve())
     if key not in TOKENIZERS:
         if not Path(key).is_dir():
-            raise ValueError('--tokenizer must be an existing local model/tokenizer directory')
+            raise ValueError(f'Tokenizer directory not found: {key} (from {tokenizer_source}); pass --tokenizer /local/model/path to override')
         try:
             from transformers import AutoTokenizer
             TOKENIZERS[key] = AutoTokenizer.from_pretrained(key, local_files_only=True, trust_remote_code=False)
@@ -245,7 +263,7 @@ def sample_length(record, args):
         tokens = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
     except (ValueError, TypeError) as exc:
         raise ValueError(f'Cannot reconstruct chat prompt tokens: {exc}') from exc
-    return len(tokens), f'reconstructed chat prompt tokens ({key}; tokenizer default chat template)'
+    return len(tokens), f'reconstructed chat prompt tokens ({key}; source: {tokenizer_source}; tokenizer default chat template)'
 
 
 def leaves(value, prefix=""):
@@ -509,7 +527,7 @@ def parser():
     p.add_argument('--bin-size', type=int, default=4096, help='tokens per interval (default: 4096)')
     p.add_argument('--records-field', help='dotted path to JSON record container')
     p.add_argument('--length-field', help='dotted numeric length field; printed verbatim as length basis')
-    p.add_argument('--tokenizer', type=Path, help='local model/tokenizer directory for CPU tokenization when input_tokens were not saved (no downloads/inference)')
+    p.add_argument('--tokenizer', type=Path, help='local tokenizer override; otherwise use saved AISBench model path, then repository configs/target.json model (CPU only)')
     p.add_argument('--correct-field', help='dotted boolean or numeric 0/1 field')
     p.add_argument('--prediction-field', help='dotted field containing an already extracted choice')
     p.add_argument('--reference-field', help='dotted A/B/C/D reference field; requires --prediction-field')
