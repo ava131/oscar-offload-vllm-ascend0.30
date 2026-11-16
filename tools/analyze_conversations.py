@@ -15,6 +15,7 @@ import json
 import math
 import multiprocessing
 import os
+import random
 from pathlib import Path
 import sqlite3
 import sys
@@ -187,9 +188,30 @@ def parse_batch(task):
     return records, counts
 
 
-def csv_batches(reader, multi_turn=True):
+def sample_row_numbers(reader, count, seed, progress):
+    """Uniform reservoir sampling of row numbers, never retaining message text."""
+    rng, selected, total = random.Random(seed), [], 0
+    for total, _ in enumerate(reader, 1):
+        if total <= count:
+            selected.append(total)
+        else:
+            slot = rng.randrange(total)
+            if slot < count:
+                selected[slot] = total
+        if total % 10000 == 0:
+            progress(f"Selecting random sample: scanned {total:,} CSV rows")
+    progress(f"Selected {len(selected):,} of {total:,} rows (seed={seed})", True)
+    return set(selected), total
+
+
+def csv_batches(reader, multi_turn=True, selected=None, progress=None):
     batch, size = [], 0
     for n, row in enumerate(reader, 1):
+        if selected is not None:
+            if progress is not None and n % 10000 == 0:
+                progress(f"Reading sampled rows: scanned {n:,} CSV rows")
+            if n not in selected:
+                continue
         batch.append((n, row.get("user_id"), row.get("context_id"), row.get("create_date"),
                       row.get("history"), None in row))
         size += len(row.get("history") or "")
@@ -200,17 +222,22 @@ def csv_batches(reader, multi_turn=True):
         yield batch, multi_turn
 
 
-def stage(db, path, progress, pool=None, workers=1, multi_turn=True):
+def stage(db, path, progress, pool=None, workers=1, multi_turn=True, sample_rows=None, seed=42):
     db.execute("CREATE TABLE requests (row_no INTEGER PRIMARY KEY, user_id TEXT, context_id TEXT, stamp TEXT, messages TEXT, error TEXT, rank INTEGER)")
-    counts = collections.Counter()
+    counts = collections.Counter(rows=0)
     csv.field_size_limit(sys.maxsize)
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
         required = {"user_id", "context_id", "create_date", "history"} if multi_turn else {"history"}
         if not required.issubset(reader.fieldnames or []):
             raise ValueError(f"CSV missing columns: {sorted(required - set(reader.fieldnames or []))}")
+        selected, source_rows = None, None
+        if sample_rows is not None:
+            selected, source_rows = sample_row_numbers(reader, sample_rows, seed, progress)
+            source.seek(0)
+            reader = csv.DictReader(source)
         uncommitted = 0
-        for records, batch_counts in completed_tasks(pool, parse_batch, csv_batches(reader, multi_turn),
+        for records, batch_counts in completed_tasks(pool, parse_batch, csv_batches(reader, multi_turn, selected, progress),
                                                      workers, progress, "Parsing CSV"):
             counts.update(batch_counts)
             db.executemany("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, NULL)", records)
@@ -219,6 +246,7 @@ def stage(db, path, progress, pool=None, workers=1, multi_turn=True):
                 db.commit()
                 uncommitted = 0
             progress(f"Reading/parsing CSV: {counts['rows']:,} requests")
+        counts["source_rows"] = counts["rows"] if source_rows is None else source_rows
     db.commit()
     if not multi_turn:
         return counts  # No cross-request ordering, ranks, or group index needed.
@@ -238,9 +266,17 @@ def stage(db, path, progress, pool=None, workers=1, multi_turn=True):
 
 def token_tasks(db, path, multi_turn=True):
     if not multi_turn:
-        last = db.execute("SELECT COALESCE(MAX(row_no),0) FROM requests").fetchone()[0]
-        for first in range(1, last + 1, 256):
-            yield path, [(None, None, first, first + 256)], False
+        first, size, last = None, 0, None
+        # Batch actual selected rows; sparse original row numbers must not create
+        # thousands of empty jobs when sampling a large source file.
+        for (row_no,) in db.execute("SELECT row_no FROM requests ORDER BY row_no"):
+            first = row_no if first is None else first
+            last, size = row_no, size + 1
+            if size == 256:
+                yield path, [(None, None, first, last + 1)], False
+                first, size = None, 0
+        if size:
+            yield path, [(None, None, first, last + 1)], False
         return
     # Start expensive ranges first to avoid one large conversation at the tail.
     query = """SELECT user_id,context_id,COUNT(*) AS n FROM requests
@@ -425,12 +461,13 @@ def distribution_task(task):
 
 def report(summary):
     multi_turn = summary["assumptions"]["multi_turn"]
+    sampling = summary["sampling"]
     limit = summary["tokenizer_model_max_length"]
     lines = ["CONVERSATION TOKEN STATISTICS", "", f"Tokenizer: {summary['model']}",
              f"CPU workers: {summary['execution']['workers']:,} (one tokenizer thread per worker)",
              ("Grouping: all history per (user_id, context_id); no inactivity cutoff." if multi_turn else
               "Grouping: one conversation per CSV request; user_id and context_id ignored."),
-             ("Gaps: start-to-start seconds and intervening requests across the entire dataset." if multi_turn else
+             (f"Gaps: start-to-start seconds and intervening {summary['assumptions']['gap_scope']}." if multi_turn else
               "Multi-turn analysis disabled: no request gaps, previous outputs, or prompt growth."),
              ("Prompts: reconstructed available history + model chat template; no truncation." if multi_turn else
               "Prompts: current row's system/user messages + model chat template; no prior requests."),
@@ -438,6 +475,9 @@ def report(summary):
              "Percentiles: linear interpolation; P50 = median; P100 = maximum.", "", "DATA QUALITY / COVERAGE"]
     lines.insert(4, f"Tokenizer context limit: {limit:,}; over-limit samples retained (counting only)." if limit else
                  "Tokenizer context limit: unspecified; all token lengths retained.")
+    if sampling["requested_rows"] is not None:
+        lines[5:5] = [f"Random sample: {sampling['selected_rows']:,} / {sampling['source_rows']:,} rows; seed={sampling['seed']}.",
+                      "Histories, turn counts, and request gaps use selected rows only; omitted rows are not reconstructed."]
     lines.extend(f"  {key.replace('_', ' '):40} {value:>12,}" for key, value in summary["counts"].items())
     stats = summary["statistics"]
     def number(value):
@@ -464,9 +504,11 @@ def report(summary):
     return "\n".join(lines) + "\n"
 
 
-def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn=True):
+def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn=True, sample_rows=None, seed=42):
     if workers < 1:
         raise ValueError("workers must be positive")
+    if sample_rows is not None and sample_rows < 1:
+        raise ValueError("sample_rows must be positive")
     progress = progress or Progress()
     configure_tokenizer_threads()
     output.mkdir(parents=True, exist_ok=False)
@@ -483,7 +525,7 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA temp_store=FILE")
             db.execute("PRAGMA cache_size=-32768")
-            counts = stage(db, csv_path, progress, pool, workers, multi_turn)
+            counts = stage(db, csv_path, progress, pool, workers, multi_turn, sample_rows, seed)
             tokenize_requests(db, path, pool, workers, progress, multi_turn)
             counts.update(analyze(db, output, progress, multi_turn))
             limit = getattr(tokenizer, "model_max_length", None)
@@ -505,13 +547,17 @@ def run(csv_path, model, output, tokenizer, progress=None, workers=1, multi_turn
             summary = dict(schema_version=2, csv=str(csv_path.resolve()), model=str(model),
                            chat_template=tokenizer.get_chat_template(),
                            tokenizer_model_max_length=limit,
+                           sampling={"requested_rows": sample_rows, "seed": seed if sample_rows is not None else None,
+                                     "source_rows": counts["source_rows"], "selected_rows": counts["rows"],
+                                     "method": "uniform reservoir without replacement" if sample_rows is not None else "all rows"},
                            counts=dict(sorted(counts.items())), statistics=stats,
                            execution={"workers": workers, "start_method": "spawn" if workers > 1 else "serial",
                                       "tokenizer_threads_per_worker": 1, "turn_chunk_size": TURN_CHUNK_SIZE},
                            assumptions={"multi_turn": multi_turn,
                                         "grouping": ["user_id", "context_id"] if multi_turn else ["row_no"],
                                         "timestamp_ties": "CSV row order" if multi_turn else None,
-                                        "gap_scope": "all requests" if multi_turn else None,
+                                        "gap_scope": ("sampled requests" if sample_rows is not None else "all requests") if multi_turn else None,
+                                        "history_scope": "selected rows" if sample_rows is not None else "all rows",
                                         "prompt": ("reconstructed available history, tokenizer default template options" if multi_turn else
                                                    "current row system/user messages, tokenizer default template options"),
                                         "quantile_method": "linear", "truncation": False})
@@ -531,9 +577,15 @@ def main(argv=None):
                         help="CPU worker processes; 0 (default) uses all CPUs available to this process")
     parser.add_argument("--no-multi-turn", action="store_true",
                         help="Treat each CSV request as a separate conversation; ignore user/context IDs and prior requests")
+    parser.add_argument("--sample-rows", type=int,
+                        help="Uniformly sample up to N CSV rows without replacement before analysis")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random sampling seed (default: 42); used with --sample-rows")
     args = parser.parse_args(argv)
     if args.workers < 0:
         parser.error("--workers must be 0 (all available CPUs) or a positive integer")
+    if args.sample_rows is not None and args.sample_rows < 1:
+        parser.error("--sample-rows must be a positive integer")
     workers = args.workers or available_cpus()
     if args.model is None:
         args.model = Path(json.loads((ROOT / "configs/target.json").read_text())["model"])
@@ -551,7 +603,8 @@ def main(argv=None):
     print(f"Loading local tokenizer: {args.model}", file=sys.stderr, flush=True)
     tokenizer = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True)
     tokenizer.get_chat_template()  # Fail before processing if chat assets are missing.
-    _, plain = run(args.csv, args.model, output, tokenizer, workers=workers, multi_turn=not args.no_multi_turn)
+    _, plain = run(args.csv, args.model, output, tokenizer, workers=workers, multi_turn=not args.no_multi_turn,
+                   sample_rows=args.sample_rows, seed=args.seed)
     colored = args.color == "always" or (args.color == "auto" and sys.stdout.isatty() and "NO_COLOR" not in os.environ)
     if colored:
         plain = "\n".join(f"\033[1;36m{line}\033[0m" if line and line == line.upper() else line

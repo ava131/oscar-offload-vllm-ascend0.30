@@ -51,6 +51,35 @@ are reported but do not prevent token counting. Invalid message rows still count
 as one conversation but have no token metrics. The report and JSON identify the
 selected mode. Omitting the flag preserves the multi-turn behavior described below.
 
+To analyze a random subset instead of the whole file:
+
+```bash
+python3 -m tools.analyze_conversations /path/to/conversations.csv \
+  --no-multi-turn --sample-rows 10000 --seed 42
+```
+
+`--sample-rows N` uniformly selects up to N data rows **without replacement**,
+before message parsing and tokenization. N must be positive; if N exceeds the
+file's row count, all rows are selected. With no flag, the whole file is analyzed.
+`--seed` defaults to 42; the same file and seed reproduce the same selection
+regardless of worker count. Change the seed for another sample. Source row
+numbers are preserved in `turns.csv`.
+
+Selection uses a reservoir of row numbers, not conversation text. It scans the
+whole CSV once to select rows and reads it again to process only the chosen
+rows, correctly handling multiline CSV fields. Keep the file unchanged during
+the run. Sampling reduces parsing/tokenization work, but does not avoid reading
+the full source file. Selected malformed rows remain in the sample and are
+reported normally; they are not silently replaced with valid rows.
+
+The report and JSON record source rows, selected rows, requested limit, and seed.
+With multi-turn analysis enabled, **only selected requests** form reconstructed
+histories, conversation turn counts, and request gaps. These are sampled-history
+statistics, not full-dataset conversation statistics; unsampled prior turns and
+intervening requests are excluded. `history_complete` describes the available
+sample's parsed messages, not completeness relative to the unsampled file.
+Use `--no-multi-turn` for independent per-request length sampling.
+
 The CSV path is a required positional argument. Model and output overrides:
 
 ```bash

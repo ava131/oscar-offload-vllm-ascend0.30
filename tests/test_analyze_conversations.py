@@ -143,6 +143,70 @@ def test_negative_worker_count_rejected():
     assert caught.value.code == 2
 
 
+@pytest.mark.parametrize("limit", ["0", "-1"])
+def test_invalid_sample_count_rejected(limit):
+    with pytest.raises(SystemExit) as caught:
+        main(["input.csv", "--sample-rows", limit])
+    assert caught.value.code == 2
+
+
+def test_reservoir_selection_is_reproducible_and_without_replacement():
+    def sample(seed, n=17):
+        return analyzer.sample_row_numbers(iter(range(500)), n, seed, lambda *args: None)
+    rows, total = sample(42)
+    assert total == 500 and len(rows) == 17
+    assert rows == sample(42)[0]
+    assert rows != sample(43)[0]
+    assert min(rows) >= 1 and max(rows) <= 500
+    assert max(rows) > 250  # Sample from the full file, not only its beginning.
+    assert sample(42, 1000)[0] == set(range(1, 501))
+
+
+@pytest.mark.parametrize("multi_turn", [True, False])
+def test_sample_is_identical_across_worker_counts(tmp_path, multi_turn):
+    source = tmp_path / "input.csv"
+    with source.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["user_id", "context_id", "create_date", "history"])
+        for i in range(400):
+            writer.writerow([f"u{i % 3}", "x", f"2026-01-01 00:{i // 60:02}:{i % 60:02}",
+                             json.dumps(message(f"hello {i}", "answer"), indent=2)])
+    first, _ = run(source, "fixture", tmp_path / "one", Tokenizer(), lambda *args: None,
+                   workers=1, multi_turn=multi_turn, sample_rows=37, seed=101)
+    second, plain = run(source, "fixture", tmp_path / "two", Tokenizer(), lambda *args: None,
+                        workers=2, multi_turn=multi_turn, sample_rows=37, seed=101)
+    assert first["statistics"] == second["statistics"]
+    assert second["counts"]["rows"] == second["counts"]["tokenized_requests"] == 37
+    assert second["counts"]["source_rows"] == 400
+    assert second["sampling"]["seed"] == 101
+    assert "selected rows only" in plain
+    if multi_turn:
+        assert second["assumptions"]["gap_scope"] == "sampled requests"
+    for name in ("turns.csv", "by_turn.csv", "conversations.csv"):
+        assert (tmp_path / "one" / name).read_bytes() == (tmp_path / "two" / name).read_bytes()
+    with (tmp_path / "two" / "turns.csv").open() as handle:
+        actual = {int(row["row_no"]) for row in csv.DictReader(handle)}
+    selected, _ = analyzer.sample_row_numbers(iter(range(400)), 37, 101, lambda *args: None)
+    assert actual == selected
+
+
+def test_sparse_sample_tokenization_jobs_do_not_include_empty_ranges():
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE requests (row_no INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO requests VALUES (?)", [(1,), (1000000,), (2000000,)])
+        tasks = list(analyzer.token_tasks(db, "unused.sqlite", multi_turn=False))
+    assert tasks == [("unused.sqlite", [(None, None, 1, 2000001)], False)]
+
+
+def test_empty_csv_sampling(tmp_path):
+    source = tmp_path / "input.csv"
+    source.write_text("history\n")
+    summary, _ = run(source, "fixture", tmp_path / "out", Tokenizer(), lambda *args: None,
+                     multi_turn=False, sample_rows=10)
+    assert summary["sampling"]["source_rows"] == summary["sampling"]["selected_rows"] == 0
+    assert summary["statistics"]["prompt_tokens"]["count"] == 0
+
+
 def test_parallel_matches_serial_across_turn_and_parse_batches(tmp_path):
     path = tmp_path / "input.csv"
     long_history = []
@@ -229,12 +293,14 @@ def test_cli_output_and_offline_loading(tmp_path, capsys, monkeypatch, color, mu
         writer.writerow(["u", "c", "2026-01-01 00:00:00", json.dumps(message("a", "b"))])
     out = tmp_path / "out"
     assert main([str(source), "--model", str(tmp_path), "--output-dir", str(out),
-                 "--color", color, "--workers", "1"] + ([] if multi_turn else ["--no-multi-turn"])) == 0
+                 "--color", color, "--workers", "1", "--sample-rows", "10", "--seed", "7"] + ([] if multi_turn else ["--no-multi-turn"])) == 0
     captured = capsys.readouterr()
     assert ("\033[1;36m" in captured.out) == (color == "always")
     assert "Reports saved to:" in captured.out
     assert "\033" not in (out / "report.txt").read_text()
     assert json.loads((out / "summary.json").read_text())["assumptions"]["multi_turn"] is multi_turn
+    assert json.loads((out / "summary.json").read_text())["sampling"]["selected_rows"] == 1
+    assert json.loads((out / "summary.json").read_text())["sampling"]["seed"] == 7
 
 
 @pytest.mark.parametrize("workers", [1, 2])
