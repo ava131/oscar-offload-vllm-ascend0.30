@@ -123,6 +123,67 @@ bash scripts/validate_vm.sh
 
 详细状态：[检查清单](docs/checklist.md)、[全局设计](docs/design.md)、[原生接缝](docs/native_integration.md)、[运行时](docs/runtime_implementation.md)、[参考语义](docs/semantics.md)、[算子清单](docs/operator_inventory.md)、[服务探针](docs/service_probe.md)。`references/` 只读且不入新工程Git；目标部署不依赖它，本地完整native源码契约测试需要这些已提供的参考树。
 
+## Conversation dataset token statistics
+
+On `codex/oscar-perf-profile`, run from the repository root using a Python
+environment with `transformers` and the local Qwen3.8-27B tokenizer files.
+The CSV path is required. This tool loads only the tokenizer, not model weights,
+and does not start a service or require an NPU.
+
+For a reproducible random sample of 10,000 independent requests:
+
+```bash
+python3 -m tools.analyze_conversations /path/to/conversations.csv \
+  --no-multi-turn --sample-rows 10000 --seed 42
+```
+
+For all requests, with each CSV row treated independently:
+
+```bash
+python3 -m tools.analyze_conversations /path/to/conversations.csv --no-multi-turn
+```
+
+For full multi-turn analysis, omit `--no-multi-turn`:
+
+```bash
+python3 -m tools.analyze_conversations /path/to/conversations.csv
+```
+
+By default, conversations comprise all rows sharing `(user_id, context_id)`,
+ordered by `create_date` and original row order, without an inactivity cutoff.
+The report includes user/output token lengths, reconstructed full-prompt lengths,
+added lengths, conversation turn counts, elapsed time between turns, and the number
+of intervening requests. Length and gap tables show mean, median, minimum,
+P10–P90, and maximum/P100. Reconstructed prompts are not measured original service
+prompts. `--no-multi-turn` ignores user/context IDs, carries no history between
+rows, and leaves cross-request gap and prompt-growth statistics unavailable.
+
+| Argument | Behavior / default |
+| --- | --- |
+| `csv` | Required positional path to the input CSV. |
+| `--no-multi-turn` | One conversation per row; only the `history` column is required. Default: multi-turn analysis, also requiring `user_id`, `context_id`, and `create_date`. |
+| `--sample-rows N` | Uniform random sample of up to N rows without replacement. N must be positive; omitted means all rows. |
+| `--seed N` | Sampling seed, default `42`. Same unchanged file and seed select the same rows across worker counts. |
+| `--workers N` | CPU worker count. Default `0` uses all CPUs available to the process; `1` runs serially. Lower it to reduce CPU and RAM usage. |
+| `--model PATH` | Local tokenizer/model directory. Default: `model` in `configs/target.json`, currently `/softwarePlatform/models_directory/Qwen3.8-27B`. No downloads. |
+| `--output-dir PATH` | New output directory; must not already exist. Default: a timestamped directory under `reports/conversation_stats/`. |
+| `--color auto\|always\|never` | Colored terminal tables; default `auto`. `NO_COLOR` disables automatic color. |
+
+Sampling scans the whole CSV to select row numbers, then reads it again to parse
+and tokenize only selected rows; it does not retain the whole file in memory.
+When sampling with multi-turn analysis, histories, turn counts, and request gaps
+describe **selected rows only**, not the full dataset. Use `--no-multi-turn` for
+independent per-request length sampling.
+
+Progress is printed while processing. The output directory contains `report.txt`,
+`summary.json`, `turns.csv`, `conversations.csv`, and `by_turn.csv`. These contain
+metrics rather than conversation text. Missing responses and malformed histories
+are reported explicitly. Token lengths are never truncated to the model context
+limit; over-limit counts are reported instead of repeated tokenizer warnings.
+
+See [the detailed usage and metric definitions](docs/conversation_statistics.md)
+or run `python3 -m tools.analyze_conversations --help`.
+
 ## Standalone performance and profiling branch
 
 Prefix caching reads `configs/target.json` (`enable_prefix_caching: true`).
