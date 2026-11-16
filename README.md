@@ -47,6 +47,36 @@ python tools/longbench_length_stats.py /path/to/ais_bench.log \
 
 没有可用样本时显示 `N/A` 并返回非零状态，不生成虚假的准确率。无答案判定沿用 AISBench 提取器，不是语义拒答或截断检测；缺失/请求失败记录单独计入错误汇总。完整字段说明、分母、计分一致性检查及自定义字段用法见 [LongBench 长度统计使用说明](docs/longbench_length_stats.md)。
 
+## 提取 LongBench v2 子集用于测速
+
+从原始 `LongBench-v2/data.json`（JSON 数组，也支持 JSONL）抽样生成测速 JSONL，每行严格为：
+
+```json
+{"question": "完整 context + 问题 + A/B/C/D 选项", "answer": "none"}
+```
+
+在 AISBench 目录执行，随机抽取 50 条：
+
+```bash
+python ../new_oscar_ascend/tools/extract_longbench_speed.py \
+  ais_bench/datasets/LongBench-v2/data.json longbench_speed.jsonl \
+  --count 50 --seed 42
+```
+
+只选输入长度在 **[32768, 65536)** token 内的 20 条：
+
+```bash
+python ../new_oscar_ascend/tools/extract_longbench_speed.py \
+  ais_bench/datasets/LongBench-v2/data.json longbench_speed_32k_64k.jsonl \
+  --count 20 --seed 42 --min-tokens 32768 --max-tokens 65536
+```
+
+- `question` 使用 AISBench 风格的完整长上下文提示词，不仅是原数据集中的短问题；不会包含原答案标签。
+- `--count` 为必填的精确条数；按 `--seed` 无放回抽样，输出按原数据顺序排列。候选不足或数据字段不完整时明确报错，不写出不足条数的结果。
+- 长度筛选按完整 chat prompt 的 token 数，默认读取本工程 `configs/target.json` 的 `model` tokenizer，也可用 `--tokenizer /path/to/model` 覆盖。计数在 CPU 上重建，不启动模型、不下载权重；不会裁剪或填充 prompt。若原服务采用自定义 chat template，应核对模板一致性。
+- 不传长度边界时只需 Python 标准库，不加载 tokenizer。JSON 数组和 JSONL 均按记录流式读取；不修改原始数据，也不覆盖已存在的输出文件。
+- `answer="none"` 仅为测速格式占位，不适用于准确率评测。
+
 ## fe0 精度基准与历史复用实验
 
 用户最新candidate完整耗时约19分钟，8分钟目标尚未达到。本轮已实现q4/q1/C4共用的精确fast unpack候选（位平面布局和FP16 metadata批量转换），CANN编译与官方CPU-debug22/22通过；目标NPU精度/图/净收益仍须短probe。完整方案与边界见[fast unpack](docs/fast_unpack.md)。
