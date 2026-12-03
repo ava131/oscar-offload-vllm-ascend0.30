@@ -172,7 +172,7 @@ if __name__ == "__main__":
 def test_native_context_spawns_two_fresh_levels_after_parent_torch_pool_is_warm(tmp_path):
     script = tmp_path / "two_level_pool.py"
     script.write_text(textwrap.dedent(TWO_LEVEL_SCRIPT))
-    native = ROOT / "references/vllm/vllm/utils/system_utils.py"
+    native = ROOT / "references/vllm-v0.30.0/vllm/utils/system_utils.py"
     environment = calibrate_model_rotations.calibration_process_env()
     environment["OMP_NUM_THREADS"] = "2"
     environment["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"

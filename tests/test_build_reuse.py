@@ -93,7 +93,7 @@ def test_invalid_job_limit_fails_before_touching_build_state(compiler,jobs):
     assert compiler.commands==[]
 
 
-@pytest.mark.parametrize("change", ["source", "cann-version", "package-version", "compiler-flags"])
+@pytest.mark.parametrize("change", ["source", "cann-version", "cann-component", "package-version", "compiler-flags", "compiler-includes"])
 def test_changed_build_configuration_cleans_before_rebuild(compiler, monkeypatch, change):
     built = compiler.build()
     stale_object = compiler.build_dir / "old-partial-device-object.o"
@@ -102,8 +102,14 @@ def test_changed_build_configuration_cleans_before_rebuild(compiler, monkeypatch
         compiler.source.write_text("modified source\n")
     elif change == "cann-version":
         (compiler.cann / "version.info").write_text("new CANN test version\n")
+    elif change == "cann-component":
+        component = compiler.cann / "share/info/bisheng-compiler/version.info"
+        component.parent.mkdir(parents=True)
+        component.write_text("Version=9.2.1\n")
     elif change == "package-version":
         compiler.versions["torch_npu"] = "2.12.1"
+    elif change == "compiler-includes":
+        monkeypatch.setenv("CPLUS_INCLUDE_PATH", "/test/gcc13/include")
     else:
         monkeypatch.setenv("CXXFLAGS", "-DOSCAR_TEST_CHANGED=1")
     compiler.commands.clear()

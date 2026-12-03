@@ -31,13 +31,15 @@ class _DraftScope:
     dummy: bool
     accepted_end: object = None
     invalid_counts: object = None
+    native_corrects_lengths: bool = False
 
 
 _scope = ContextVar("oscar_native_draft_discard", default=None)
 
 
 @contextmanager
-def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=None):
+def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=None,
+                       native_corrects_lengths=False):
     """Keep each native proposal's mask/order within its synchronous call.
 
     The mask is the native fixed device buffer, not a cached derived mask.
@@ -71,7 +73,8 @@ def native_draft_scope(proposer, *, dummy=False, common=None, rejected_tokens=No
         qlen = starts[1:] - starts[:-1]
         invalid_counts = ((rejected < 0) | (rejected >= qlen) | (lens < qlen))
         accepted_end = lens.to(torch.int64) - rejected.to(torch.int64)
-    token = _scope.set(_DraftScope(proposer, mask, requests, dummy, accepted_end, invalid_counts))
+    token = _scope.set(_DraftScope(proposer, mask, requests, dummy, accepted_end,
+                                   invalid_counts, native_corrects_lengths))
     try:
         yield
     finally:
@@ -215,6 +218,11 @@ def later_draft_lengths_copy(common, slots, *, draft_index):
         # A corrupt live row remains live with impossible metadata. Frozen
         # prepare/guard reject it; it is never disguised as discarded padding.
         result[:scope.requests].masked_fill_(errors, 0)
+    # v0.30 subtracts rejected target tokens before incrementing the persistent
+    # later-draft length. Its wrap is authoritative. The logical slot and live
+    # error checks above still protect mRoPE and explicitly discarded rows.
+    if scope.native_corrects_lengths:
+        return result
     # Native NPUModelRunner._build_attention_metadata publishes the maximum
     # CPU optimistic sequence length (or the full model limit for capture).
     # It bounds the corrected first-pass device lengths. Its scalar survives

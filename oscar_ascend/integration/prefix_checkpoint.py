@@ -84,8 +84,12 @@ class PrefixCheckpointLeases:
         self.coordinator.block_pool.touch(blocks)
         self.blocks_by_request[request.request_id] = tuple(blocks)
 
+    def take(self, request_id: str) -> tuple:
+        """Transfer our references to the immediate or deferred native free."""
+        return self.blocks_by_request.pop(request_id, ())
+
     def release(self, request_id: str) -> None:
-        blocks = self.blocks_by_request.pop(request_id, ())
+        blocks = self.take(request_id)
         if blocks:
             self.coordinator.block_pool.free_blocks(blocks)
 
@@ -117,7 +121,8 @@ def policy_for_scheduler(scheduler) -> PrefixCheckpointPolicy | None:
         if isinstance(spec, OscarFullAttentionSpec):
             if spec.metadata_block_view or spec.block_size != spec.storage_block_size:
                 raise ValueError("prefix checkpoints require physical OSCAR cache specs")
-            full.append((spec.block_size, manager.use_eagle))
+            drop = manager.use_eagle and not getattr(coordinator, "skips_eagle_block_drop", False)
+            full.append((spec.block_size, drop))
         elif isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
             states.append(spec.block_size)
         else:
@@ -129,6 +134,8 @@ def policy_for_scheduler(scheduler) -> PrefixCheckpointPolicy | None:
     alignment = lcm(*states, *(b for b, _ in full))
     if scheduler.block_size != alignment or coordinator.lcm_block_size != alignment:
         raise ValueError("OSCAR scheduler and prefix lookup alignment disagree")
+    if getattr(coordinator, "enable_partial_hash_hits", False):
+        raise ValueError("OSCAR exact snapshots require prefix hits at joint physical page boundaries")
     return PrefixCheckpointPolicy(alignment, lcm(*states), tuple(sorted(set(full))))
 
 

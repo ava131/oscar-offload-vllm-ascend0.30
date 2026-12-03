@@ -20,6 +20,8 @@ _NATIVE_FALSE_FLAGS = (
     "enable_sp", "enable_sp_by_pass", "flashcomm2_enable", "shared_expert_dp_enabled",
     "lmhead_tp_enable", "embedding_tp_enable", "mlp_tp_enable", "oproj_tp_enable",
     "olora_tp_enable", "matmul_allreduce_enable", "o_shard_enable")
+_RELEASE_FALSE_FLAGS = ("enable_sp", "enable_sp_by_pass", "shared_expert_dp_enabled",
+                        "lmhead_tp_enable", "embedding_tp_enable", "mlp_tp_enable", "oproj_tp_enable")
 
 
 def should_compact_rows(tokens, requests, *, all_rows=False):
@@ -45,7 +47,15 @@ def _fail(message):
 def _native_facts():
     from vllm.distributed import get_dp_group, get_pp_group, get_tp_group
     from vllm_ascend import utils
-    flags = {name: getattr(utils, name)() for name in _NATIVE_FALSE_FLAGS}
+    if hasattr(utils, "enable_sp_by_pass"):
+        flags = {name: getattr(utils, name)() for name in _NATIVE_FALSE_FLAGS}
+    else:
+        # v0.30 groups dense FlashComm under enable_sp(), moves the compile
+        # pass switch to AscendConfig, and selects special linear communication
+        # on each instantiated projection (checked below).
+        from vllm_ascend.ascend_config import get_ascend_config
+        flags = {name: getattr(utils, name)() for name in _RELEASE_FALSE_FLAGS if name != "enable_sp_by_pass"}
+        flags["enable_sp_by_pass"] = get_ascend_config().enable_sp_by_pass
     return flags, (get_dp_group().world_size, get_pp_group().world_size, get_tp_group().world_size)
 
 
@@ -60,11 +70,12 @@ def _validate_model(model, context, flags, groups):
     tp = getattr(parallel, "tensor_parallel_size", None)
     if type(tp) is not int or tp <= 0 or groups != (1, 1, tp):
         _fail("native DP/PP/TP groups differ from the model configuration")
-    if set(flags) != set(_NATIVE_FALSE_FLAGS) or any(value is not False for value in flags.values()):
+    release = flags.keys() == set(_RELEASE_FALSE_FLAGS)
+    if (not release and flags.keys() != set(_NATIVE_FALSE_FLAGS)) or any(value is not False for value in flags.values()):
         _fail("SP, flashcomm, shared-expert DP and special TP paths are outside this experiment")
-    if (getattr(context, "flash_comm_v1_enabled", None) is not False or
-            getattr(context, "flashcomm_v2_enabled", None) is not False or
-            getattr(context, "pad_size", None) != 0):
+    if not release and (getattr(context, "flash_comm_v1_enabled", None) is not False or
+                        getattr(context, "flashcomm_v2_enabled", None) is not False or
+                        getattr(context, "pad_size", None) != 0):
         _fail("native forward context has communication padding or flashcomm")
     if getattr(config, "lora_config", None) is not None:
         _fail("LoRA mappings have not been audited for compact inputs")
@@ -81,9 +92,15 @@ def _validate_model(model, context, flags, groups):
     if type(getattr(context, "skip_compiled", None)) is not bool:
         _fail("forward context lacks the supported skip_compiled flag")
     layer = predictor.layers[0]
+    if release and getattr(layer, "use_attn_reduce_scatter_for_moe", None) is not False:
+        _fail("compact inputs require the dense decoder's ordinary TP path")
     attention = layer.self_attn.attn
+    # v0.30 removed calculate_kv_scales. Its forward only quantizes Q when
+    # query_quant is installed. Verify the actual layer cache dtype as well.
+    scales_safe = (getattr(attention, "kv_cache_dtype", None) in ("auto", "bfloat16")
+                   if release else getattr(attention, "calculate_kv_scales", None) is False)
     if (type(attention.impl).__name__ != "OscarAttentionImpl" or
-            getattr(attention, "calculate_kv_scales", None) is not False or
+            not scales_safe or
             getattr(attention, "query_quant", None) is not None):
         _fail("requires OSCAR BF16 FULL attention without token-batch scale calibration")
     for linear in (predictor.fc, layer.self_attn.qkv_proj, layer.self_attn.o_proj,

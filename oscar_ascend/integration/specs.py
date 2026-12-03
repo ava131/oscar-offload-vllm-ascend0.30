@@ -64,6 +64,12 @@ class OscarFullAttentionSpec(FullAttentionSpec):
         return self.layout.payload_bytes
 
     @property
+    def state_content_size_bytes(self) -> int:
+        # Used by the v0.30 descriptor stride planner for each stored head.
+        return SlotLayout(self.head_size, self.head_size_v, self.num_kv_heads,
+                          self.metadata_bytes).slot_bytes
+
+    @property
     def page_size_bytes(self) -> int:
         return self.layout.page_size_bytes
 
@@ -132,6 +138,10 @@ def transform_native_specs(native_specs: dict, *, request_windows: bool = False,
         if type(spec) is not FullAttentionSpec:
             converted[name] = spec
             continue
+        if (getattr(spec, "non_causal", False) or getattr(spec, "tokens_per_state", 1) != 1
+                or getattr(spec, "num_head_slots", None) not in (None, spec.num_kv_heads)
+                or getattr(spec, "state_content_bytes", None) is not None):
+            raise ValueError("OSCAR requires a dense causal native FULL spec")
         layout = HybridPageLayout(SlotLayout(spec.head_size, spec.head_size_v, spec.num_kv_heads, metadata_bytes),
                                   conv, ssm, mamba_block, native_page_size_bytes=native_page,
                                   native_mamba_cache_mode=mamba_mode)

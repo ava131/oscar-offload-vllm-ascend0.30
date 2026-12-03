@@ -110,7 +110,10 @@ def build(log_dir: Path, timeout: float, soc: str | None = None, *, jobs: int | 
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
     build_dir = ROOT / "build/ascendc"
     versions = {}
-    for path in (cann / "version.cfg", cann / "version.info", cann / "compiler/version.info"):
+    # Current CANN releases publish individual package versions here. The
+    # legacy root files can all be absent after an in-place toolkit upgrade.
+    for path in (cann / "version.cfg", cann / "version.info", cann / "compiler/version.info",
+                 *sorted((cann / "share/info").glob("*/version.info"))):
         if path.is_file():
             versions[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
     for directory in (cann / "bin", cann / "compiler/ccec_compiler/bin", cann / "compiler/bin"):
@@ -122,7 +125,8 @@ def build(log_dir: Path, timeout: float, soc: str | None = None, *, jobs: int | 
     package_versions = {name: importlib.metadata.version(name) for name in ("torch", "torch_npu", "pybind11")}
     signature_data = {"source": file_fingerprint(ROOT / "csrc"), "cann": str(cann), "cann_versions": versions, "soc": soc,
                       "package_versions": package_versions,
-                      "python": sys.executable, "torch_npu": str(npu_path), "flags": {k: env.get(k) for k in ("CXX", "CC", "CXXFLAGS")}}
+                      "python": sys.executable, "torch_npu": str(npu_path),
+                      "flags": {k: env.get(k) for k in ("CXX", "CC", "CXXFLAGS", "CPATH", "CPLUS_INCLUDE_PATH")}}
     signature = hashlib.sha256(json.dumps(signature_data, sort_keys=True).encode()).hexdigest()
     state = build_dir / "oscar_build_signature.json"
     previous = reusable_build(build_dir, signature)

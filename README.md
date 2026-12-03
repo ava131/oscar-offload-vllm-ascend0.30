@@ -4,6 +4,51 @@
 
 已实现 FULL 层 INT2 缓存、真正的 Cube/Vector attention、融合旋转/裁剪/写入、精确窗口、MTP 位置修正、固定图缓冲、外部插件及一键安装/探针/服务流程。GDN 使用原生状态和 reshape。新增代码不覆盖原生 vLLM/Ascend 源文件。
 
+## vllm-v0.30-release 与 perf 分支的差异
+
+本分支从 `codex/oscar-perf-profile@79c5461e` 移植，目标为 **Ascend 910B4，TP4**。vLLM 和 vLLM-Ascend 均固定到 **v0.30.0 正式标签**，提交分别为 `ced6857afa0e`、`c09d3e20b9c4`。Ascend 的 910B Dockerfile 也指定 vLLM v0.30.0。上游镜像使用 Python 3.12、CANN 9.2.1，Ascend 依赖清单指定 Torch 2.10.0、torch-npu 2.10.0.post7、triton-ascend 3.6.0.post2。项目编译目标取 `configs/target.json` 中的 **`ascend910b4`**。两个只读源码子模块可用 `git submodule update --init --depth 1` 取到 `references/`。部署使用当前 Python 环境中已安装的发行版。[完整提交及参考目录](docs/reference_manifest.md)
+
+| 环节 | perf 分支 | v0.30.0 分支 |
+|---|---|---|
+| 启动与调度 | 原生 V1 runner、TP4、16,384 token 预算、PC 默认开启、target `FULL_DECODE_ONLY`、MTP3 draft eager | 固定 candidate 命令及阶段顺序相同。显式插件列表同时加载发行版的 `ascend_model` 模型注册。默认卡 0–3、端口 8989；`--rear-cards` 使用 4–7、7878。|
+| KV 分配 | `shared_by` 将多个层名绑定到同一缓冲 | 按发行版描述符的 `layers/offset/layer_stride/block_stride` 创建单个 backing 上的层视图；相同区间复用同一视图。原生 reshape 接收每组的 kernel block size，GDN 保留连续 conv/SSM 视图。|
+| 页预算与位置 | Ascend 的 Qwen 混合页补齐规则为 OSCAR 的 BF16 精确窗口提供空间 | 在 release 的混合页对齐入口按实际模型 shape/dtype 恢复该预算，向规划器发布 INT2 的真实字节数。原生 block table 仍将 FULL 物理页展开为 128-token 块。仅在原生要求 copy-on-write 时，一并复制精确窗口和位置标签。|
+| 前缀缓存 | 联合 FULL/GDN 边界保留最后可读 prompt checkpoint，立即释放路径归还额外页引用 | 按 Ascend standalone 的 EAGLE 查找规则决定可读边界。在 scheduler 构造时绑定 Ascend 最终安装的方法，每个 chunk 交由原生 splitter 最终裁剪。延迟释放时将引用放进同一原生 fence 队列。精确窗口要求命中物理页边界。|
+| GDN、MTP 与采样 | 外部插件修正短 prefill 误判、later-draft 拒绝长度及旧采样器的边界读取 | 发行版处理真实 prefill 与 decode 图分类、拒绝长度更新及采样边界。插件保留逻辑槽位还原、明确 discard 行的遮罩、固定图缓冲，按 release proposer 的参数传递元数据，避免重复扣减拒绝 token。|
+| MTP 紧凑执行 | 只对满足条件的 eager later draft 去除 padding 行，保留真实请求及原有 CV 分段 | 读取 v0.30 的 AscendConfig、TP 通信配置及实际投影层，沿用相同的行选择与张量切片；保留首步、图捕获和 dummy 路径。|
+| Ascend C 与数值 | q1/q4 decode，C4 resident、C16 pipeline，cluster mask 15；INT2 读写、BF16 QK/PV、FP32 softmax/LSE、合并后一次逆旋转 | 同一套核源码、生成器、算子 schema 和调度策略。候选继续选择 `attention_cv_official_resident_cluster4_out`、`attention_cv_official_pipeline_cluster16_out`、`merge_lse_bf16_out`。校准继续使用 per-head center recipe 3、K=.96/V=.92 与 FP32 metadata；定时器沿用 perf 实现。|
+| 编译复用 | 依赖源码、工具链和运行时版本生成缓存签名 | 主机构建签名增加模块化 CANN 版本文件与编译器 include 环境；图缓存另计 Transformers 和 Ascend Triton 版本。|
+
+### 物理页与精确窗口
+
+下表使用与 perf 对照的 **D256、每 rank 一个 KV head、BF16 GDN、MTP3** 测试几何。conv shape 为 `(6,2560)`，SSM shape 为 `(12,128,128)`。实际预算由加载后的状态 shape 推导。
+
+| 每层的物理量 | perf | v0.30.0 candidate |
+|---|---:|---:|
+| 单页字节预算 | 817,152 | 817,152 |
+| conv / SSM / padding（字节） | 30,720 / 393,216 / 393,216 | 30,720 / 393,216 / 393,216 |
+| FULL INT2，每 token/head | 144 B | 144 B |
+| align 模式，GDN checkpoint / FULL 物理页 | 768 / 2,304 token | 768 / 2,304 token |
+| none 模式，FULL 物理页 | 2,688 token | 2,688 token |
+| 精确 K、V 和 int64 位置标签 | 323 行，共 333,336 B | 323 行，共 333,336 B |
+
+同一层区域内，`N` 为池的物理页数。下图每一段先容纳全部 `N` 页，再进入下一段；层视图在 backing 中可以有非零起始偏移。
+
+```text
+层区域起点                  + N × conv_bytes           + N × ssm_bytes
+│ N 个 conv 段              │ N 个 SSM 段               │ N 个 padding 段             │
+│ GDN conv                  │ GDN SSM 或 FULL INT2      │ FULL 的 BF16 K、V 和位置标签 │
+```
+
+原生池分配互斥的活跃物理页 ID。align 模式下每个 FULL 物理页映射到 18 个 128-token 块，none 模式下映射到 21 个。单页精确窗口包含 64 个 sink 位置和 259 个 ring 位置（256 recent + 3 个推测位置）。窗口随物理页共享、复制和回收。
+
+### 验证范围
+
+- 主机测试使用 conda 环境 `llm_deploy`，其中预装 vLLM 0.28.0、Torch 2.14.0。缓存、调度、MTP、构建复用及候选路由专项回归通过 166 项；BF16 参考计算、旋转、反量化和分派回归通过 140 项。移植测试直接执行上述两个 v0.30.0 标签的规划器、状态 reshape、block table、调度器、GDN 和 proposer 相关函数。从已初始化子模块的工作区运行核心移植测试可用 `TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q tests/test_release_cache_bridge.py tests/test_release_prefix_checkpoint.py tests/test_v030_runtime_hooks.py tests/test_compact_later_mtp.py::test_release_candidate_compacts_v030_predictor_through_native_decorator`。
+- 独立 conda 环境使用 Python 3.12、Torch 2.10.0+cpu 和 torch-npu 2.10.0.post7。v0.30.0 专项测试通过 63 项；实际参数解析器接受完整 candidate 命令，实际 KV spec 注册表接受 OSCAR FULL spec。已用本机 CANN **9.3.0** 和 GCC 13 针对 `ascend910b4` 编译、链接生产 AIC/AIV 核库及 Python 扩展，核对构建清单的 68 项能力并验证二次构建复用。仅有驱动桩的主机在核库加载时中止，算子装载及调用仍待 910B4 验证。上游镜像使用 CANN 9.2.1。
+- `llm_deploy` 全量 pytest 结果为 3,163 项通过、158 项失败、141 项跳过、8 项 setup 错误。逐项对比 `79c5461e` 在同一环境下的全量结果，158 个失败用例和 8 个 setup 错误在 perf 基线中也出现。部分历史用例断言 PC 默认关闭，与 perf 的目标配置冲突；8 个 setup 错误均缺少历史日志 `reports/target_64k_120_20261009.txt`。
+- 910B4 真机服务、图回放、端到端精度及速度待现场证据。质量口径为 PC 开启的 127 条样本，两侧各 10 轮取 top-3 均值，accuracy/easy/hard/short 差距分别小于 1 个百分点。速度分别看 32K 和 64K、各 300 请求 × 512 输出；移植前后用 perf 作对照，原历史性能目标另以同参 native 作对照。此前用户确认的速度记录对应 `614c739`。
+
 ## LongBench v2 离线统计：按输入长度分析准确率与无答案回复
 
 使用已完成的 AISBench 日志和对应 `outputs/` 结果，无需重跑 benchmark、启动模型或连接 NPU。脚本从日志自动查找各轮保存的结果，默认按 **4096 token** 分桶，并使用最多 **8 个工作线程**并行分析。

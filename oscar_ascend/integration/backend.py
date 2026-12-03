@@ -47,6 +47,11 @@ class OscarAttentionBackend(AttentionBackend):
     def get_supported_kernel_block_sizes():
         return [128]
 
+    @classmethod
+    def supported_kv_cache_layouts(cls):
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
 
 class OscarMetadataBuilder(AttentionMetadataBuilder):
     # The intended graph contract is uniform decode (q_len = 1 + MTP).

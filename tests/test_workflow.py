@@ -178,7 +178,7 @@ def test_device_selection_does_not_inherit_somebody_elses_devices():
         target_env({"devices": None}, {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3"})
     selected = target_env({"devices": [4, 5, 6, 7]}, {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3", "VLLM_PLUGINS": "ascend"})
     assert selected["ASCEND_RT_VISIBLE_DEVICES"] == "4,5,6,7"
-    assert selected["VLLM_PLUGINS"] == "ascend,oscar_ascend"
+    assert selected["VLLM_PLUGINS"] == "ascend,ascend_model,oscar_ascend"
 
 
 def test_model_geometry_reads_real_config(tmp_path):

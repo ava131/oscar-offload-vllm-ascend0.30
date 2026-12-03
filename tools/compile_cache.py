@@ -23,7 +23,7 @@ SCHEMA = "oscar-compile-v1"
 # tools/service_probe.py: _positive_time, resource release; tools/deploy.py phases.
 OBSERVATION_FIELDS = frozenset({"phase_timeout_seconds", "shutdown_timeout_seconds",
     "service_startup_timeout_seconds", "resource_release_tolerance_bytes"})
-VERSIONS = ("torch", "torch-npu", "vllm", "vllm-ascend")
+VERSIONS = ("torch", "torch-npu", "vllm", "vllm-ascend", "triton-ascend", "transformers")
 
 
 def _digest(data: bytes) -> str:

@@ -22,6 +22,62 @@ FLAGS={name:False for name in ("enable_sp","enable_sp_by_pass","flashcomm2_enabl
     "lmhead_tp_enable","embedding_tp_enable","mlp_tp_enable","oproj_tp_enable","olora_tp_enable","matmul_allreduce_enable","o_shard_enable")}
 
 
+def test_release_candidate_compacts_v030_predictor_through_native_decorator(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    model, ctx, inputs, call, seen = _case(monkeypatch, release=True)
+    for attr in ("flash_comm_v1_enabled", "flashcomm_v2_enabled", "pad_size"):
+        delattr(ctx, attr)
+    layer = model.model.layers[0]
+    layer.use_attn_reduce_scatter_for_moe = False
+    del layer.self_attn.attn.calculate_kv_scales
+    layer.self_attn.attn.kv_cache_dtype = "auto"
+    ascend_config = SimpleNamespace(
+        enable_sp_by_pass=False, enable_shared_expert_dp=False,
+        finegrained_tp_config=SimpleNamespace(lmhead_tensor_parallel_size=0,
+            embedding_tensor_parallel_size=0, mlp_tensor_parallel_size=0, oproj_tensor_parallel_size=0))
+    cfg = model.vllm_config
+    cfg.parallel_config.use_sequence_parallel_moe = False
+    modules = {
+        "vllm.distributed": {"get_tp_group": lambda: SimpleNamespace(world_size=4),
+                             "get_dp_group": lambda: SimpleNamespace(world_size=1),
+                             "get_pp_group": lambda: SimpleNamespace(world_size=1, is_last_rank=True)},
+        "vllm.config": {"get_current_vllm_config": lambda: cfg},
+        "vllm_ascend.ascend_config": {"get_ascend_config": lambda: ascend_config},
+        "vllm.forward_context": {"is_forward_context_available": lambda: True,
+                                 "get_forward_context": lambda: ctx},
+    }
+    for name, members in modules.items():
+        module = ModuleType(name)
+        vars(module).update(members)
+        monkeypatch.setitem(sys.modules, name, module)
+    ref = "references/vllm-ascend-v0.30.0/vllm_ascend/"
+    utils = definitions(ref + "utils.py", "vllm_ascend.utils",
+        {"enable_sp", "lmhead_tp_enable", "embedding_tp_enable", "mlp_tp_enable",
+         "oproj_tp_enable", "shared_expert_dp_enabled"},
+        {"get_ascend_config": lambda: ascend_config, "enable_dense_sp": lambda config: False}, monkeypatch)
+    package = ModuleType("vllm_ascend")
+    package.utils = utils
+    monkeypatch.setitem(sys.modules, "vllm_ascend", package)
+    native_outer = definitions("references/vllm-v0.30.0/vllm/model_executor/models/qwen3_5_mtp.py",
+                               "release_compact_outer", set(), {}, monkeypatch,
+                               methods=[("Qwen3_5MTP", "forward")])
+    type(model).forward = native_outer.forward
+    provider = SimpleNamespace(config={"experimental_compact_all_later_mtp": True})
+    ctx.skip_compiled = True
+    expected = call(model, **inputs)[:2]
+    ctx.skip_compiled = False
+    original = dict(vars(ctx))
+    result = compact.compact_later_mtp_call(call, model, (), inputs, provider)
+    assert torch.equal(result, expected)
+    assert seen[-1][0] == 2 and seen[-1][3] == 1024 and seen[-1][4] is True
+    assert vars(ctx) == original
+    layer.use_attn_reduce_scatter_for_moe = True
+    with pytest.raises(OscarReadinessError, match="ordinary TP path"):
+        compact.compact_later_mtp_call(call, model, (), inputs, provider)
+
+
 def _function(path, name, namespace):
     tree=ast.parse((ROOT/path).read_text())
     function=next(node for node in ast.walk(tree) if isinstance(node,ast.FunctionDef) and node.name==name)
@@ -31,7 +87,7 @@ def _function(path, name, namespace):
     return namespace[name]
 
 
-def _case(monkeypatch, *, mrope=True, negative_live=False):
+def _case(monkeypatch, *, mrope=True, negative_live=False, release=False):
     # Native q4 + fresh1020 first pass: two later requests in N1024 buffers.
     n,b,h=1024,2,4
     cfg=SimpleNamespace(speculative_config=SimpleNamespace(method="mtp",enforce_eager=True,
@@ -47,8 +103,9 @@ def _case(monkeypatch, *, mrope=True, negative_live=False):
         capturing=False,flash_comm_v1_enabled=False,flashcomm_v2_enabled=False,pad_size=0)
     namespace={"torch":torch,"get_pp_group":lambda:SimpleNamespace(is_last_rank=True),
         "is_forward_context_available":lambda:True,"get_forward_context":lambda:context}
-    public_call=_function("references/vllm/vllm/compilation/decorators.py","__call__",namespace.copy())
-    native_forward=_function("references/vllm-ascend/vllm_ascend/patch/worker/patch_qwen3_5.py",
+    version = "-v0.30.0" if release else ""
+    public_call=_function(f"references/vllm{version}/vllm/compilation/decorators.py","__call__",namespace.copy())
+    native_forward=_function(f"references/vllm-ascend{version}/vllm_ascend/patch/worker/patch_qwen3_5.py",
         "qwen3_5_mtp_forward",namespace.copy())
     seen=[]
     class Norm:

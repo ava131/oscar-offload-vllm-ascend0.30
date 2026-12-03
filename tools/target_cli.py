@@ -99,7 +99,10 @@ def target_env(config: dict, base: dict[str, str] | None = None) -> dict[str, st
     plugins = [p.strip() for p in env.get("VLLM_PLUGINS", "").split(",") if p.strip()]
     # With no allowlist vLLM loads every registered plugin. Do not accidentally exclude Ascend.
     if plugins:
-        for required in ("ascend", "oscar_ascend"):
+        # v0.30 registers the native Qwen3_5ForConditionalGeneration
+        # implementation in a separate general plugin. Calibration and
+        # serving must use the same model registration with an allowlist.
+        for required in ("ascend", "ascend_model", "oscar_ascend"):
             if required not in plugins:
                 plugins.append(required)
         env["VLLM_PLUGINS"] = ",".join(plugins)

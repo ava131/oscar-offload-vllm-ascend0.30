@@ -2,11 +2,11 @@
 
 ## vllm-v0.30-release 分支的上游源码
 
-两个只读参考目录均取自官方仓库的 `v0.30.0` 正式标签。`references/` 由父仓库忽略，在新工作区可从项目根目录复现：
+本分支用 Git 子模块固定两个官方仓库的 `v0.30.0` 正式标签。新工作区切换到本分支后，从项目根目录取回这两个只读参考目录：
 
 ```sh
-git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm.git references/vllm-v0.30.0
-git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm-ascend.git references/vllm-ascend-v0.30.0
+git submodule update --init --depth 1 -- references/vllm-v0.30.0 references/vllm-ascend-v0.30.0
+git submodule status
 ```
 
 | 参考 | 标签对应的提交 |

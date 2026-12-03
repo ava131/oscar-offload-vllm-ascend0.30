@@ -19,7 +19,7 @@ def test_rejected_inner_cache_reenters_actual_native_load_and_keeps_aot_adapter(
             x.add_(1)
             return (x + alias + z,)
 
-    source = Path(__file__).resolve().parents[1] / 'references/vllm-ascend/vllm_ascend/compilation/compiler_interface.py'
+    source = Path(__file__).resolve().parents[1] / 'references/vllm-ascend-v0.30.0/vllm_ascend/compilation/compiler_interface.py'
     cls = next(node for node in ast.parse(source.read_text()).body
                if isinstance(node, ast.ClassDef) and node.name == 'AscendCompiler')
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == 'load')

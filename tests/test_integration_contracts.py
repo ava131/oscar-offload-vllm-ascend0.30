@@ -79,7 +79,7 @@ class TargetContracts(unittest.TestCase):
     def test_existing_plugin_allowlist_cannot_exclude_ascend(self):
         result = target_cli.target_env({"devices": [4, 5, 6, 7]}, {"VLLM_PLUGINS": "other_plugin"})
         self.assertEqual(set(result["VLLM_PLUGINS"].split(",")),
-                         {"ascend", "oscar_ascend", "other_plugin"})
+                         {"ascend", "ascend_model", "oscar_ascend", "other_plugin"})
 
     def test_configuration_failure_writes_deployment_status(self):
         config = json.loads((ROOT / "configs/target.json").read_text())

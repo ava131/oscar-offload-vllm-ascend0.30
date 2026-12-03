@@ -1,0 +1,6 @@
+[submodule "references/vllm-v0.30.0"]
+	path = references/vllm-v0.30.0
+	url = https://github.com/vllm-project/vllm.git
+[submodule "references/vllm-ascend-v0.30.0"]
+	path = references/vllm-ascend-v0.30.0
+	url = https://github.com/vllm-project/vllm-ascend.git

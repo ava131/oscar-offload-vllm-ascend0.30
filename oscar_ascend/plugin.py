@@ -105,6 +105,8 @@ def _patch_platform(module: ModuleType) -> None:
 
     def register_specs(original):
         def wrapped(platform_cls, vllm_config):
+            if getattr(vllm_config, "use_v2_model_runner", False):
+                raise OscarHookConflictError("OSCAR's cache allocator requires the Ascend V1 model runner")
             original(platform_cls, vllm_config)
             from .integration.specs import register_oscar_spec
             register_oscar_spec()
@@ -112,11 +114,19 @@ def _patch_platform(module: ModuleType) -> None:
 
     _patch(cls, "get_attn_backend_cls", route)
     _patch(cls, "register_custom_kv_cache_specs", register_specs)
+    if hasattr(cls, "_align_hybrid_block_size"):
+        def align(original):
+            def wrapped(platform_cls, vllm_config, backend_cls):
+                from .integration.cache_release import align_hybrid_cache
+                return align_hybrid_cache(platform_cls, vllm_config, backend_cls, original)
+            return wrapped
+        _patch(cls, "_align_hybrid_block_size", align)
     _clear_loaded_selector_cache()
 
 
 def _patch_runner(module: ModuleType) -> None:
     cls = module.NPUModelRunner
+    release_runner = "kernel_block_sizes" in inspect.signature(cls._reshape_kv_cache_tensors).parameters
 
     def specs(original):
         def wrapped(runner):
@@ -127,16 +137,23 @@ def _patch_runner(module: ModuleType) -> None:
     def allocate(original):
         def wrapped(runner, kv_cache_config):
             provider = require_runtime()
+            if release_runner:
+                from .integration.cache_release import allocate_release_cache
+                return allocate_release_cache(runner, kv_cache_config)
             return provider.allocate_kv_cache_tensors(
                 runner, kv_cache_config, lambda config: original(runner, config))
         return wrapped
 
     def reshape(original):
-        def wrapped(runner, kv_cache_config, kv_cache_raw_tensors):
+        def wrapped(runner, kv_cache_config, kv_cache_raw_tensors, *args, **kwargs):
             provider = require_runtime()
+            def native_reshape(config, raw):
+                if release_runner:
+                    from .integration.cache_release import reshape_release_states
+                    return reshape_release_states(runner, original, config, raw, *args, **kwargs)
+                return original(runner, config, raw, *args, **kwargs)
             return provider.reshape_kv_cache_tensors(
-                runner, kv_cache_config, kv_cache_raw_tensors,
-                lambda config, raw: original(runner, config, raw))
+                runner, kv_cache_config, kv_cache_raw_tensors, native_reshape)
         return wrapped
 
     def dummy_run(original):
@@ -178,7 +195,9 @@ def _patch_runner(module: ModuleType) -> None:
             return original(*bound.args, **bound.kwargs)
         return wrapped
 
-    if hasattr(cls, "_determine_batch_execution_and_padding"):
+    # The v0.30 runner checks the real hybrid prompt boundary itself before
+    # graph dispatch. Leave that path native, including dummy/capture selection.
+    if not release_runner and hasattr(cls, "_determine_batch_execution_and_padding"):
         _patch(cls, "_determine_batch_execution_and_padding", classified_dispatch)
 
     # Validate target identity before Attention constructors select rotations;
@@ -214,12 +233,15 @@ def _patch_runner(module: ModuleType) -> None:
 
     def updated(original):
         def wrapped(runner, scheduler_output):
+            provider = require_runtime()
+            if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
+                from .integration.cache_release import prepare_cache_block_copies
+                scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
             if os.environ.get("OSCAR_TIMER_CONTROL"):
                 with _observer_timer().phase("host_update_states"):
                     result = original(runner, scheduler_output)
             else:
                 result = original(runner, scheduler_output)
-            provider = require_runtime()
             if getattr(provider, "request_windows_enabled", False):
                 provider.publish_request_window_map(runner, scheduler_output)
             return result  # native deferred MTP corrections must survive
@@ -254,8 +276,8 @@ def _patch_request_window_scheduler(module):
         return
 
     def preempt(original):
-        def wrapped(scheduler, request, timestamp):
-            result = original(scheduler, request, timestamp)
+        def wrapped(scheduler, request, timestamp, *args, **kwargs):
+            result = original(scheduler, request, timestamp, *args, **kwargs)
             from .request_windows import note_preemption
             note_preemption(scheduler, request.request_id)
             return result
@@ -279,11 +301,18 @@ def request_window_scheduler_hooks_present(scheduler_cls):
     return {"_preempt_request", "schedule"} <= names
 
 
-def _patch_prefix_checkpoint_scheduler(module):
-    """Bind physical group boundaries while retaining the native scheduler."""
+def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
+    """Ascend installs its v0.30 scheduler overrides after the vLLM import."""
     def initialized(original):
         def wrapped(scheduler, *args, **kwargs):
+            if defer_release_hooks:
+                with _atomic_hook_install():
+                    if prefix:
+                        _patch_prefix_checkpoint_split(module)
+                    _install_stats_scheduler(module)
             result = original(scheduler, *args, **kwargs)
+            if not prefix:
+                return result
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -296,28 +325,40 @@ def _patch_prefix_checkpoint_scheduler(module):
                 print("[oscar] PREFIX_CHECKPOINT_FIX "
                       f"joint_tokens={policy.alignment_tokens} "
                       f"gdn_tokens={policy.state_block_tokens} "
-                      "terminal=last_token_and_full_drop low_budget=native_state_blocks "
+                      "terminal=native_full_lookup low_budget=native_state_blocks "
                       "retention=active_prompt_checkpoint_v1",
                       flush=True)
             return result
         return wrapped
 
+    _patch(module.Scheduler, "__init__", initialized)
+
+
+def _patch_prefix_checkpoint_split(module):
     def aligned(original):
         def wrapped(scheduler, request, num_new_tokens,
                     num_new_local_computed_tokens=0, num_external_computed_tokens=0):
             if scheduler._oscar_prefix_checkpoint_policy is not None:
                 from .integration.prefix_checkpoint import split_prefix_checkpoint
-                planned = split_prefix_checkpoint(scheduler, request, num_new_tokens,
-                                                  num_new_local_computed_tokens,
-                                                  num_external_computed_tokens)
-                if planned is not None:
-                    return planned
+                transfer = getattr(getattr(scheduler, "vllm_config", None), "kv_transfer_config", None)
+                if transfer is None or not transfer.is_kv_consumer:
+                    planned = split_prefix_checkpoint(scheduler, request, num_new_tokens,
+                                                      num_new_local_computed_tokens,
+                                                      num_external_computed_tokens)
+                    if planned is not None:
+                        num_new_tokens = planned
+            # The release splitter must still enforce its own shared-prefix,
+            # partial-tail and state boundaries inside our proposed chunk.
             return original(scheduler, request, num_new_tokens,
                             num_new_local_computed_tokens, num_external_computed_tokens)
         return wrapped
 
-    _patch(module.Scheduler, "__init__", initialized)
     _patch(module.Scheduler, "_mamba_block_aligned_split", aligned)
+
+
+def _patch_prefix_checkpoint_scheduler(module):
+    _patch_scheduler_constructor(module, prefix=True, defer_release_hooks=False)
+    _patch_prefix_checkpoint_split(module)
 
 
 def _patch_prefix_checkpoint_coordinator(cls):
@@ -336,7 +377,6 @@ def _patch_prefix_checkpoint_coordinator(cls):
             result = original(coordinator, request_id)
             leases = getattr(coordinator, "_oscar_prefix_checkpoint_leases", None)
             if leases is not None:
-                # All native completion/abort/preemption paths converge here.
                 # Rejoin native LRU after the corresponding FULL pages. A state
                 # still in the request table has already lost its native owner.
                 leases.release(request_id)
@@ -345,15 +385,38 @@ def _patch_prefix_checkpoint_coordinator(cls):
 
     _patch(cls, "cache_blocks", cached)
     _patch(cls, "free", freed)
+    if hasattr(cls, "pop_blocks_for_free"):
+        def deferred(original):
+            def wrapped(coordinator, request_id):
+                blocks = original(coordinator, request_id)
+                leases = getattr(coordinator, "_oscar_prefix_checkpoint_leases", None)
+                if leases is not None:
+                    held = leases.take(request_id)
+                    if held:
+                        # The scheduler releases in reverse order after its fence.
+                        blocks[:0] = reversed(held)
+                return blocks
+            return wrapped
+        _patch(cls, "pop_blocks_for_free", deferred)
 
 
 def _patch_scheduler(module):
-    _patch_prefix_checkpoint_scheduler(module)
     _patch_request_window_scheduler(module)
-    _patch_stats_scheduler(module)
+    if hasattr(module.Scheduler, "_drain_deferred_frees"):
+        _patch_scheduler_constructor(module, prefix=True, defer_release_hooks=True)
+    else:
+        _patch_prefix_checkpoint_scheduler(module)
+        _patch_stats_scheduler(module)
 
 
 def _patch_stats_scheduler(module):
+    if hasattr(getattr(module, "Scheduler", None), "_drain_deferred_frees"):
+        _patch_scheduler_constructor(module, prefix=False, defer_release_hooks=True)
+    else:
+        _install_stats_scheduler(module)
+
+
+def _install_stats_scheduler(module):
     from .integration.serving_stats import install
     install(module, _patch)
 
@@ -530,6 +593,10 @@ def _patch_mtp_forward(module: ModuleType) -> None:
 
 def _patch_gdn_prefill_classification(module: ModuleType) -> None:
     """#163/#174: preserve prompt state in none/align; GDN kernels stay native."""
+    if not hasattr(module.AscendGDNAttentionMetadataBuilder, "_fold_spec_sized_prefill_chunks_into_spec"):
+        # v0.30 removed the fold. Its GDN builder already sorts boolean masks
+        # stably in float32 and uses actual draft membership for spec rows.
+        return
     def boolean_sort(original):
         def wrapped(tensor):
             import torch
@@ -563,15 +630,21 @@ def _patch_mtp_proposer(module: ModuleType) -> None:
 
     def scoped(dummy):
         def decorate(original):
+            parameters = tuple(inspect.signature(original).parameters)[1:]  # exclude self
+            common_index = parameters.index("common_attn_metadata") if "common_attn_metadata" in parameters else None
+            rejected_index = parameters.index("num_rejected_tokens_gpu") if "num_rejected_tokens_gpu" in parameters else None
+            native_corrects_lengths = "num_speculative_tokens" in parameters
+
             def wrapped(proposer, *args, **kwargs):
                 if proposer.method != "mtp":
                     return original(proposer, *args, **kwargs)
                 from .integration.draft_discard import native_draft_scope
                 common = None if dummy else kwargs.get(
-                    "common_attn_metadata", args[5] if len(args) > 5 else None)
+                    "common_attn_metadata", args[common_index] if common_index is not None and common_index < len(args) else None)
                 rejected = None if dummy else kwargs.get(
-                    "num_rejected_tokens_gpu", args[15] if len(args) > 15 else None)
-                with native_draft_scope(proposer, dummy=dummy, common=common, rejected_tokens=rejected):
+                    "num_rejected_tokens_gpu", args[rejected_index] if rejected_index is not None and rejected_index < len(args) else None)
+                with native_draft_scope(proposer, dummy=dummy, common=common, rejected_tokens=rejected,
+                                        native_corrects_lengths=native_corrects_lengths):
                     return original(proposer, *args, **kwargs)
             return wrapped
         return decorate
@@ -631,6 +704,12 @@ def _patch_native_greedy_sampling(module: ModuleType) -> None:
     if module.__name__ == "vllm_ascend.sample.rejection_sampler" and getattr(module, "HAS_TRITON", None) is False:
         # The native PyTorch writer does not execute either unsafe Triton load.
         # Respect that native capability choice; no numerical failure fallback.
+        return
+    native_greedy = getattr(module, "rejection_greedy_sample_with_triton", None)
+    if native_greedy is not None and "synthetic_mode" in inspect.signature(native_greedy).parameters:
+        # The v0.30 writer masks the first cumulative read with offset > 0,
+        # zeroes inactive row counts, and supports synthetic sampling. Keep
+        # both module aliases and the random/greedy outer sampler native.
         return
 
     def greedy_writer(original):
@@ -857,9 +936,15 @@ def _apply_callback(callback, module: ModuleType) -> None:
         elif callback not in {_patch_stats_scheduler, _patch_graph_evidence, _patch_mtp_forward,
                               _patch_native_attention, _patch_native_gdn}:
             return
+    with _atomic_hook_install():
+        callback(module)
+
+
+@contextmanager
+def _atomic_hook_install():
     first = len(_patches)
     try:
-        callback(module)
+        yield
     except BaseException:
         # A future import can fail after one descriptor was patched. Restore
         # only this callback's changes before propagating that import failure.
