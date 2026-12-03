@@ -1,5 +1,21 @@
 # 参考清单与当前环境
 
+## vllm-v0.30-release 分支的上游源码
+
+两个只读参考目录均取自官方仓库的 `v0.30.0` 正式标签。`references/` 由父仓库忽略，在新工作区可从项目根目录复现：
+
+```sh
+git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm.git references/vllm-v0.30.0
+git clone --depth 1 --branch v0.30.0 https://github.com/vllm-project/vllm-ascend.git references/vllm-ascend-v0.30.0
+```
+
+| 参考 | 标签对应的提交 |
+|---|---|
+| vLLM | `ced6857afa0ea7b2e3f0846a62e1394e90f15607` |
+| vLLM Ascend | `c09d3e20b9c45c80b34ae3781440d90904a44023` |
+
+## v0.23 参考与环境记录
+
 本任务只读 `references/` 和当前工作区的指令/故障档案；未访问其他失败项目源码。原生树不作任何修改。
 
 | 参考 | 固定版本 | 本轮核实 |
