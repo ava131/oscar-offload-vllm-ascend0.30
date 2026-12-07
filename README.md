@@ -6,6 +6,8 @@
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
+关于 Qwen3.8-27B 原生与 OSCAR 的运行批量、页填充、前缀命中和 AISBench 耗时，见[版本对比中文问答](docs/qwen27b_v023_v030_aisbench_qa.md)。文中保留用户原问、四组算例及可直接交给本地 DeepSeek 的日志提取提示词。
+
 本分支从 `codex/oscar-perf-profile@79c5461e` 移植，目标为 **Ascend 910B4，TP4**。vLLM 和 vLLM-Ascend 均固定到 **v0.30.0 正式标签**，提交分别为 `ced6857afa0e`、`c09d3e20b9c4`。Ascend 的 910B Dockerfile 也指定 vLLM v0.30.0。上游镜像使用 Python 3.12、CANN 9.2.1，Ascend 依赖清单指定 Torch 2.10.0、torch-npu 2.10.0.post7、triton-ascend 3.6.0.post2。项目编译目标取 `configs/target.json` 中的 **`ascend910b4`**。两个只读源码子模块可用 `git submodule update --init --depth 1` 取到 `references/`。部署使用当前 Python 环境中已安装的发行版。[完整提交及参考目录](docs/reference_manifest.md)
 
 | 环节 | perf 分支 | v0.30.0 分支 |
