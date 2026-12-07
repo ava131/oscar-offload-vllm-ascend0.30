@@ -115,7 +115,7 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 
 **答：会。** OSCAR 使用原生 FULL 管理器、共享块池和准入计数器。O30 的插件按原生单机查找规则选择最后可读的联合边界，并将预填充交回原生调度器作最终切分。O23 和 O30 都会在活跃请求期间保留末个可读 prompt checkpoint 的额外引用，减少解码周转时过早失去 GDN 状态的机会。两版 OSCAR 的 FULL 物理页都是 2,304 token，精确窗口要求命中落在联合物理页边界。[管理器注册](../oscar_ascend/integration/specs.py#L108) · [checkpoint 选择与保留](../oscar_ascend/integration/prefix_checkpoint.py#L24) · [调度与释放钩子](../oscar_ascend/plugin.py#L335)
 
-下表算的是**相同 prompt 再请求一次时，第二个请求的可复用 token 上限**。假设首个请求已完成相应预填充，所需页面和状态仍驻留，没有外部 KV 传输。为得到 logits，两版最多查询到 prompt 长度减一，再应用块边界和上述 MTP 规则。
+下表算的是**完整重放同一个 prompt 时，第二个请求可复用多少 token**。采用单机、无外部 KV 传输、开启前缀缓存和 MTP3、GDN align 的整页匹配算例。假设首个请求已完成 prefill，所需 FULL 页和对应边界的 GDN 状态仍驻留。表中给出这些条件下的上限。
 
 | 重复 prompt 长度 | N23 | N30 | O23 | O30 |
 |---|---:|---:|---:|---:|
@@ -123,7 +123,22 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 | 5,000 token | 3,840 | 4,608 | 2,304 | 4,608 |
 | 5,000 token 中仍需新算 | 1,160 | 392 | 2,696 | 392 |
 
-5,000 的例子中，O23 的上限为 `(floor(4,999/2,304) − 1) × 2,304`，O30 可用两张完整页。2,000 的例子中，N30 可以复用三个 512-token 块，OSCAR 尚未攒够一张联合页。现场 O23→O30 的滚动命中率时间加权均值从 **26.97% 升到 38.29%（+11.32 个百分点）**，同时报告的 KV 容量下降约 2.52%。这与同样的 2,304-token FULL 页能复用更靠后的边界相容。现场没有逐请求命中长度、命中/查询 token 累计量或所引用的 OSCAR 统计 JSONL，无法从该均值换算少算的 token 数。[可读边界与原生切分回归](../tests/test_release_prefix_checkpoint.py#L118)
+<a id="prefix-replay-5000"></a>
+
+### 同一个 5,000-token 输入，为什么 v0.30 能复用到第 4,608 个 token？
+
+**两版都能在第 4,608 个 token 处对齐。差别在于，第二次请求能否从这个位置继续。** vLLM 需要用最后一个输入 token 计算预测首个输出 token 的 logits，因此完整重放 5,000-token 输入时最多查询前 4,999 个。向下取整后，N23 有 6 个完整的 768-token 块，N30 有 9 个完整的 512-token 块，两版 OSCAR 都有 2 个完整的 2,304-token FULL 页。这三种块大小得到的最后一个完整边界恰好都是 4,608。[vLLM 的查询长度上限](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/core/kv_cache_manager.py#L290)
+
+| 第二次请求 | v0.23 开启 MTP 时可复用 | v0.30 单机本地可复用 | 比旧版少算 |
+|---|---:|---:|---:|
+| 原生 | (6 − 1) × 768 = 3,840 | 9 × 512 = 4,608 | 768 token |
+| OSCAR | (2 − 1) × 2,304 = 2,304 | 2 × 2,304 = 4,608 | 2,304 token |
+
+回退同时涉及**上一个请求写了什么**和**下一个请求允许读到哪里**。在 v0.23 的 MTP/EAGLE 路径中，FULL 查找会留出最后一个匹配块供重新计算，prefill 调度也会把计划保存 GDN 状态的末端边界提前。读写两侧约束同一次恢复，所以表中只减一块。v0.30 的 Ascend 单机路径能确认共享哈希命中来自本地已验证的 prompt，推测草稿留在请求自己的尾部。于是第一次 prefill 可以在 4,608 处切分并保存 GDN 状态，第二次查找也允许用到最后一个完整匹配块。[v0.23 的 FULL 查找](https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/v1/core/single_type_kv_cache_manager.py#L559) · [v0.23 的 GDN 切分](https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/v1/core/sched/scheduler.py#L317) · [v0.30 的本地查找条件](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/patch/platform/patch_kv_cache_coordinator.py#L40) · [v0.30 的 GDN 切分](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/patch/platform/patch_mamba_block_aligned_split.py#L69)
+
+对原生，768 和 512 在这个例子里恰好都对齐到 4,608，**多出的 768 token 来自取消旧版回退**。对 OSCAR，4,608 既是第 2 张 FULL 页的末端，也是第 6 个 768-token GDN 块的边界。只要两张 FULL 页和该位置的 GDN 状态可读，O30 就能从第 4,609 个 token 继续，比 O23 少算整整一张 FULL 页。N30 和 O30 剩余的输入都是第 4,609 至 5,000 个，共 **392 token**，其中已包含用于计算 logits 的最后一个 token。[OSCAR 联合边界计算](../oscar_ascend/integration/prefix_checkpoint.py#L24) · [本地查找与切分回归](../tests/test_release_prefix_checkpoint.py#L118)
+
+同样的规则应用到 2,000-token 输入时，N30 可以复用三个 512-token 块，OSCAR 尚未攒够一张联合页。现场 `32k_228` 的 O23→O30 滚动命中率时间加权均值从 **26.97% 升到 38.29%（+11.32 个百分点）**，同时报告的 KV 容量下降约 2.52%。现场没有逐请求命中长度、累计命中与查询 token 数或所引用的 OSCAR 统计 JSONL，无法判断有多少请求实际多命中了这样一页。
 
 ## 问六：原生 Qwen3.8-27B 的 E2E 收益，主要来自命中率还是算子？
 
@@ -156,6 +171,40 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 **输入与输出的比例决定哪段改进更能反映到整轮时间。** 对长输入、短输出或排队久的负载，应先比较本地实际新算量与 TTFT。若新算量相近，则检查排队时长和相同 prefill 形状的步时。对生成较长的负载，还应比较首 token 后耗时、上下文长度相近时的 decode 步时及 MTP 接受量。`32k_228` 每条输出固定 512 token，OSCAR 的收益主要出现在首 token 后；其他负载可能把更多时间花在等待和 prefill。
 
 跨数据集应逐个报告两种服务各自的 `T23 − T30`（节省秒数）和 `1 − T30/T23`（降幅），再单列同版本谁更快。三项回答的是不同问题。某数据集上原生升级降幅更大，单凭这一点还无法判断其 v0.30 绝对耗时或某个算子的速度。现有其他数据集的观察只确定了升级收益的方向，尚不足以给这些机制排序。
+
+<a id="operator-interfaces"></a>
+
+## 910B4 上的 OSCAR candidate 哪些算子使用 V1 或 V2？升级有什么收益？
+
+**在 candidate 直接调用的注意力算子中，可评估迁移到 FIA V2 的是零历史 current-only 后缀。** 此处的 FIA 指 torch_npu 的 `npu_fused_infer_attention_score`（下文简称 FIA V1）和带 `_v2` 后缀的接口。OSCAR 混合注意力和 decode 使用自有核，其中处理在线 softmax 的 Ascend C 函数已经是 `SoftmaxFlashV2`。另外，OSCAR 扩展对外报告的 `abi_version() = 1` 是加载时的兼容标识。一个算子可以同时属于扩展 ABI 1、在核内调用 V2 函数。以下按发布分支默认 candidate 的调用点盘点。[candidate 预设](../tools/serving_variants.py#L105) · [扩展注册](../csrc/torch_bindings.cpp#L108) · [加载时的 ABI 检查](../oscar_ascend/ops/loader.py#L131)
+
+### vLLM-Ascend 与 torch_npu 调用层
+
+| 执行位置 | 现在调用什么 | 可否换 FIA V2，收益在哪里 |
+|---|---|---|
+| 主模型 eager prefill 中经元数据确认无历史的请求后缀 | 旋转后的 BF16 Q/K/V 进入 FIA V1，使用因果 TND、每请求累计长度和完整 LSE。 | **可评估**。如果 V2 在相同 GQA、D256 形状下执行更快，直接缩短这段 current attention；若用 `.out` 直接写入合适的预分配缓冲，还有机会减少临时分配和一次 LSE 拷贝。现有 V1 也有 `.out`，应单独比较缓冲复用和更换算子两个因素。 |
+| 符合 current-only 条件的首次 MTP 草稿步骤 | 复用上一行的 FIA V1 调用点。后续草稿、dummy 和 capture 排除在该分支之外。 | **可随同一调用点迁移**。受益范围是实际命中该条件的首次草稿步骤。短步尤其要计入接口调用、参数准备和拷贝的开销；较长 prefill 的收益不能套到这里。 |
+| 有历史的混合 prefill、普通 decode 及后续 MTP | 默认数值策略在进入混合路径时设置 `native_current=False`；历史、精确窗口和当前分量交给 OSCAR CV，保留 FP32 分量到合并。源文件也保留了其他配置可用的混合 FIA V1 分支。 | **没有可直接替换的 FIA 调用**。把 current 分量提前舍入成 BF16，或先展开全部 INT2 历史再喂给 FIA，会改变精度或显存读写。升级 current-only 的收益不计入这些步骤。 |
+| 原生 GDN prefill、decode 和卷积状态更新 | 由 vLLM-Ascend 分派。prefill 可选 FLA、融合的 chunk gated-delta-rule 或 Triton；decode 使用 recurrent gated-delta-rule，卷积按阶段使用 `causal_conv1d_fn/update`。 | **不适用 FIA V2**。GDN 计算和更新递归状态。release 的部分 prefill 分支只 gather/scatter 本批选中的状态行，可减少状态搬运；这是上游 GDN 路径自身的收益，实际选路和耗时需看设备记录。 |
+
+分支依据见 [current-only 准入与首次草稿](../oscar_ascend/integration/current_only_dispatch.py#L27)、[实际 FIA 参数与返回值校验](../oscar_ascend/integration/current_attention.py#L147)、[默认混合路径的 FP32 约束](../oscar_ascend/integration/impl.py#L103) 和 [release GDN 分派](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/ops/gdn.py#L740)。
+
+作为对照，v0.30 的原生 `attention_v1.py` 在有可学习的 attention sink 权重时有明确的 FIA V2 路径；OSCAR 精确窗口中的 sink 是保留的真实 K/V token。模块名中的 `v1`、vLLM V1 runner 以及 FIA 的版本号各有独立含义。插件当前要求 Ascend V1 runner；评估上述 FIA 调用不需要切换 runner。[原生 V1/V2 分支](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/attention_v1.py#L887) · [OSCAR 对 runner 的要求](../oscar_ascend/plugin.py#L100)
+
+### Ascend C 内核与 OSCAR 自定义算子
+
+| candidate 算子或阶段 | 实际接口 | 迁移判断与逐项收益 |
+|---|---|---|
+| q1 / q4 decode | 两个入口共用 decode 核源码；在线 softmax 调用 `SoftmaxFlashV2<float,…>`，QK/PV 调用 `matmul::MatmulImpl`。 | softmax **已用 V2**，在 KV 分块间更新 FP32 统计。两种查询宽度都已走此实现，没有再次升级的增益。 |
+| C4 resident | 自定义 `attention_cv_official_resident_cluster4_out`；核内同样使用 `SoftmaxFlashV2` 和 `MatmulImpl`。 | softmax **已用 V2**。C4 的 KV 驻留和复用由该核管理，更换上层 FIA 接口不会为这个核减少一次 KV 加载。 |
+| C16 pipeline | 自定义 `attention_cv_official_pipeline_cluster16_out`；核内同样使用 `SoftmaxFlashV2` 和 `MatmulImpl`。 | softmax **已用 V2**。C16 的流水与分块由该核管理；没有证据把这部分耗时变化归给 FIA V2。三个核中的 `MatmulImpl` 都没有经本工程验证、在 910B4 上等价的 V2 直接替换项。 |
+| Q/K/V 旋转、最终逆旋转 | PyTorch `torch.matmul(..., out=...)` 加 OSCAR 校验；K 还执行 BF16 中心化。 | 调用点没有选择 Matmul V1/V2。替换成某个底层矩阵乘接口，需证明能保留 BF16 舍入次序、既有输出缓冲和图地址，目前无已证实的版本升级收益。 |
+| 任务准备 `prepare_official_attention_tasks_out`、INT2 写回 `store_aligned_int2_out` | OSCAR 自定义扩展 ABI 1。前者生成任务与位置，后者写入 INT2、量化 metadata、精确窗口及位置标签。 | 两个算子都无现成的 OSCAR ABI 2 对应项。FIA V2 不生成这套任务，也不实现这套页写入协议。仅提高 ABI 号不会减少准备工作或写入字节数。 |
+| LSE 合并 `merge_lse_bf16_out`、复制校验 `copy_validate_bf16_query_out` / `copy_validate_current_out`、`status_guard` | OSCAR 自定义扩展 ABI 1。分别负责多源 FP32 LSE 合并后输出 BF16、查询或结果复制校验、同流错误检查。 | 无对应 V2 替换。FIA 返回的是单次注意力的 LSE，历史、窗口与 current 的多源合并仍需执行。复制校验和错误检查也有独立职责。 |
+
+核内调用可直接核对 [q1/q4](../csrc/kernels/attention_cv_official_decode.cpp#L570)、[C4 resident](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L1004)、[C16 pipeline](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L1021)。自定义算子调用见[旋转、写回与逆旋转](../oscar_ascend/integration/official_math.py#L36)、[任务准备](../oscar_ascend/integration/impl.py#L209)和[多源合并](../oscar_ascend/integration/impl.py#L334)。
+
+**如何判断 FIA V2 值不值得迁。** 在 910B4 上需要保持 BF16、D256、相同 GQA 头数、TND 累计长度和 `sparse_mode=3`，显式请求 `return_softmax_lse=True`，核对输出和每个有效 token、每个 head 的 LSE。V2 的参数名为 `num_query_heads`、`softmax_scale`、`actual_seq_qlen` 和 `actual_seq_kvlen`。上游有带 LSE 的因果 TND 测试，其 MLA 形状与本模型不同。若比较性能，应分别看主模型 prefill 与首次 MTP 的相同形状，并让 V1/V2 使用相同的缓冲策略。当前四组 AISBench 日志没有这种逐算子对照，无法给出这项迁移的提速比例。[V1 的 workspace 与输出接口](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/attention_v1.py#L667) · [V2 的对应接口](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/attention_v1.py#L739) · [上游 V2 因果 TND 测试](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/tests/e2e/nightly/single_node/ops/singlecard_ops/test_mla_dcp_dim0_stride.py#L151)
 
 <a id="log-prompt"></a>
 
