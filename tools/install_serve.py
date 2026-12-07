@@ -1,6 +1,6 @@
-# 档案 #75/#94/#95/#116/#117/#120/#125：相位输出实时到终端、完整日志落盘、保留真实退出码；默认编译安装后直启，显式资格验证单独运行。
+# 档案 #75/#94/#95/#116/#117/#120/#125：相位输出实时到终端、完整日志落盘、保留真实退出码；本入口按用户要求只编译安装并直接启动，不含任何测试或probe。
 # #148/#150：安装最新产物不等于启用优化；显式candidate将同一有效配置传给所有相位和服务。
-"""Install and serve, or explicitly qualify a current-only FIA mode on the selected NPUs."""
+"""Install, compile and prepare rotations, then exec the formal service; no tests, no probes."""
 from __future__ import annotations
 import argparse
 from dataclasses import asdict
@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 from .deploy import plan as deploy_plan
 from .phase import atomic_json, run_phase, terminal_line
-from .target_cli import target_env, serve_argv, diagnose_guard_enabled, current_fia_qualification_argv
+from .target_cli import target_env, serve_argv, diagnose_guard_enabled
 from .serving_variants import variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
@@ -29,11 +29,6 @@ def main(argv=None, *, serve=None, native=False) -> int:
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--variant", choices=("baseline", "candidate"), default="candidate",
                         help="default candidate enables current BF16 alignment; explicit baseline selects the historical FP32 route")
-    fia = parser.add_mutually_exclusive_group()
-    fia.add_argument("--current-fia", choices=("v1", "b", "c"),
-                     help="candidate current-only attention: V1 control, equal-length BSND V2, or packed TND V2")
-    fia.add_argument("--qualify-current-fia", choices=("b", "c"),
-                     help="build, qualify this V2 mode on the selected hardware, then exit without starting a service")
     parser.add_argument("--rear-cards", action="store_true",
                         help="use physical Ascend devices 4,5,6,7 and port 7878 for this launch only")
     parser.add_argument("--native-token-budget", action="store_true",
@@ -46,19 +41,15 @@ def main(argv=None, *, serve=None, native=False) -> int:
     parser.add_argument("--rotation-workers", default="auto")
     add_model_arguments(parser)
     args = parser.parse_args(argv)
-    selected_fia = args.qualify_current_fia or args.current_fia
-    if selected_fia and (native or args.variant != "candidate"):
-        parser.error("--current-fia and --qualify-current-fia require the OSCAR candidate")
     from .startup_threads import resolve_workers, serving_env
     build_jobs = resolve_workers(args.build_jobs)
     rotation_workers = resolve_workers(args.rotation_workers)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     log_dir = (args.log_dir or ROOT / "logs" / stamp).resolve()
-    status = {"status": "running", "phases": [], "probes": "current-fia" if args.qualify_current_fia else "none"}
+    status = {"status": "running", "phases": [], "probes": "none"}
     if not args.plan:
         atomic_json(log_dir / "status.json", status)
-        action = "install → build → qualify current FIA" if args.qualify_current_fia else "install → build → rotations → serve"
-        print(f"[oscar] {action}; logs={log_dir}", flush=True)
+        print(f"[oscar] install → build → rotations → serve (no tests, no probes); logs={log_dir}", flush=True)
     try:
         config = json.loads(args.config.read_text())
         original_config = dict(config)
@@ -69,8 +60,6 @@ def main(argv=None, *, serve=None, native=False) -> int:
             config["use_native_token_budget"] = True
         if args.diagnose_trap:
             config["diagnose_guard"] = True
-        if selected_fia:
-            config["current_fia_mode"] = selected_fia
         config = variant_config(config, "native" if native else args.variant)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
@@ -109,9 +98,6 @@ def main(argv=None, *, serve=None, native=False) -> int:
         raise RuntimeError(f"deploy plan no longer provides the expected build phases {BUILD_PHASES}; refusing to improvise")
     if native:
         stages = [(name, command) for name, command in stages if name == "install-plugin"]
-    if args.qualify_current_fia:
-        stages = [(name, command) for name, command in stages if name != "prepare-rotations"]
-        stages.append(("qualify-current-fia", current_fia_qualification_argv(effective_path, args.qualify_current_fia)))
     serve_command = [sys.executable, "-m", "tools.target_cli", "--config", str(effective_path)] + (["--native"] if native else [])
     status.update(variant=variant, original_config=str(args.config.resolve()),
                   effective_config=str(effective_path),
@@ -122,8 +108,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
     if diagnose_guard_enabled(config):
         status.update(measurement="guard_diagnostic", performance_acceptance="invalid_diagnostic")
     if args.plan:
-        print(json.dumps({"stages": stages, "serve": None if args.qualify_current_fia else serve_command,
-                          "probes": status["probes"],
+        print(json.dumps({"stages": stages, "serve": serve_command, "probes": "none",
                           "vllm_argv": serve_argv(config),
                           "variant": variant, "optimizations": status["optimizations"],
                           "runtime_selection": runtime_feature_summary(config, variant),
@@ -174,12 +159,8 @@ def main(argv=None, *, serve=None, native=False) -> int:
     finally:
         atomic_json(log_dir / "status.json", status)
     if rc != 0:
-        terminal_line(f"[oscar] {status['failed_phase']} failed rc={rc}; logs={log_dir}", stderr=True)
+        terminal_line(f"[oscar] build phase failed rc={rc}; formal serve prohibited; logs={log_dir}", stderr=True)
         return rc
-    if args.qualify_current_fia:
-        status.update(status="qualified", current_fia_mode=args.qualify_current_fia)
-        atomic_json(log_dir / "status.json", status)
-        return 0
     status["status"] = "serving"
     atomic_json(log_dir / "status.json", status)
     terminal_line("[oscar] build complete; starting formal service in the foreground (no probes)")

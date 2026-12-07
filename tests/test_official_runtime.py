@@ -106,8 +106,7 @@ def test_official_current_buffers_cover_full_input_even_with_bounded_history_cap
 
 
 @pytest.mark.parametrize('draft',[False,True])
-@pytest.mark.parametrize('mode', ['v1', 'b', 'c'])
-def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token(monkeypatch,draft,mode):
+def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token(monkeypatch,draft):
     from oscar_ascend.integration import current_only_dispatch as dispatch
     from oscar_ascend.integration.current_only_plan import plan_current_suffix
     from oscar_ascend.integration.metadata import OscarMetadata
@@ -132,27 +131,14 @@ def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token
             args[6].zero_();events.append('store')
     ops=CurrentOps()
     impl=NS(num_heads=h,num_kv_heads=1,head_size=d,scale=d**-.5,
-        provider=NS(ops=ops,config={'experimental_official_math':True,'current_fia_mode':mode},layer_state=lambda _:s))
+        provider=NS(ops=ops,config={'experimental_official_math':True},layer_state=lambda _:s))
     def native_current(qr,kr,vr,cumulative,**kwargs):
         assert qr.data_ptr()==w.query_input.data_ptr()
         assert vr.data_ptr()==w.value_rot_bf16.data_ptr()
         assert cumulative==(1,)
         events.append('fia_rotated')
         return vr.expand(1,h,d).contiguous(),torch.zeros(1,h,1)
-    if mode == 'v1':
-        monkeypatch.setattr(dispatch, 'native_current_partial', native_current)
-    else:
-        def v2_out(qr, kr, vr, cumulative, *, layout, output, lse, lse_scratch, **kwargs):
-            assert layout == ('TND' if mode == 'c' else 'BSND')
-            assert output.data_ptr() == w.query_rot_bf16.data_ptr() != qr.data_ptr()
-            assert lse.data_ptr() == w.lse.data_ptr()
-            current, logsum = native_current(qr, kr, vr, cumulative)
-            output.copy_(current)
-            lse.copy_(logsum)
-            return output, lse
-        monkeypatch.setattr(dispatch, 'current_fia_v2_out', v2_out)
-    reported = []
-    monkeypatch.setattr(dispatch, 'record_current_fia', lambda **fields: reported.append(fields))
+    monkeypatch.setattr(dispatch,'native_current_partial',native_current)
     monkeypatch.setattr(dispatch,'guard_current_slots',lambda ops,status,slots,n:status[:n].zero_())
     meta=OscarMetadata(torch.tensor([0,1],dtype=torch.int32),torch.tensor([1],dtype=torch.int32),
         torch.zeros(1,1,dtype=torch.int32),torch.tensor([0],dtype=torch.int32),1,1,1,1,
@@ -162,8 +148,6 @@ def test_current_only_actual_dispatch_rotates_and_inverts_the_single_exact_token
     output=torch.empty_like(q)
     dispatch.dispatch_current_suffix(impl,NS(layer_name='test'),q,k,v,object(),meta,output,plan)
     assert events==['prepare','fia_rotated','store']
-    assert reported == [dict(mode=mode, stage='mtp' if draft else 'main',
-                             lengths=(1,), api='v1' if mode == 'v1' else 'v2')]
     # Exact 2x2 rotation-roundtrip from the pinned official Torch functions.
     assert torch.equal(output.view(1,h,d)[0,:,:2],torch.full((h,2),1.0078125,dtype=torch.bfloat16))
     assert torch.count_nonzero(output.view(1,h,d)[0,:,2:])==0

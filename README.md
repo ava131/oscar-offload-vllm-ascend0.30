@@ -10,7 +10,7 @@ Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降
 
 在完整重放 5,000-token 输入的整页算例中，v0.30 单机路径允许复用到本地已验证的第 4,608 个 token。v0.23 的 MTP 路径会回退最后一个匹配块，因此升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
 
-910B4 candidate 已将零历史后缀的 FIA 调用移植到 V2，默认选 C。首次使用须在目标卡组完成下述资格验证。q1/q4、C4、C16 的核内 softmax 已使用 Ascend C `SoftmaxFlashV2`。自定义扩展的 ABI 为 1。各算子、层级和收益见[算子 V1/V2 对照](docs/qwen27b_v023_v030_aisbench_qa.md#operator-interfaces)。
+在 910B4 candidate 中，零历史 current-only 后缀的原生 FIA V1 可评估迁移至 FIA V2；q1/q4、C4、C16 自定义注意力核内部已用 Ascend C `SoftmaxFlashV2`。扩展 ABI、实际调用阶段及逐项收益见[算子 V1/V2 对照](docs/qwen27b_v023_v030_aisbench_qa.md#operator-interfaces)。
 
 本分支从 `codex/oscar-perf-profile@79c5461e` 移植，目标为 **Ascend 910B4，TP4**。vLLM 和 vLLM-Ascend 均固定到 **v0.30.0 正式标签**，提交分别为 `ced6857afa0e`、`c09d3e20b9c4`。Ascend 的 910B Dockerfile 也指定 vLLM v0.30.0。上游镜像使用 Python 3.12、CANN 9.2.1，Ascend 依赖清单指定 Torch 2.10.0、torch-npu 2.10.0.post7、triton-ascend 3.6.0.post2。项目编译目标取 `configs/target.json` 中的 **`ascend910b4`**。两个只读源码子模块可用 `git submodule update --init --depth 1` 取到 `references/`。部署使用当前 Python 环境中已安装的发行版。[完整提交及参考目录](docs/reference_manifest.md)
 
@@ -24,64 +24,6 @@ Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降
 | MTP 紧凑执行 | 只对满足条件的 eager later draft 去除 padding 行，保留真实请求及原有 CV 分段 | 读取 v0.30 的 AscendConfig、TP 通信配置及实际投影层，沿用相同的行选择与张量切片；保留首步、图捕获和 dummy 路径。|
 | Ascend C 与数值 | q1/q4 decode，C4 resident、C16 pipeline，cluster mask 15；INT2 读写、BF16 QK/PV、FP32 softmax/LSE、合并后一次逆旋转 | 同一套核源码、生成器、算子 schema 和调度策略。候选继续选择 `attention_cv_official_resident_cluster4_out`、`attention_cv_official_pipeline_cluster16_out`、`merge_lse_bf16_out`。校准继续使用 per-head center recipe 3、K=.96/V=.92 与 FP32 metadata；定时器沿用 perf 实现。|
 | 编译复用 | 依赖源码、工具链和运行时版本生成缓存签名 | 主机构建签名增加模块化 CANN 版本文件与编译器 include 环境；图缓存另计 Transformers 和 Ascend Triton 版本。|
-
-<a id="current-fia-910b4"></a>
-
-### 方案 C 适用哪些请求
-
-判断单位是**一次调度步中、从批次末尾连续向前数的零历史请求**。这些请求的 Q、K、V 都来自本步。主模型的真实 eager prefill 和经元数据确认的首次 MTP 可进入这个调用点。
-
-| 32K–40K 请求示例（每步总预算 16,384 token） | 哪部分会走 C |
-|---|---|
-| 冷请求，首块与另一个冷请求一起排在批尾，本步分别处理 9,000 和 7,000 token | 两行按累计边界 `[9000,16000]` 打包。一次 TND 调用，各自只看本请求的因果前缀。这是 C 相对 B 能多覆盖的场景。 |
-| 冷请求独自占满首个 chunk，或多个冷请求的首块等长 | 满足批尾条件时也走 C。B 同样能用 V2，布局为 BSND；这种负载需实测两个布局的整轮表现。 |
-| 请求已命中例如 16K 的可读历史，本轮再算余下的 prompt；或冷请求已执行完第一块，现在算第二块 | 本步需读历史，走 OSCAR 混合注意力。相同批次末尾的其他零历史请求仍可能走 C。 |
-| 零历史请求排在有历史请求前面；普通 decode、后续 MTP、dummy 或图捕获 | 这些行或阶段不进入此次迁移的后缀。 |
-
-数据集的 **40%–60% 前缀命中率**描述被查询 token 的复用情况。即使输入长度相近，也可能是许多请求各命中一半，或是一半请求几乎全命中、另一半全冷。两者留给 C 的冷首块数量和变长组批机会可能很不一样。实际覆盖看下方服务计数。
-
-| 方案 | 单行或等长零历史后缀 | 不等长零历史后缀 | 收益与代价 |
-|---|---|---|---|
-| A，连续等长分组（设计备选） | 一组 BSND V2 | 按原顺序分成多个连续等长组，多次 BSND V2 | 无补齐；相邻长度差异越大，调用越碎。 |
-| B，`--current-fia b` | 一次 BSND V2.out | 一次原 FIA V1 TND | 密集形状可复用输出缓冲；多 head 且多 token 时须重排 head-major LSE。变长组保留原执行成本。 |
-| **C，`--current-fia c`（默认）** | 一次 TND V2.out | 一次 TND V2.out | 保留真实行与累计边界，直接写 BF16 输出和 token-major FP32 LSE，免去原 V1 返回值到验证缓冲的 LSE 拷贝。收益取决于实际覆盖和设备执行。 |
-| D，补齐到组内最长行（设计备选） | 一次 BSND V2 | 补齐、遮罩、一次 BSND V2、取回有效行 | 长度相近时浪费较小；短长混排会增加计算、暂存和搬运，还须验证遮罩及 LSE 的对应关系。 |
-
-上述四项的共同对照是 `--current-fia v1`，它在**同一提交**调用移植前的 V1 TND。C 复用旋转校验后空出的 Q 缓冲接收 FIA 输出，再复用已消费的 Q 输入缓冲做逆旋转。K/V 保留到 INT2 写回。本次改动集中于 Python 调用和缓冲复用，页布局、调度、精确窗口及 Ascend C 核沿用上表的 v0.30 实现。[V2 参数和缓冲布局](oscar_ascend/integration/current_fia_v2.py) · [生产调用点](oscar_ascend/integration/current_only_dispatch.py)
-
-### 在 910B4 上验证 C 是否更快
-
-**2026-12-07 现场结果：C 已通过 910B4 卡 0–3 的算子资格验证。** 服务端报告 `mode=c status=passed source=device`，资格阶段耗时 23.32 秒。每卡 8 个用例都通过了预分配输出地址、全输出有限性及参考数值检查。使用同一台机器、卡组和软件环境时，正式服务可直接复用 `artifacts/current_fia/c-0-1-2-3.json`，从第 2 步开始做 V1/C 对照。23.32 秒是整套验证耗时，AISBench 吞吐、整轮耗时和模型质量需分别测量。[现场故障与复验记录](issue1_full_record.md#fia-v2-out-178)
-
-1. **在部署环境验证实际算子。** torch-npu 2.10.0.post7 的 ARM64 运行库为 FIA V2 注册了 `Tensor[] out`。B/C 共用 `out=[native_output, native_lse]`，依次传入预分配的 BF16 注意力输出和 FP32 LSE。旧提交 `29ff027` 按 YAML 中的两个名字分别传参，导致卡 0 的首个资格用例在参数绑定阶段报 `missing value for argument 'out'`。当时 FIA 内核尚未执行。[vLLM-Ascend v0.30 调用示例](references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L779)
-
-   发行包文档对不传独立 RoPE 张量的普通 TND 列出 128/192 的头维组合，并要求 `sparse_mode=3` 时逐行 Q 长度小于 KV 长度，本模型使用 D256 且逐行 Q/KV 等长。先在空闲的目标卡组运行下面的资格验证，逐卡检查 GQA（每 rank 6 个 Q head、1 个 KV head）、单行、等长、变长、首次 MTP 代表形状、2,048 掩码边界及 16K 预算。用例检查输出地址和全输出有限性，并用独立 CPU 参考核对 BF16 输出和逐 head FP32 LSE；短序列逐行核对，长序列抽查边界和内部位置。若设备拒绝该几何，日志会给出卡号、形状和底层错误，可显式选 V1 继续服务，或另行验证 B。[资格用例](tools/qualify_current_fia.py) · [torch-npu 发行包](https://pypi.org/project/torch-npu/2.10.0.post7/)
-
-   ```bash
-   conda activate llm_deploy
-   bash scripts/install_serve.sh --variant candidate --qualify-current-fia c
-   ```
-
-   正式启动时会核对已有资格记录。卡组、软件栈或相关代码改变后要重新验证；后四卡需在资格和启动命令中都带 `--rear-cards`。可选 B 使用 `--qualify-current-fia b` 单独生成记录。
-
-2. **同一提交跑 V1 和 C。** 以下是两个依次启动的独立服务。每次等服务就绪，从相同初始缓存状态运行同一条 AISBench perf 命令，分别保存客户端日志为 `v1-bench.log`、`c-bench.log`；测完正常停止该服务，再启动下一组。每轮只承接这一份负载。固定数据和顺序、并发、输出长度、预热、PC、MTP、设备和服务配置。可选 B 对照将参数换成 `--current-fia b`，比较 C 覆盖变长组的实际价值；两者在等长组的布局也有差异。
-
-   ```bash
-   bash scripts/install_serve.sh --variant candidate --current-fia v1 --log-dir logs/fia-v1
-   # 第一轮结束、服务正常退出后
-   bash scripts/install_serve.sh --variant candidate --current-fia c --log-dir logs/fia-c
-   ```
-
-3. **现场看覆盖，测完看墙钟。** 服务启动打印一行 `[oscar-fia] CONFIG`；TP rank 0 每 60 秒检查计数，有变化时打印一行累计 `SUMMARY`，正常退出打印最终值。按 `main/mtp` 和 `single/equal/ragged` 分开，每次成功提交的**逐层调用**计一次，未列的格子为零，不跨 rank 求和。计数覆盖该服务生命周期，包括发给该服务的预热请求。比较器每对输出一行。
-
-   ```bash
-   grep -F '[oscar-fia]' logs/fia-c/serve.log | tail -2
-   python -m tools.compare_current_fia \
-     --control v1-bench.log logs/fia-v1/serve.log \
-     --candidate c-bench.log logs/fia-c/serve.log
-   ```
-
-   先查 `service_ragged_v2_layer_calls`。最终为 0 表示本轮没有检验 C 的变长路径；带 `+` 表示日志只给出下界。再看 `saved_s = V1墙钟 − C墙钟`、输出 token/s、平均 TTFT/TPOT 差值，以及两侧成功数、输入/输出总量和服务端累计 local/fresh/external token 的覆盖。按 V1→C、C→V1 交换顺序，使用新的日志目录重做配对；可重复传入成对的 `--control` 和 `--candidate` 计算节省秒数中位数和范围。如果工作量一致、精度达标、变长路径有覆盖且 C 在重复运行中稳定缩短 Benchmark Duration，才支持在**该数据集**采用 C。缺失的证据按 `unverified` 或缺项处理。当前没有这项移植的 910B4 模型质量或速度实测。
 
 ### 物理页与精确窗口
 
@@ -108,7 +50,6 @@ Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降
 
 ### 验证范围
 
-- FIA 输出参数修正后，`llm_deploy` 中 139 项专项回归通过。主机测试用 PyTorch dispatcher 复现旧参数错误，并用 CPU 测试算子核对 B/C 的缓冲地址、LSE 排列和调用次数。其余覆盖包括 V1/B/C 分派、资格记录、服务计数、AISBench 比较器以及 v0.30 的缓存和 MTP。此前与 `checkpoint-v0.30@a8b6485` 同环境核对启动、预设和源码保护三个测试文件，8 个既有失败用例相同，均来自旧候选配置或旧 C16 名称断言。真机资格和整轮速度分别按上节验证。[现场故障 #178](issue1_full_record.md#fia-v2-out-178)
 - 主机测试使用 conda 环境 `llm_deploy`，其中预装 vLLM 0.28.0、Torch 2.14.0。缓存、调度、MTP、构建复用及候选路由专项回归通过 166 项；BF16 参考计算、旋转、反量化和分派回归通过 140 项。移植测试直接执行上述两个 v0.30.0 标签的规划器、状态 reshape、block table、调度器、GDN 和 proposer 相关函数。从已初始化子模块的工作区运行核心移植测试可用 `TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q tests/test_release_cache_bridge.py tests/test_release_prefix_checkpoint.py tests/test_v030_runtime_hooks.py tests/test_compact_later_mtp.py::test_release_candidate_compacts_v030_predictor_through_native_decorator`。
 - 独立 conda 环境使用 Python 3.12、Torch 2.10.0+cpu 和 torch-npu 2.10.0.post7。v0.30.0 专项测试通过 63 项；实际参数解析器接受完整 candidate 命令，实际 KV spec 注册表接受 OSCAR FULL spec。已用本机 CANN **9.3.0** 和 GCC 13 针对 `ascend910b4` 编译、链接生产 AIC/AIV 核库及 Python 扩展，核对构建清单的 68 项能力并验证二次构建复用。仅有驱动桩的主机在核库加载时中止，算子装载及调用仍待 910B4 验证。上游镜像使用 CANN 9.2.1。
 - `llm_deploy` 全量 pytest 结果为 3,163 项通过、158 项失败、141 项跳过、8 项 setup 错误。逐项对比 `79c5461e` 在同一环境下的全量结果，158 个失败用例和 8 个 setup 错误在 perf 基线中也出现。部分历史用例断言 PC 默认关闭，与 perf 的目标配置冲突；8 个 setup 错误均缺少历史日志 `reports/target_64k_120_20261009.txt`。

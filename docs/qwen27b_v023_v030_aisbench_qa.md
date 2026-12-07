@@ -176,14 +176,14 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 
 ## 910B4 上的 OSCAR candidate 哪些算子使用 V1 或 V2？升级有什么收益？
 
-**candidate 的零历史 current-only 后缀已接入 FIA V2。** FIA 指 torch_npu 的 `npu_fused_infer_attention_score`（下文简称 FIA V1）和带 `_v2` 后缀的接口。默认方案 C 使用后者的 `.out`，启动前核验本机资格。OSCAR 混合注意力和 decode 使用自有核，核内的 Ascend C 在线 softmax 为 `SoftmaxFlashV2`。OSCAR 扩展对外报告的 `abi_version() = 1` 是加载时的兼容标识。一个算子可以同时属于扩展 ABI 1、在核内调用 V2 函数。本节记录本次移植；上文四组历史日志均早于本次改动。[方案 A–D 与现场验证](../README.md#current-fia-910b4) · [candidate 预设](../tools/serving_variants.py) · [扩展注册](../csrc/torch_bindings.cpp#L108) · [加载时的 ABI 检查](../oscar_ascend/ops/loader.py#L131)
+**在 candidate 直接调用的注意力算子中，可评估迁移到 FIA V2 的是零历史 current-only 后缀。** 此处的 FIA 指 torch_npu 的 `npu_fused_infer_attention_score`（下文简称 FIA V1）和带 `_v2` 后缀的接口。OSCAR 混合注意力和 decode 使用自有核，其中处理在线 softmax 的 Ascend C 函数已经是 `SoftmaxFlashV2`。另外，OSCAR 扩展对外报告的 `abi_version() = 1` 是加载时的兼容标识。一个算子可以同时属于扩展 ABI 1、在核内调用 V2 函数。以下按发布分支默认 candidate 的调用点盘点。[candidate 预设](../tools/serving_variants.py#L105) · [扩展注册](../csrc/torch_bindings.cpp#L108) · [加载时的 ABI 检查](../oscar_ascend/ops/loader.py#L131)
 
 ### vLLM-Ascend 与 torch_npu 调用层
 
 | 执行位置 | 现在调用什么 | 可否换 FIA V2，收益在哪里 |
 |---|---|---|
-| 主模型 eager prefill 中经元数据确认无历史的请求后缀 | C 用一次 FIA V2.out 处理旋转后的 BF16 Q/K/V，TND 累计长度保持各请求独立。B 对等长后缀用 BSND V2.out，对变长后缀用原 TND V1。`v1` 对照全部用原调用。 | C 直接使用已有的输出和 FP32 LSE 缓冲，变长时也无需拆分或补齐。B 的密集 LSE 在多 head、多 token 时需转回 token-major。整轮收益取决于覆盖率、设备执行时间和剩余工作量。 |
-| 符合 current-only 条件的首次 MTP 草稿步骤 | 复用上一行的分派，服务端单列 `mtp` 逐层计数。 | 能省去的缓冲操作同上。短步耗时对调用和参数准备开销敏感，应从该数据集的测量判断收益。后续草稿、dummy 和 capture 执行原路径。 |
+| 主模型 eager prefill 中经元数据确认无历史的请求后缀 | 旋转后的 BF16 Q/K/V 进入 FIA V1，使用因果 TND、每请求累计长度和完整 LSE。 | **可评估**。如果 V2 在相同 GQA、D256 形状下执行更快，直接缩短这段 current attention；若用 `.out` 直接写入合适的预分配缓冲，还有机会减少临时分配和一次 LSE 拷贝。现有 V1 也有 `.out`，应单独比较缓冲复用和更换算子两个因素。 |
+| 符合 current-only 条件的首次 MTP 草稿步骤 | 复用上一行的 FIA V1 调用点。后续草稿、dummy 和 capture 排除在该分支之外。 | **可随同一调用点迁移**。受益范围是实际命中该条件的首次草稿步骤。短步尤其要计入接口调用、参数准备和拷贝的开销；较长 prefill 的收益不能套到这里。 |
 | 有历史的混合 prefill、普通 decode 及后续 MTP | 默认数值策略在进入混合路径时设置 `native_current=False`；历史、精确窗口和当前分量交给 OSCAR CV，保留 FP32 分量到合并。源文件也保留了其他配置可用的混合 FIA V1 分支。 | **没有可直接替换的 FIA 调用**。把 current 分量提前舍入成 BF16，或先展开全部 INT2 历史再喂给 FIA，会改变精度或显存读写。升级 current-only 的收益不计入这些步骤。 |
 | 原生 GDN prefill、decode 和卷积状态更新 | 由 vLLM-Ascend 分派。prefill 可选 FLA、融合的 chunk gated-delta-rule 或 Triton；decode 使用 recurrent gated-delta-rule，卷积按阶段使用 `causal_conv1d_fn/update`。 | **不适用 FIA V2**。GDN 计算和更新递归状态。release 的部分 prefill 分支只 gather/scatter 本批选中的状态行，可减少状态搬运；这是上游 GDN 路径自身的收益，实际选路和耗时需看设备记录。 |
 
@@ -204,7 +204,7 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 
 核内调用可直接核对 [q1/q4](../csrc/kernels/attention_cv_official_decode.cpp#L570)、[C4 resident](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L1004)、[C16 pipeline](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L1021)。自定义算子调用见[旋转、写回与逆旋转](../oscar_ascend/integration/official_math.py#L36)、[任务准备](../oscar_ascend/integration/impl.py#L209)和[多源合并](../oscar_ascend/integration/impl.py#L334)。
 
-**怎样判定 C 比当前实现更好？** 先在 910B4 对本模型的 BF16、D256、6:1 GQA、Q/KV 等长因果 TND 做单独资格验证。C 传入两组相同的累计边界、`sparse_mode=3` 和 `return_softmax_lse=True`；上游 MLA 测试覆盖另一种形状。通过后，在同一版本上比较 V1 与 C 的服务路由、实际新算量、AISBench 墙钟与模型质量。V1/C 比较衡量“更换接口并复用缓冲”的整体效果；单凭这项比较无法拆分算子执行和缓冲搬运各自节省的时间。[验证命令与判断标准](../README.md#current-fia-910b4) · [确切的 V2 调用](../oscar_ascend/integration/current_fia_v2.py) · [上游 V2 因果 TND 测试](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/tests/e2e/nightly/single_node/ops/singlecard_ops/test_mla_dcp_dim0_stride.py#L151)
+**如何判断 FIA V2 值不值得迁。** 在 910B4 上需要保持 BF16、D256、相同 GQA 头数、TND 累计长度和 `sparse_mode=3`，显式请求 `return_softmax_lse=True`，核对输出和每个有效 token、每个 head 的 LSE。V2 的参数名为 `num_query_heads`、`softmax_scale`、`actual_seq_qlen` 和 `actual_seq_kvlen`。上游有带 LSE 的因果 TND 测试，其 MLA 形状与本模型不同。若比较性能，应分别看主模型 prefill 与首次 MTP 的相同形状，并让 V1/V2 使用相同的缓冲策略。当前四组 AISBench 日志没有这种逐算子对照，无法给出这项迁移的提速比例。[V1 的 workspace 与输出接口](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/attention_v1.py#L667) · [V2 的对应接口](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/vllm_ascend/attention/attention_v1.py#L739) · [上游 V2 因果 TND 测试](https://github.com/vllm-project/vllm-ascend/blob/v0.30.0/tests/e2e/nightly/single_node/ops/singlecard_ops/test_mla_dcp_dim0_stride.py#L151)
 
 <a id="log-prompt"></a>
 
