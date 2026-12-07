@@ -59,28 +59,53 @@ Qwen 的全注意力层（FULL attention）用每个新位置的 query 与可见
 
 ### 哪些上游提交可能提高原生吞吐？OSCAR 用到了哪些改动？
 
-vLLM v0.23.0、v0.30.0 两个标签对应的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 的对应提交为 `5cb98caa`、`c09d3e20`。下表按提交差异和 v0.30 最终调用点核对普通 D256、无可学习 sink 的 Qwen FULL attention。OSCAR 对照版本为 perf `79c5461e` 和回退点 `a8b6485`。两版的 `csrc/` Git 树均为 `4b87dcd9c55a9b4175dee76ff2983f6aeba7333d`。[参考版本](reference_manifest.md)
+vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应 `5cb98caa`、`c09d3e20`。以下对照 910B4 上普通 D256、无可学习 sink 的 Qwen FULL 层。OSCAR perf 版 `79c5461e` 与当前候选基线 `a8b6485` 的 `csrc/` Git 树相同（`4b87dcd9`）。[参考版本](reference_manifest.md)
+
+#### 1. 新生成的 K/V 怎样写入缓存？
+
+**原生。** v0.23 和 v0.30 都在 attention 前写缓存。每个新 token 对应一个目标槽位 `slot = 块号 × 块长 + 块内偏移`。普通 decoder 取前 `num_actual_tokens` 行 K、V 和 slot。v0.23 调用 `_npu_reshape_and_cache`，v0.30 在 910B4 默认路径上将这三项输入整理为连续视图或张量，调用 `npu_scatter_pa_kv_cache(cache_mode="Norm")`，把 BF16 K/V 写入已有缓存的相应槽位。槽位 0 是有效位置，−1 表示跳过。更换算子后，每个有效槽位保存的 BF16 字节数相同。[原生写入顺序](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L1319) · [有效行裁切](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L1188) · [scatter 实现](../references/vllm-ascend-v0.30.0/vllm_ascend/device/device_op.py#L165) · [Ascend #11713 · af672dd6](https://github.com/vllm-project/vllm-ascend/commit/af672dd6e83812ea7c32e048cf94b8089c690e56)
+
+**OSCAR。** 有历史时，当前块读取压缩历史、旧窗口和本步 K/V，完成 attention，再调用 `store_aligned_int2_out` 写新行。这样，即使长块写满环形窗口，也能先读完本步所需的旧行。写核对已旋转的 K、V 分别裁剪、量化和打包，按 slot 找到物理页与页内位置。精确窗口另存未裁剪的旋转域 BF16 值和位置标签。符合条件的零历史尾段调用原生 FIA 计算，随后也由 OSCAR 写回。[先读后写](../oscar_ascend/integration/impl.py#L347) · [复用旋转结果](../oscar_ascend/integration/official_math.py#L55) · [写入压缩记录和窗口](../csrc/kernels/store_aligned_int2.cpp#L156)
+
+**32K 算例。** 固定两侧都实际复用 26,214 行，只比较剩余 6,554 行。在一层、一个 D256 KV 头上，原生保存 `6,554 × 1,024 = 6,711,296 B` 的新 K/V。OSCAR 写入 `6,554 × 144 = 943,776 B` 的历史记录，每行含 K、V 各 64 B 压缩码及 16 B 量化参数，窗口另计。两侧都跳过命中行的写入。这里计算记录大小，写入耗时还取决于量化、访存及实际送入写核的行数。
+
+#### 2. 启动时怎样把各层的页放进设备内存？
+
+**原生。** v0.23 用 `size` 和 `shared_by` 指定缓冲区大小以及哪些层共享它。v0.30 的规划器给出层名列表、起始偏移和两个字节步长。第 `i` 层中第 `b` 个块的起点为 `base + offset + i × layer_stride + b × block_stride`。Ascend runner 在布局满足紧密排列等条件时，分配一块底层内存，再切出各层视图。同一个块号在同一时刻只归一个缓存组使用，因此不同组可以安全地复用规划器指定的重叠区间。[描述符与地址公式](../references/vllm-v0.30.0/vllm/v1/kv_cache_interface.py#L1361) · [Ascend 分配与切片](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L5161) · [vLLM #51718 · 8bdc70ec](https://github.com/vllm-project/vllm/commit/8bdc70ec7b379279ec0152343239c2d50aced687)
+
+**OSCAR。** 插件读取同一份描述符，要求 `block_stride = 每页字节数`、`layer_stride = 块数 × 每页字节数`。它分配一块按字节寻址的设备内存，用 `narrow` 切出各层区间，起点相同的层复用同一个视图。GDN 在指定区间建立原生状态视图，FULL 层在自己的区间定位 INT2 历史、BF16 窗口和标签。第 2 项是两侧共同采用的启动期改动。服务处理 6,554 行后缀时沿用已分配的缓存，第 1、3 项才进入逐步读写路径。[OSCAR 描述符校验与视图](../oscar_ascend/integration/cache_release.py#L43) · [GDN 与 FULL 视图分派](../oscar_ascend/runtime.py#L870)
+
+#### 3. 已命中的历史页怎样进入 attention？
+
+**原生。** 第 2 项确定某层占用哪个区间，第 3 项确定 FIA 怎样读取该区间里的 K 和 V。v0.23 的普通混合布局可将 K 块集中存放、V 块集中存放。v0.30 对符合条件的共用缓冲区用 `as_strided` 建立视图。例如物理顺序为 `K0, V0, K1, V1` 时，K 视图跨过 V0 访问 K1，V 视图按相同步长访问 V1。这个分支要求逻辑形状为五维、首维为 2，缓冲区元素数与形状匹配。带页表的 FIA V1 接收 K/V 视图、页号和真实长度，可直接寻址各块。无页表的冷首块用本步 K/V，#17925 在该分支保留连续输入要求。旧版输入本来连续时，`.contiguous()` 也不会复制数据。[构造页视图](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L5891) · [按阶段选择页表与 K/V](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L831) · [FIA 连续性条件](../references/vllm-ascend-v0.30.0/vllm_ascend/device/device_op.py#L209) · [Ascend #14340 · 5fa57c55](https://github.com/vllm-project/vllm-ascend/commit/5fa57c55bb37861d3da0274fbf7a28d15d745b87) · [#17925 · cfb01b1c](https://github.com/vllm-project/vllm-ascend/commit/cfb01b1c83924a470d6a135e92326c7eb54eb546)
+
+**OSCAR。** 自定义核收到同一套逻辑页号。读取历史位置 `p` 时，先查该请求的 `block_table[p // 128]`，再把表项换算成物理页号和页内行。核按 KV 头读压缩记录，逐 tile 解包，以 FP32 的 `(code − zero) × scale` 重建 K/V，再转为 BF16 供矩阵乘使用。精确窗口直接读 BF16，本步 K/V 直接从输入取，三部分的 attention 结果用 FP32 合并。对那 6,554 个新 query，已复用的前缀仍是可见历史。原生分页 FIA 可以省去把跨步视图复制为连续张量的开销。OSCAR 直接读取压缩 tile，每行占用较少字节，每次访问仍须解包。同一请求的 query 满足成簇条件时可共享一次重建。[页号换算与压缩行读取](../csrc/kernels/attention_cv_official_decode.cpp#L285) · [历史解包](../csrc/kernels/attention_aligned_unpack.h#L77) · [簇内复用](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L548) · [三源计算与合并](../oscar_ascend/integration/impl.py#L298)
+
+233 条请求的原生启动日志记录了 attention block 从 768 变为 512 token，KV 容量从 625,620 变为 645,162 token。判断第 3 项节省了多少复制，还需要实际的 K/V 步长和复制耗时。#14340 单独比较过非连续 **GDN 状态**的读写方式，那个对照衡量的是 GDN 的 gather/scatter。[上游测试条件](https://github.com/vllm-project/vllm-ascend/commit/5fa57c55bb37861d3da0274fbf7a28d15d745b87)
+
+#### 4. decode 图怎样使用本步的长度和页表？
+
+**原生。** v0.23 已经能捕获 FIA V1，按 token 数保存任务参数、句柄和事件，并在回放时更新。v0.30 把原先由 attention 后端逐层维护的更新逻辑放入 `UpdatableGraph`。捕获时，runner 登记每层的 `FIA V1.out`、工作区、输出、任务句柄及事件。回放同一形状的图时，请求和序列长度可以变化。`FIAParamProvider` 从该层本步元数据取出累计 query 长度、各请求 KV 长度和页表，更新流把参数绑定到已捕获任务，事件协调更新与执行。这样可以复用图并让 FIA 读到本步请求的数据。这项重构在目标 910B4 上的耗时变化尚无分项实测。[v0.23 任务更新](https://github.com/vllm-project/vllm-ascend/blob/5cb98caaadeff42b5b62b996e34bb2aaa29d20fd/vllm_ascend/attention/attention_v1.py#L764) · [v0.30 任务注册](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L687) · [动态字段](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L487) · [更新流与事件](../references/vllm-ascend-v0.30.0/vllm_ascend/compilation/updatable_graph.py#L72) · [Ascend #16798 · 34bb51f9](https://github.com/vllm-project/vllm-ascend/commit/34bb51f93724c565362f5108f5226303e1b56cad)
+
+**OSCAR。** 目标模型的均匀 q4 验证步可捕获自定义 attention 核。runner 把本步的 query 起点、序列长度、页表和 slot 写入同一组设备缓冲。OSCAR 按捕获的形状核对缓冲的地址、步长及数据类型。核回放时从这些地址读新值，无需向 FIA 重绑主机长度参数。32K 请求的后缀 prefill 在本次 `FULL_DECODE_ONLY` 配置下不走目标 decode 图，后续 q1 草稿由 `enforce_eager=true` 直接执行。[OSCAR 图元数据绑定](../oscar_ascend/integration/metadata.py#L184) · [自定义后端的更新入口](../oscar_ascend/integration/impl.py#L55) · [目标图与草稿配置](../configs/target.json#L59)
+
+#### 其他相关提交
 
 | 上游改动 | 原生 910B4 的执行条件及可能收益 | OSCAR v0.30 的执行路径 | 提交 |
 |---|---|---|---|
-| 替换分页 KV 写算子 | 普通 BF16 写入从 `_npu_reshape_and_cache` 改为 `npu_scatter_pa_kv_cache(cache_mode="Norm")`。新 prefill 行、decode 行和验证行均会产生 K/V，写入时间直接影响这些步。两版普通 decoder 在调用写算子前都已按 `num_actual_tokens` 裁切 K/V 和 slot。 | **FULL 写端独立。** `store_aligned_int2_out` 写压缩码、量化参数、精确窗口和位置标签。冷首块使用原生 FIA 时也要走此写端。 | [Ascend #11713 · af672dd6](https://github.com/vllm-project/vllm-ascend/commit/af672dd6e83812ea7c32e048cf94b8089c690e56) |
-| 统一页分配描述符 | vLLM core 用层名、偏移、层步长和块步长描述底层存储。设备后端据此建立页视图。 | **继承描述符。** OSCAR 读取这些字段并分配空间，同时保留 INT2 历史区和 BF16 窗口区。 | [vLLM #51718 · 8bdc70ec](https://github.com/vllm-project/vllm/commit/8bdc70ec7b379279ec0152343239c2d50aced687) |
-| 混合模型分页视图及 FIA 读取 | #14340 支持跨步 K/V 视图，#17925 在无页表的 FIA 分支恢复了 `.contiguous()`。有页表时，FIA 可直接读取跨步视图。构造 block-first 视图要求 K/V 共用存储，张量有五个维度且首维为 2，缓冲区元素数与形状匹配。旧版张量已连续时，`.contiguous()` 也不会复制数据。原生启动记录的 attention block 从 768 降至 512，KV token 容量从 625,620 升到 645,162。记录未给出各层实际 stride。 | **FULL 历史读取独立。** 原生按页组织 BF16 K/V。OSCAR 从压缩页解包历史，单独读精确窗口，保留 2,304-token 联合边界。两版原生的普通分页 FULL 仍调用 FIA V1。 | [Ascend #14340 · 5fa57c55](https://github.com/vllm-project/vllm-ascend/commit/5fa57c55bb37861d3da0274fbf7a28d15d745b87) · [#17925 · cfb01b1c](https://github.com/vllm-project/vllm-ascend/commit/cfb01b1c83924a470d6a135e92326c7eb54eb546) |
-| 更新 decode 图中的 FIA 参数 | v0.23 已支持 `FIA V1.out` 捕获。v0.30 由 `FIAParamProvider` 和 `UpdatableGraph` 更新长度、页表等参数。影响范围是实际回放的目标模型 decode 图，草稿配置为 eager。 | **继承 runner 的图调度。** OSCAR 的 q4 验证和后续 q1 使用自定义 CV 核与固定地址元数据，绕过原生 FULL FIA 的任务更新。 | [Ascend #16798 · 34bb51f9](https://github.com/vllm-project/vllm-ascend/commit/34bb51f93724c565362f5108f5226303e1b56cad) |
 | 保留可复用的末个本地前缀块 | 单实例未配置 KV 连接器时，混合模型可以保留已验证 prompt 的末个完整匹配块，减少下次匹配后需执行的 query 行。实际收益取决于共同前缀长度和页驻留。 | **两侧都采用。** OSCAR 按自身联合页边界保存精确窗口和可读状态，两侧从同一规则获得的命中 token 数可以不同。 | [Ascend #16449 · 7f6c984b](https://github.com/vllm-project/vllm-ascend/commit/7f6c984b1204a3e2f11bf018f881193a6d7203b7) |
 | GDN 线性注意力预打包卷积权重 | 权重加载后准备卷积核所需排列，后续 GDN forward 可复用，省去每步重复整理权重。 | **两侧都采用。** GDN 调用原生实现。该提交处理静态模型权重，OSCAR 的 FULL 层仍须逐步打包新产生的 K/V。 | [Ascend #15590 · 3db3f931](https://github.com/vllm-project/vllm-ascend/commit/3db3f931e155da9b496febe8a42d9bd7d9f52849) |
 | GDN 的 Q/K/V 布局复制 | 对 K、V 头维相等且为 16 的倍数等适用形状，prefill 可从按头排列的卷积输出直接取得 Q/K/V 视图。decode 分别整理各分量，单 token 可省去复制。具体分支取决于本步元数据。 | **两侧都采用。** OSCAR 的 FULL 替换点位于 GDN 之外，GDN 仍执行 v0.30 的前向。两边触发各分支的次数取决于批形状。 | [Ascend #18727 · 9a137234](https://github.com/vllm-project/vllm-ascend/commit/9a137234427cb23c20dce994e896ae1487d4c557) |
 | 拆分同一步中的短 decode 与长 prefill | #11948 引入按阶段拆分 FIA，#14949 补充显式 batch-invariant 路径。普通 910B4 默认配置不满足 A5 硬件条件，摘要也未报告显式开启 batch-invariant。 | **OSCAR 使用自己的长短行分派。** 短行须在批首连续排列，每行最多 4 个 query，短段合计最多 128 个，后段须达到选核阈值。 | [Ascend #11948 · a7e05750](https://github.com/vllm-project/vllm-ascend/commit/a7e0575095585f7164d0df34a31b7014e339af03) · [#14949 · 923e372b](https://github.com/vllm-project/vllm-ascend/commit/923e372b9a40e70cc851a59e937b0c2aa38cd9ee) |
 
-正式版本的实现位置见[原生 writer 与 FIA](../references/vllm-ascend-v0.30.0/vllm_ascend/device/device_op.py#L144)、[原生 block-first 页视图](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L5891)、[原生图参数注册](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L687)、[OSCAR 的页和状态视图](../oscar_ascend/integration/cache_release.py#L86)及 [OSCAR 混批分派](../oscar_ascend/integration/mixed_decode_split.py#L31)。
 
 <a id="gsm8k-233-codec"></a>
 
 ### 哪些 attention 成本最值得查？
 
-1. **历史 K/V 的解包、反量化与 BF16 工作区写入。** 部分命中的第一步、冷请求的后续 chunk、q4 验证和 q1 草稿都会访问历史。OSCAR 按 256 个 KV 位置组织 tile，通过移位和掩码取出 INT2 码，按 FP32 `(code − zero) × scale` 重建 K/V，再转为 BF16 供 Cube 做 QK/PV。C4/C16 只在同请求、同 KV head、同历史范围且查询组齐全时共享本次重建。其他请求即使引用同一压缩页，也会各自重建。原生分页 FIA 直接读取 BF16 页。这一差异同时覆盖带历史的长短 query。[读侧解包](../csrc/kernels/attention_aligned_unpack.h#L77) · [C16 成簇条件](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L472) · [重建与发布](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L548) · [q4/q1 流水](../csrc/kernels/attention_cv_official_decode.cpp#L753)
-2. **新行的裁剪、量化、打包和窗口写入。** OSCAR 复用已旋转 K/V，对 K 和 V 分别排序裁剪、求 scale/zero、量化到 0–3 并打包。D256 下，每个 token、每个 KV head 的历史记录由 K 码 64 B、V 码 64 B 和四个 FP32 参数 16 B 组成，共 144 B。原生 BF16 K/V 为 1,024 B。OSCAR 另为符合条件的 sink/recent 行写入精确 BF16 K/V 与位置标签。通用写核先量化再跳过负 slot，padding 成本取决于实际送入 writer 的无效行数。零历史后缀已裁切实际行。两版 OSCAR 都采取上述写法。[已旋转 K/V 的复用](../oscar_ascend/integration/official_math.py#L55) · [量化和落页顺序](../csrc/kernels/store_aligned_int2.cpp#L137) · [零历史后缀](../oscar_ascend/integration/current_only_dispatch.py#L125)
-3. **历史、精确窗口与当前 K/V 的合并。** OSCAR 的一般路径分别准备三种来源的任务，在 FP32 中合并 partial 和 LSE，最后舍入、逆旋转并写回。合格的批尾零历史后缀能直接调用原生 FIA，无需读压缩历史。混批中的查询长度和排列决定 C4/C16 能共享多少次解包，也决定各来源实际执行多少任务。[任务范围](../csrc/kernels/attention_official_tasks.cpp#L145) · [合并、逆旋转和写回](../oscar_ascend/integration/impl.py#L324)
+1. **统计每次重建服务的 query 数。** C4/C16 在同请求、同 KV 头、同历史范围且查询组齐全时共享一个 256 位置的历史 tile。两个请求即便引用同一页，也会各自重建。应分别统计共享 tile 和独立 tile，以分辨相同命中率下的解包次数。[C16 成簇条件](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L472) · [q4/q1 流水](../csrc/kernels/attention_cv_official_decode.cpp#L753)
+2. **比较写核收到的行数和真正写入的行数。** OSCAR 的通用写核先量化，再跳过负 slot。若输入含 padding，会多做量化。零历史尾段已裁到实际 token 数，可与混批通用路径分开核对。[量化与 slot 检查顺序](../csrc/kernels/store_aligned_int2.cpp#L137) · [零历史尾段](../oscar_ascend/integration/current_only_dispatch.py#L69)
+3. **区分三路合并和零历史分支。** 通用路径把历史、窗口和本步 K/V 的 partial、LSE 用 FP32 合并，再舍入、逆旋转。符合条件的批尾零历史后缀可直接用当前 K/V 调用 FIA。比较设备耗时时应保留这两类步各自的次数。[任务范围](../csrc/kernels/attention_official_tasks.cpp#L145) · [合并与写回](../oscar_ascend/integration/impl.py#L324) · [混批分派](../oscar_ascend/integration/mixed_decode_split.py#L31)
 
 <a id="gsm8k-233-source-audit"></a>
 
