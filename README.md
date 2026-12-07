@@ -6,16 +6,7 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-当前候选使用方案 C 之前的 `checkpoint-v0.30@a8b6485`。下表比较 910B4 上同一组 233 条 GSM8K 请求。四次运行均采用 PD 合部、TP4，客户端并发上限为 32，输入总量为 8,530,103 token，输出总量为 119,296 token。
-
-| 服务 | v0.23 整轮 | v0.30 整轮 | 节省时间 | 整轮输出吞吐（token/s） | 吞吐提升 |
-|---|---:|---:|---:|---:|---:|
-| 原生 | 2,116.98 s | 1,585.23 s | 531.75 s | 56.35 → 75.25 | **33.54%** |
-| OSCAR | 1,668.28 s | 1,499.49 s | 168.79 s | 71.51 → 79.56 | **11.26%** |
-
-**两版之间可确认的 FULL attention 差异在分页 KV 读写。** vLLM-Ascend 的 #11713 把 910B4 上的原生 BF16 写入切换到 `npu_scatter_pa_kv_cache`。#14340 和 #17925 使分页 FIA 可以直接读取符合布局条件的 K/V 视图。普通 Qwen FULL 在两版都使用 FIA V1。OSCAR 采用新版 vLLM 的页分配描述符，有历史的 FULL 层继续执行自己的 INT2 读写、三源注意力和 FP32 合并。GDN 的卷积权重预打包则由两侧共同继承。现有日志缺少各项改动的设备耗时。[上游提交、执行条件与 OSCAR 对应路径](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-commits)
-
-**优先核查长历史的解包和反量化，其次核查新行的量化和打包。** 前缀命中会跳过命中行的前向与 KV 写入。剩余 query 和后续生成仍要读取这些行。OSCAR 按历史 tile 解包 K/V，以 FP32 scale 和 zero 重建数值，再转为 BF16 供 Cube 计算。同一查询簇可以复用本次重建，后续步再次访问同一前缀时仍需解包。写侧对新 K/V 做裁剪、量化并打包。通用写核完成量化后才检查无效 slot，传入 padding 时会有额外工作。[233 条请求的命中统计](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-serving) · [编解码调用点与判别指标](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-codec)
+当前候选使用方案 C 之前的 `checkpoint-v0.30@a8b6485`。在 910B4 的 233 条 GSM8K 请求上，PD 合部服务从 v0.23 升到 v0.30 后，原生整轮输出吞吐提高 33.54%，OSCAR 提高 11.26%。[原生与 OSCAR 的 FULL attention 对照：32K 前缀命中算例、上游提交与适用场景](docs/qwen27b_910b4_attention_32k.md)
 
 完整重放 5,000 token、按整页命中时，v0.30 单机路径可复用前 4,608 个已验证的 token。v0.23 的 MTP 路径会回退最后一个匹配块。按各自页大小计算，升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
 
