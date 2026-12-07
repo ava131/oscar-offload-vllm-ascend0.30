@@ -113,7 +113,8 @@ def test_qualifier_detects_cross_request_or_lse_errors_on_every_head(monkeypatch
 
     corrupt = False
 
-    def fake_fia(q, k, v, *, attention_out, softmax_lse, **kw):
+    def fake_fia(q, k, v, *, out, **kw):
+        attention_out, softmax_lse = out
         assert kw["input_layout"] == layout and kw["return_softmax_lse"]
         outputs, lses = [], []
         start = 0

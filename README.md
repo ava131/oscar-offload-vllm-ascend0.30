@@ -51,7 +51,9 @@ Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降
 
 ### 在 910B4 上验证 C 是否更快
 
-1. **在部署环境验证实际算子。** 已核对 torch-npu 2.10.0.post7 的 ARM64 发行包。底层 V2.out 接受命名缓冲 `attention_out`、`softmax_lse` 和可选 `workspace`。包内文档对不传独立 RoPE 张量的普通 TND 列出 128/192 的头维组合，并要求 `sparse_mode=3` 时逐行 Q 长度小于 KV 长度。本模型使用 D256 且逐行 Q/KV 等长，两项都超出该文档的约束，现场可能直接拒绝 C。先在空闲的目标卡组运行下面的命令。它完成安装和构建后单独测试各卡并退出。资格覆盖本模型每 rank 的 GQA（6 个 Q head、1 个 KV head）、单行、等长、变长、首次 MTP 代表形状、2,048 掩码边界与 16K 预算。检查缓冲地址、全输出有限性，以及独立 CPU 参考的 BF16 输出和逐 head FP32 LSE；短序列逐行核对，长序列抽查边界和内部位置。如果设备拒绝这个组合，命令会显示卡号、形状和底层错误。可显式选 V1 继续服务，或另行验证 B。[资格用例](tools/qualify_current_fia.py) · [torch-npu 发行包](https://pypi.org/project/torch-npu/2.10.0.post7/)
+1. **在部署环境验证实际算子。** torch-npu 2.10.0.post7 的 ARM64 运行库为 FIA V2 注册了 `Tensor[] out`。B/C 共用 `out=[native_output, native_lse]`，依次传入预分配的 BF16 注意力输出和 FP32 LSE。旧提交 `29ff027` 按 YAML 中的两个名字分别传参，导致卡 0 的首个资格用例在参数绑定阶段报 `missing value for argument 'out'`。当时 FIA 内核尚未执行。[vLLM-Ascend v0.30 调用示例](references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L779)
+
+   发行包文档对不传独立 RoPE 张量的普通 TND 列出 128/192 的头维组合，并要求 `sparse_mode=3` 时逐行 Q 长度小于 KV 长度，本模型使用 D256 且逐行 Q/KV 等长。先在空闲的目标卡组运行下面的资格验证，逐卡检查 GQA（每 rank 6 个 Q head、1 个 KV head）、单行、等长、变长、首次 MTP 代表形状、2,048 掩码边界及 16K 预算。用例检查输出地址和全输出有限性，并用独立 CPU 参考核对 BF16 输出和逐 head FP32 LSE；短序列逐行核对，长序列抽查边界和内部位置。若设备拒绝该几何，日志会给出卡号、形状和底层错误，可显式选 V1 继续服务，或另行验证 B。[资格用例](tools/qualify_current_fia.py) · [torch-npu 发行包](https://pypi.org/project/torch-npu/2.10.0.post7/)
 
    ```bash
    conda activate llm_deploy
@@ -104,7 +106,7 @@ Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降
 
 ### 验证范围
 
-- 本次 FIA 移植在 `llm_deploy` 中通过 138 项专项回归，覆盖 V1/B/C 分派与缓冲复用、资格记录、服务计数、AISBench 比较器，以及 v0.30 的缓存、MTP 和受保护源码。另与 `checkpoint-v0.30@a8b6485` 同环境核对启动、预设和源码保护三个测试文件，8 个既有失败用例相同，均来自旧候选配置或旧 C16 名称断言。主机测试使用模拟的 V2 设备调用；真机资格和整轮速度分别按上节验证。
+- FIA 输出参数修正后，`llm_deploy` 中 139 项专项回归通过。主机测试用 PyTorch dispatcher 复现旧参数错误，并用 CPU 测试算子核对 B/C 的缓冲地址、LSE 排列和调用次数。其余覆盖包括 V1/B/C 分派、资格记录、服务计数、AISBench 比较器以及 v0.30 的缓存和 MTP。此前与 `checkpoint-v0.30@a8b6485` 同环境核对启动、预设和源码保护三个测试文件，8 个既有失败用例相同，均来自旧候选配置或旧 C16 名称断言。真机资格和整轮速度分别按上节验证。[现场故障 #178](issue1_full_record.md#fia-v2-out-178)
 - 主机测试使用 conda 环境 `llm_deploy`，其中预装 vLLM 0.28.0、Torch 2.14.0。缓存、调度、MTP、构建复用及候选路由专项回归通过 166 项；BF16 参考计算、旋转、反量化和分派回归通过 140 项。移植测试直接执行上述两个 v0.30.0 标签的规划器、状态 reshape、block table、调度器、GDN 和 proposer 相关函数。从已初始化子模块的工作区运行核心移植测试可用 `TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q tests/test_release_cache_bridge.py tests/test_release_prefix_checkpoint.py tests/test_v030_runtime_hooks.py tests/test_compact_later_mtp.py::test_release_candidate_compacts_v030_predictor_through_native_decorator`。
 - 独立 conda 环境使用 Python 3.12、Torch 2.10.0+cpu 和 torch-npu 2.10.0.post7。v0.30.0 专项测试通过 63 项；实际参数解析器接受完整 candidate 命令，实际 KV spec 注册表接受 OSCAR FULL spec。已用本机 CANN **9.3.0** 和 GCC 13 针对 `ascend910b4` 编译、链接生产 AIC/AIV 核库及 Python 扩展，核对构建清单的 68 项能力并验证二次构建复用。仅有驱动桩的主机在核库加载时中止，算子装载及调用仍待 910B4 验证。上游镜像使用 CANN 9.2.1。
 - `llm_deploy` 全量 pytest 结果为 3,163 项通过、158 项失败、141 项跳过、8 项 setup 错误。逐项对比 `79c5461e` 在同一环境下的全量结果，158 个失败用例和 8 个 setup 错误在 perf 基线中也出现。部分历史用例断言 PC 默认关闭，与 perf 的目标配置冲突；8 个 setup 错误均缺少历史日志 `reports/target_64k_120_20261009.txt`。

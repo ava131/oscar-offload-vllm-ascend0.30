@@ -17,6 +17,8 @@
 
 # 症状速查表（报错关键字 → 条目编号）
 
+- C 资格验证在卡 0 首个用例报 `missing value for argument 'out'`，见 [#178](#fia-v2-out-178)。
+
 - native_exact交付后质量单轮38.58/44.19/35.71/38.58、API1173.43秒，用户要求弃用：见 #174；仅记录实测反馈，未将局部反例确认为现场全部根因。
 
 - 32K/64K性能通过，但127条PC质量集十轮top3四项仍落后：见 #173，原无历史精确current路径的额外旋转误差与native_exact政策。
@@ -28902,3 +28904,13 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 源码问题：无session的eager warmup绑定了永久stream身份，控制RPC的发布流也被当作模型提交流检查。修复将start/stop作为串行worker上的控制边界，发布前后device synchronize；start清理旧身份，首个采样模型step绑定stream，采样中仍拒绝第二提交流。停用前排空设备工作再发布disabled并排空，之后读取bank。start发布失败不安装session，native profiler启动后诊断失败则调用原生stop回滚。只改变显式诊断路径，不改生产核、图buffer地址、调度或数学。
 
 验证：50项主机测试通过，包括RPC与模型流不同、采样中换流拒绝、失败发布及两种native profile API回滚。未连接真机，现场start/stop与thread callback警告仍待验证。
+
+<a id="fia-v2-out-178"></a>
+
+## [178] 真机条目（2026-12-07）· FIA V2.out 在第一个用例缺少 out 参数
+
+用户回传的 910B4 日志中，`build-ops` 成功（108.34 秒）。随后 C 的 `qualify-current-fia` 在物理卡 0 的首个用例 `single lengths=(1,)` 报 `npu::npu_fused_infer_attention_score_v2() is missing value for argument 'out'`，9.51 秒后以 rc=1 退出。失败发生在 PyTorch 绑定参数时，该用例尚未进入 FIA 内核。
+
+现场算子声明的末尾是 `Tensor? workspace=None, Tensor[] out) -> (Tensor, Tensor)`，与目标 ARM64 torch-npu 2.10.0.post7 的编译库一致。原实现照生成用 YAML 把两个缓冲分别传为 `attention_out`、`softmax_lse`，因此缺少注册接口要求的 `out`。B/C 共用入口改用 `out=[native_output, native_lse]`，依次提供 BF16 注意力输出和 FP32 LSE。[vLLM-Ascend v0.30.0 的调用点](references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L779)
+
+`llm_deploy` 上使用相同签名的 PyTorch dispatcher 复现了旧调用的绑定错误，按列表传入后两份返回张量的地址均与预分配缓冲相同。修订后，D256 等长 Q/KV 因果 TND 的设备执行与数值仍待目标卡组资格验证，整轮性能待 AISBench 对照。[真机验证步骤](README.md#current-fia-910b4)

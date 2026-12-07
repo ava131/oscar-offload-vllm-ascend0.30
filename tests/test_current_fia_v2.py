@@ -1,4 +1,4 @@
-"""Archive #126/#148/#164: actual-row selection and V2 caller-owned buffers."""
+"""Archive #126/#148/#164/#178: actual-row selection and V2 caller-owned buffers."""
 import pytest
 import torch
 
@@ -27,7 +27,8 @@ def _args(ends, layout):
                 lse=torch.empty(t, h, 1), lse_scratch=torch.empty(t, h, 1))
 
 
-@pytest.mark.parametrize("layout,ends", [("TND", (2, 5)), ("BSND", (3, 6)), ("BSND", (1, 2))])
+@pytest.mark.parametrize("layout,ends", [
+    ("TND", (1,)), ("TND", (2, 5)), ("BSND", (3, 6)), ("BSND", (1, 2))])
 def test_raw_out_schema_mask_lse_order_and_stable_pointers(monkeypatch, layout, ends):
     args = _args(ends, layout)
     heads, batch, size = args["heads"], len(ends), ends[0]
@@ -37,9 +38,9 @@ def test_raw_out_schema_mask_lse_order_and_stable_pointers(monkeypatch, layout, 
     monkeypatch.setattr(fia, "_v1_mask", lambda dev: raw_mask)
     calls = []
 
-    def out(q, k, v, *, input_layout, num_query_heads, num_key_value_heads, softmax_scale,
-            atten_mask, sparse_mode, next_tokens, return_softmax_lse, attention_out,
-            softmax_lse, **lengths):
+    def kernel(q, k, v, *, input_layout, num_query_heads, num_key_value_heads, softmax_scale,
+               atten_mask=None, sparse_mode=0, next_tokens, return_softmax_lse, out, **lengths):
+        attention_out, softmax_lse = out
         calls.append(input_layout)
         assert num_query_heads == heads and num_key_value_heads == 1
         assert softmax_scale == 256 ** -.5 and next_tokens == 0 and return_softmax_lse
@@ -51,7 +52,7 @@ def test_raw_out_schema_mask_lse_order_and_stable_pointers(monkeypatch, layout, 
         else:
             assert sparse_mode == 0 and atten_mask is None
         if layout == "TND":
-            assert lengths == {"actual_seq_qlen": ends, "actual_seq_kvlen": ends}
+            assert lengths == {"actual_seq_qlen": list(ends), "actual_seq_kvlen": list(ends)}
             assert q.shape == (ends[-1], heads, 256) and k.shape == (ends[-1], 1, 256)
             assert softmax_lse.data_ptr() == args["lse"].data_ptr()
             softmax_lse.copy_(sequence_head_lse)
@@ -66,7 +67,20 @@ def test_raw_out_schema_mask_lse_order_and_stable_pointers(monkeypatch, layout, 
         attention_out.fill_(1)
         return attention_out, softmax_lse
 
-    monkeypatch.setattr(fia, "_out_op", lambda _: out)
+    # Exercise PyTorch argument binding against the post7 binary's keyword
+    # types and defaults used here, including its single Tensor[] out.
+    namespace = f"oscar_fia_abi_{layout.lower()}_{ends[-1]}"
+    lib = torch.library.Library(namespace, "DEF")
+    lib.define("fia.out(Tensor query, Tensor key, Tensor value, *, Tensor? atten_mask=None, "
+               "SymInt[]? actual_seq_qlen=None, SymInt[]? actual_seq_kvlen=None, "
+               "int num_query_heads=1, int num_key_value_heads=0, float softmax_scale=1., "
+               "int next_tokens=2147483647, str input_layout=\"BSH\", int sparse_mode=0, "
+               "bool return_softmax_lse=False, Tensor? workspace=None, Tensor[] out) -> (Tensor, Tensor)")
+    lib.impl("fia.out", kernel, "CPU")
+    op = getattr(torch.ops, namespace).fia.out
+    with pytest.raises(RuntimeError, match="missing value for argument 'out'"):
+        op(args["query"], args["key"], args["value"], attention_out=args["output"], softmax_lse=args["lse"])
+    monkeypatch.setattr(fia, "_out_op", lambda _: op)
     try:
         output, lse = fia.current_fia_v2_out(**args)
     finally:
@@ -101,8 +115,10 @@ def test_rejects_invalid_arguments_before_enqueue(monkeypatch, fault, expected):
 
 def test_replacement_of_out_buffer_fails_closed(monkeypatch):
     args = _args((1, 2), "BSND")
-    monkeypatch.setattr(fia, "_out_op", lambda _: lambda *qkv, **kw:
-                        (kw["attention_out"].clone(), kw["softmax_lse"]))
+    def replace_output(*qkv, out, **kwargs):
+        return out[0].clone(), out[1]
+
+    monkeypatch.setattr(fia, "_out_op", lambda _: replace_output)
     with pytest.raises(fia.CurrentAttentionError, match="replaced"):
         fia.current_fia_v2_out(**args)
 

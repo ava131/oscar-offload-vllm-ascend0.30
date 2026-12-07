@@ -1,6 +1,7 @@
 """Qualified, eager FIA V2 output buffers for a zero-history current suffix.
 
 Archive #126/#148/#164: keep exact real tokens, BF16 output and full LSE.
+Archive #178: the post7 dispatcher takes both destinations in one Tensor[] out.
 Only the explicit comparator B selects the old operator for unequal rows.
 """
 import math
@@ -114,7 +115,7 @@ def current_fia_v2_out(query, key, value, cumulative, *, heads, kv_heads, scale,
         num_key_value_heads=kv_heads, softmax_scale=float(scale),
         atten_mask=_causal_mask(device) if mask_required else None,
         sparse_mode=3 if mask_required else 0, next_tokens=0, return_softmax_lse=True,
-        attention_out=native_output, softmax_lse=native_lse, **lengths)
+        out=[native_output, native_lse], **lengths)
     _check_tensor(result, output_shape, torch.bfloat16, device)
     _check_tensor(result_lse, native_lse_shape, torch.float32, device)
     if result.data_ptr() != output_ptr or result_lse.data_ptr() != lse_ptr:

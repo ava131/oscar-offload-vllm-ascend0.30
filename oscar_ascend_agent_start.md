@@ -602,6 +602,7 @@ M_runtime_extra_peak = 旋转常量 + 算子 workspace + MTP 必要暂存
 
 | 历史现象 | 必须落实的检查与处理 |
 | --- | --- |
+| [#178](issue1_full_record.md#fia-v2-out-178) FIA V2 首次调用缺少 `out` | 在主机用注册签名 `Tensor[] out` 检查 B/C 绑定，随后在目标卡组核对 D256 数值。 |
 | #163续审：PC align的warm spec-width prefill读错GDN状态 | 保留真实prefill分类与第0列最终提交，阻止误入decode图；normal decode/dummy/capture保持。末尾预算、prefix命中、跨块预处理、conv/SSM与下一decode成链验证，不用总输入长度分界。 |
 | #173/#174 四指标精度不合格；native_exact方案无有效模型交付 | 默认撤下该policy并清除旧配置残留，保留失败证据；局部旋转误差改善不能替代四项质量与两性能场景共同验收。 |
 | #172 长输入改善而短输入回归 | 不将某个prefill helper直接移入共用decode；拆开实际执行阶段，保住已达标基底。所有长度使用相同组合，禁止按输入/context/历史长度切版本；两端目标必须同时成立。源码身份与实际路由测试防止生成链混回撤下项。 |
@@ -1488,6 +1489,8 @@ root@node93:/workspace/benchmark-3.1-20260119-master# tail -f /workspace/codex_o
 ---
 
 ## 附录 E：kimi_oscar 首轮 13 轮真机故障速查（2026-09-18，档案 [74]~[86] 的索引卡）
+
+v0.30 后续真机故障见 [#178 · FIA V2.out 在参数绑定时失败](issue1_full_record.md#fia-v2-out-178)。
 
 > 本表是第 0.6 节的证据底子。每一轮 = 症状 → 根因 → 修复 commit → 档案条目。**新项目写码前先过一遍本表，确认每一类的结构性规避已经内建。**
 
