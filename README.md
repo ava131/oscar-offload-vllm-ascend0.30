@@ -51,6 +51,8 @@ Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降
 
 ### 在 910B4 上验证 C 是否更快
 
+**2026-12-07 现场结果：C 已通过 910B4 卡 0–3 的算子资格验证。** 服务端报告 `mode=c status=passed source=device`，资格阶段耗时 23.32 秒。每卡 8 个用例都通过了预分配输出地址、全输出有限性及参考数值检查。使用同一台机器、卡组和软件环境时，正式服务可直接复用 `artifacts/current_fia/c-0-1-2-3.json`，从第 2 步开始做 V1/C 对照。23.32 秒是整套验证耗时，AISBench 吞吐、整轮耗时和模型质量需分别测量。[现场故障与复验记录](issue1_full_record.md#fia-v2-out-178)
+
 1. **在部署环境验证实际算子。** torch-npu 2.10.0.post7 的 ARM64 运行库为 FIA V2 注册了 `Tensor[] out`。B/C 共用 `out=[native_output, native_lse]`，依次传入预分配的 BF16 注意力输出和 FP32 LSE。旧提交 `29ff027` 按 YAML 中的两个名字分别传参，导致卡 0 的首个资格用例在参数绑定阶段报 `missing value for argument 'out'`。当时 FIA 内核尚未执行。[vLLM-Ascend v0.30 调用示例](references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L779)
 
    发行包文档对不传独立 RoPE 张量的普通 TND 列出 128/192 的头维组合，并要求 `sparse_mode=3` 时逐行 Q 长度小于 KV 长度，本模型使用 D256 且逐行 Q/KV 等长。先在空闲的目标卡组运行下面的资格验证，逐卡检查 GQA（每 rank 6 个 Q head、1 个 KV head）、单行、等长、变长、首次 MTP 代表形状、2,048 掩码边界及 16K 预算。用例检查输出地址和全输出有限性，并用独立 CPU 参考核对 BF16 输出和逐 head FP32 LSE；短序列逐行核对，长序列抽查边界和内部位置。若设备拒绝该几何，日志会给出卡号、形状和底层错误，可显式选 V1 继续服务，或另行验证 B。[资格用例](tools/qualify_current_fia.py) · [torch-npu 发行包](https://pypi.org/project/torch-npu/2.10.0.post7/)

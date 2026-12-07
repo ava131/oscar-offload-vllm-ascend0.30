@@ -28913,4 +28913,6 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 
 现场算子声明的末尾是 `Tensor? workspace=None, Tensor[] out) -> (Tensor, Tensor)`，与目标 ARM64 torch-npu 2.10.0.post7 的编译库一致。原实现照生成用 YAML 把两个缓冲分别传为 `attention_out`、`softmax_lse`，因此缺少注册接口要求的 `out`。B/C 共用入口改用 `out=[native_output, native_lse]`，依次提供 BF16 注意力输出和 FP32 LSE。[vLLM-Ascend v0.30.0 的调用点](references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L779)
 
-`llm_deploy` 上使用相同签名的 PyTorch dispatcher 复现了旧调用的绑定错误，按列表传入后两份返回张量的地址均与预分配缓冲相同。修订后，D256 等长 Q/KV 因果 TND 的设备执行与数值仍待目标卡组资格验证，整轮性能待 AISBench 对照。[真机验证步骤](README.md#current-fia-910b4)
+`llm_deploy` 上使用相同签名的 PyTorch dispatcher 复现了旧调用的绑定错误，按列表传入后两份返回张量的地址均与预分配缓冲相同。
+
+2026-12-07 真机复验。用户回传 `logs/20261207T090305.876515Z/qualify-current-fia.log` 的相位摘要，`build-ops` 与 `qualify-current-fia` 均以 rc=0 退出。C 在物理卡 0、1、2、3 上报告 `status=passed source=device`，已写入 `artifacts/current_fia/c-0-1-2-3.json`。D256、逐请求 Q/KV 等长的因果 TND 通过每卡 8 个用例，包括变长请求组及总计 16,384 token 的输入。资格阶段共 23.32 秒。此次回传覆盖算子执行和容差检查，整轮速度及模型质量待服务对照。[真机验证步骤](README.md#current-fia-910b4)
