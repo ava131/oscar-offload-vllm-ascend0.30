@@ -6,11 +6,20 @@
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-Qwen3.8-27B 从 v0.23 升到 v0.30，哪种服务的 AISBench 整轮耗时下降更多，取决于数据集。用户在其他数据集观察到**原生提升更大**。在有四组日志摘要的 `32k_228` 上（228 个请求，客户端并发 32），**OSCAR 提升更大**，整轮缩短 **251.39 秒（14.16%）**，原生缩短 **43.59 秒（2.38%）**。中文问答给出这组实测，并用 2,000 和 5,000 token 的共享前缀说明为什么两类负载可能得到不同排序。[跨数据集分析与六个原问](docs/qwen27b_v023_v030_aisbench_qa.md)
+**已回退到方案 C 之前的 `checkpoint-v0.30@a8b6485`。** 正式服务直接使用页首的 candidate 命令。下表是用户提供的 233 条 GSM8K 请求的 AISBench 实测，每组均成功 233 条，共 8,530,103 个输入 token，每条生成 512 个 token。
+
+| 233 条请求 | v0.23 整轮 | v0.30 整轮 | 节省 | 每请求平均 TTFT 缩短 | 平均 TPOT 缩短 |
+|---|---:|---:|---:|---:|---:|
+| 原生 | 2,116.98 s | 1,585.23 s | **531.75 s（25.12%）** | **49.503 s** | 40.8 ms |
+| OSCAR | 1,668.28 s | 1,499.49 s | **168.79 s（10.12%）** | **2.243 s** | 41.6 ms |
+
+原生多节省 **362.96 秒**，OSCAR v0.30 仍比原生 v0.30 早 **85.74 秒**完成。两边每请求首 token 后的耗时都缩短约 21 秒。**升级收益的差距集中在首 token 之前。** 源码中最直接的分界位于 FULL 层的带历史 prefill。原生升级了 BF16 KV 的写入、页视图和 FIA 读取路径；OSCAR 在命中前缀或续算长输入时仍用 perf 分支的 INT2 读取、三源注意力和 LSE 合并。主模型 dense FFN 则直接调用 v0.30 实现。现有客户端日志无法将 TTFT 的差值分摊给某个设备算子。[逐路径源码、适用条件和判别方法](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-source-audit)
+
+此前的 `32k_228` 是另一份负载，结论方向相反。该组中 OSCAR 整轮缩短 251.39 秒（14.16%），原生缩短 43.59 秒（2.38%）。两组分别归档。[228 条请求的日志与六个原问](docs/qwen27b_v023_v030_aisbench_qa.md)
 
 在完整重放 5,000-token 输入的整页算例中，v0.30 单机路径允许复用到本地已验证的第 4,608 个 token。v0.23 的 MTP 路径会回退最后一个匹配块，因此升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
 
-在 910B4 candidate 中，零历史 current-only 后缀的原生 FIA V1 可评估迁移至 FIA V2；q1/q4、C4、C16 自定义注意力核内部已用 Ascend C `SoftmaxFlashV2`。扩展 ABI、实际调用阶段及逐项收益见[算子 V1/V2 对照](docs/qwen27b_v023_v030_aisbench_qa.md#operator-interfaces)。
+当前 910B4 candidate 对满足条件的零历史后缀调用原 FIA V1。q1/q4、C4、C16 自定义注意力核内部已用 Ascend C `SoftmaxFlashV2`。[算子 V1/V2 对照](docs/qwen27b_v023_v030_aisbench_qa.md#operator-interfaces)
 
 本分支从 `codex/oscar-perf-profile@79c5461e` 移植，目标为 **Ascend 910B4，TP4**。vLLM 和 vLLM-Ascend 均固定到 **v0.30.0 正式标签**，提交分别为 `ced6857afa0e`、`c09d3e20b9c4`。Ascend 的 910B Dockerfile 也指定 vLLM v0.30.0。上游镜像使用 Python 3.12、CANN 9.2.1，Ascend 依赖清单指定 Torch 2.10.0、torch-npu 2.10.0.post7、triton-ascend 3.6.0.post2。项目编译目标取 `configs/target.json` 中的 **`ascend910b4`**。两个只读源码子模块可用 `git submodule update --init --depth 1` 取到 `references/`。部署使用当前 Python 环境中已安装的发行版。[完整提交及参考目录](docs/reference_manifest.md)
 
