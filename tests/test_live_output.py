@@ -238,6 +238,8 @@ def test_compact_keeps_unexpected_startup_and_hccl_errors():
         "Capturing CUDA graphs ERROR STARTUP_WAIT elapsed=286.0 health=<urlopen error [Errno 111] Connection refused>", state)
     assert phase._compact_should_mirror(
         "(Worker_TP0 pid=2) ERROR 09-23 05:22:59 [platform.py:1277] HCCL timeout", state)
+    assert phase._compact_should_mirror("[oscar] CURRENT_FIA_QUAL mode=c status=passed", state)
+    assert phase._compact_should_mirror("(Worker_TP0 pid=11) [oscar-fia] SUMMARY {}", state)
     assert phase._compact_should_mirror("SERVICE_ERROR ServiceProbeError: startup failed", state)
     assert phase._compact_should_mirror("[oscar] CLEANUP_END owned_server complete=False exit=1", state)
 

@@ -3,14 +3,38 @@
 # #127/#128：绑定原生910B4的BF16状态精度，原生页容量与MTP视图继续由原生spec决定。
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from .model_config import add_model_arguments, apply_model_options, resolve_mamba_cache_dtypes
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def current_fia_qualification_argv(config_path: Path, mode: str, *, check=False) -> list[str]:
+    args = [sys.executable, "-m", "tools.qualify_current_fia", "--target", str(config_path), "--mode", mode]
+    return args + (["--check"] if check else [])
+
+
+def _announce_current_fia(mode: str, cache: dict) -> None:
+    # The compiler namespace is mode-specific. Compare the underlying config
+    # and build independently so the two benchmark arms can be matched.
+    identity = json.loads(Path(cache["identity_file"]).read_text())
+    config = dict(identity["config"])
+    config.pop("current_fia_mode", None)
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    print("[oscar-fia] CONFIG " + json.dumps({
+        "mode": mode, "qualification": "control" if mode == "v1" else "passed",
+        "control_config_sha256": digest(config),
+        "implementation": digest([identity["source"]["sha256"], identity["build"], identity["versions"]]),
+    }, separators=(",", ":")), flush=True)
 
 
 def diagnose_guard_enabled(config: dict) -> bool:
@@ -136,6 +160,15 @@ def main(argv=None) -> int:
 def _run_service(config: dict, config_path: Path, command: list[str], *, native: bool) -> int:
     from .startup_threads import serving_env, THREAD_ENV
     env = serving_env(target_env(config))
+    mode = None if native else config.get("current_fia_mode")
+    if mode is not None and mode not in ("v1", "b", "c"):
+        raise ValueError(f"unknown current_fia_mode: {mode}")
+    if mode in ("b", "c"):
+        # Keep hardware/driver inspection isolated from the pre-fork server.
+        rc = subprocess.run(current_fia_qualification_argv(config_path, mode, check=True),
+                            cwd=ROOT, env=env).returncode
+        if rc:
+            return rc
     for key in THREAD_ENV:
         os.environ.pop(key, None)
     print("[oscar] SERVING_THREADS native_default=1", flush=True)
@@ -143,6 +176,8 @@ def _run_service(config: dict, config_path: Path, command: list[str], *, native:
     # before plugin/torch/vLLM imports; keep the complete serving argv unchanged.
     from .compile_cache import select_compile_cache
     cache = select_compile_cache(config, native=native, env=env)
+    if mode is not None:
+        _announce_current_fia(mode, cache)
     print("[oscar] COMPILE_CACHE " + json.dumps(cache, separators=(",", ":")), flush=True)
     if "OSCAR_PASSIVE_TIMING_CONTROL" not in env:
         os.environ.pop("OSCAR_PASSIVE_TIMING_CONTROL",None)

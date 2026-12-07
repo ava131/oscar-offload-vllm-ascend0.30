@@ -8,6 +8,7 @@ import pytest
 
 from tools import install_serve
 from tools.phase import PhaseResult
+from tools import target_cli
 
 
 def config_file(tmp_path, enabled=False):
@@ -119,3 +120,57 @@ def test_build_failure_preserves_rc_and_prevents_exec(monkeypatch, tmp_path):
     assert install_serve.main(["--config", str(path), "--log-dir", str(logs),
                                "--variant", "candidate"]) == 7
     assert json.loads((logs / "status.json").read_text())["status"] == "failed"
+
+
+@pytest.mark.parametrize("mode", ["b", "c"])
+def test_fia_qualification_only_runs_on_selected_cards_and_exits(mode, monkeypatch, tmp_path):
+    path = config_file(tmp_path)
+    logs = tmp_path / "qual"
+    phases = []
+
+    def run(name, command, *, env, **kwargs):
+        phases.append(name)
+        effective = json.loads((logs / "effective-target.json").read_text())
+        assert effective["current_fia_mode"] == mode
+        assert env["ASCEND_RT_VISIBLE_DEVICES"] == "4,5,6,7"
+        if name == "qualify-current-fia":
+            assert command == target_cli.current_fia_qualification_argv(logs / "effective-target.json", mode)
+        return PhaseResult(name, command, 0, 0.0, False, False, str(logs / name), True)
+
+    monkeypatch.setattr(install_serve, "run_phase", run)
+    rc = install_serve.main(["--config", str(path), "--log-dir", str(logs), "--qualify-current-fia", mode,
+                             "--rear-cards"], serve=lambda *args: pytest.fail("qualification started a service"))
+    assert rc == 0
+    assert phases == ["build-dependencies", "install-plugin", "build-ops", "qualify-current-fia"]
+    assert json.loads((logs / "status.json").read_text())["status"] == "qualified"
+
+
+@pytest.mark.parametrize("mode", ["b", "c"])
+def test_fia_refuses_unqualified_service_before_importing_engine(mode, monkeypatch, tmp_path):
+    path = config_file(tmp_path)
+    config = json.loads(path.read_text())
+    config["current_fia_mode"] = mode
+    calls = []
+    def reject(command, **kwargs):
+        calls.append(command)
+        assert kwargs["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "0,1,2,3"
+        return target_cli.subprocess.CompletedProcess(command, 3)
+    monkeypatch.setattr(target_cli.subprocess, "run", reject)
+    assert target_cli._run_service(config, path, [], native=False) == 3
+    assert calls == [target_cli.current_fia_qualification_argv(path, mode, check=True)]
+
+
+def test_fia_arms_have_same_benchmark_identity_except_mode(tmp_path, capsys):
+    path = tmp_path / "identity.json"
+    def banner(mode, budget):
+        identity = {"config": {"current_fia_mode": mode, "max_num_batched_tokens": budget},
+                    "source": {"sha256": "src"}, "build": {"artifacts": {}}, "versions": {"torch": "v"}}
+        path.write_text(json.dumps(identity))
+        target_cli._announce_current_fia(mode, {"identity_file": str(path)})
+        return json.loads(capsys.readouterr().out.removeprefix("[oscar-fia] CONFIG "))
+    v1 = banner("v1", 16384)
+    c = banner("c", 16384)
+    assert v1["qualification"] == "control" and c["qualification"] == "passed"
+    assert v1["control_config_sha256"] == c["control_config_sha256"]
+    assert v1["implementation"] == c["implementation"]
+    assert c["control_config_sha256"] != banner("c", 8192)["control_config_sha256"]

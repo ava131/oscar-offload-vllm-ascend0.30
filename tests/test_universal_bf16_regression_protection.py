@@ -54,6 +54,10 @@ def without_finite_candidate(path, source):
     # pins below; any unlisted scheduling/math/ABI edit still fails the hash.
     # This round adds separate resident/lazy kernels and an opt-in diagnostic
     # proxy. Reverse reviewed exact hunks before the older pinned overlays.
+    fia = json.loads((ROOT / 'tests/fixtures/current_fia_host_overlay.json').read_text())
+    for new, old in fia.get(path, []):
+        assert source.count(new) == 1, path
+        source = source.replace(new, old)
     pipeline = json.loads((ROOT / 'tests/fixtures/attention_pipeline_host_overlay.json').read_text())
     for new, old in pipeline.get(path, []):
         assert source.count(new) == 1, path
@@ -138,6 +142,7 @@ def test_candidate_configuration_matches_accepted_performance_base(prefix):
     expected = json.loads((ROOT / 'reports/precision_stability_20261028/accepted_candidate_config.json').read_text())
     expected['enable_prefix_caching'] = prefix
     expected['experimental_compact_all_later_mtp'] = True
+    expected['current_fia_mode'] = 'c'
     expected['experimental_cluster_finite_fastpath'] = True
     from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
     expected.update({flag:True for flag in (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS)})

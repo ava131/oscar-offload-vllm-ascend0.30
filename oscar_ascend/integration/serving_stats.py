@@ -126,7 +126,9 @@ def console_record(row):
         "[oscar-stats] cache total: " + " ".join(
             f"{label}={number(shares.get(key), 1, 100, '%')}"
             for label, key in (("local", "local_tokens"), ("external", "external_tokens"), ("fresh", "fresh_tokens")))
-        + f" | full-hit={count(full, 'N')} logits-only={count(cohorts.get('logits_only', {}), 'N')}",
+        + f" | full-hit={count(full, 'N')} logits-only={count(cohorts.get('logits_only', {}), 'N')}"
+        + " | " + " ".join(f"{key}={count(total, key)}" for key in
+                           ("cache_accounted_requests", "local_tokens", "external_tokens", "fresh_tokens")),
         f"[oscar-stats] full-hit total: TTFT={number(full.get('mean_ttft_s'), 2, suffix='s')} "
         f"E2E={number(full.get('mean_e2e_s'), 2, suffix='s')} "
         f"TPOT={number(full.get('mean_tpot_s'), 1, 1000, 'ms')} | "

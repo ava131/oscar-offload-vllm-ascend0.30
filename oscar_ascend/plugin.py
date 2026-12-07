@@ -860,6 +860,8 @@ _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 
 def _patch_internal_profile_rpc(module):
     """Flush on serialized native worker RPC, including when inference is idle."""
+    from .integration.current_fia_stats import install_worker_hooks
+    install_worker_hooks(module, _patch)
     if not os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
         return
     cls = getattr(module, "NPUWorker", None) or getattr(module, "Worker", None)

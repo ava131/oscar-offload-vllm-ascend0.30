@@ -16,6 +16,8 @@ from dataclasses import replace
 import torch
 
 from .current_attention import guard_current_slots, native_current_partial
+from .current_fia_v2 import current_fia_layout, current_fia_v2_out
+from .current_fia_stats import record_current_fia
 from .guard_diag import run_status_guard
 from .metadata import slice_window_map
 from .runtime_api import OscarReadinessError
@@ -99,15 +101,37 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
             attention_q,attention_k,attention_v=rotate_inputs(ops,state,q,k,v,slots,current_only=True)
         else:
             attention_q,attention_k,attention_v=q,k,v
-        current,lse=native_current_partial(attention_q,attention_k,attention_v,plan.cumulative,
-                                           heads=h,kv_heads=hk,scale=impl.scale)
+        mode = impl.provider.config.get("current_fia_mode", "v1")
+        layout = current_fia_layout(mode, plan.cumulative)
+        if layout is None:
+            current,lse=native_current_partial(attention_q,attention_k,attention_v,plan.cumulative,
+                                               heads=h,kv_heads=hk,scale=impl.scale)
+        else:
+            if not official_math:
+                raise OscarReadinessError("current FIA V2 needs the candidate rotated buffers")
+            # rotate_inputs has copied the validated Q to query_input. Its
+            # BF16 rotation buffer can now receive FIA output. K/V stay live
+            # until store_current. final_lse is scratch until final inverse.
+            current, lse = current_fia_v2_out(
+                attention_q, attention_k, attention_v, plan.cumulative,
+                heads=h, kv_heads=hk, scale=impl.scale, layout=layout,
+                output=workspace.query_rot_bf16[:fresh], lse=workspace.lse[:fresh].unsqueeze(-1),
+                lse_scratch=workspace.final_lse[:fresh].unsqueeze(-1) if layout == "BSND" else None)
+        record_current_fia(mode=mode, stage="mtp" if first_draft else "main",
+                           lengths=plan.cumulative, api="v1" if layout is None else "v2")
     with phase('current_only_copy',**fields):
         if lse.dtype not in (torch.float16,torch.bfloat16,torch.float32):
             raise OscarReadinessError('current-only kernel received an unsupported native LSE dtype')
         # Canonical ND buffers, matching the existing copy into partials.
         # Q rotation is unused in this zero-history suffix; its status arena
         # can hold the temporary FP32 LSE after the prefix guard has executed.
-        if official_math:
+        if layout is not None:
+            # Same-stream FIA has consumed Q. Use its now-dead input arena
+            # for the inverse, keeping FIA output intact until matmul reads it.
+            from .official_math import finalize_rounded_output
+            finalize_rounded_output(ops, state, current, lse, output[cut:actual],
+                                    inverse=workspace.query_input[:fresh])
+        elif official_math:
             from .official_math import finalize_output
             workspace.lse[:fresh].copy_(lse.squeeze(-1))
             finalize_output(ops,state,current.view(fresh,h,d),workspace.lse[:fresh],

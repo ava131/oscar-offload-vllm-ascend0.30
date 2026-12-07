@@ -310,7 +310,8 @@ def test_console_empty_partial_populated_and_immutable(monkeypatch):
     assert len(calls) == 1 and calls[0][1] == {"flush": True}
     assert calls[0][0][0] == (
         "[oscar-stats] requests: total=120 (+8/30s) pending=27 | reuse=90/100 (90.0%)\n"
-        "[oscar-stats] cache total: local=46.2% external=23.8% fresh=30.0% | full-hit=18 logits-only=7\n"
+        "[oscar-stats] cache total: local=46.2% external=23.8% fresh=30.0% | full-hit=18 logits-only=7"
+        " | cache_accounted_requests=100 local_tokens=462 external_tokens=238 fresh_tokens=300\n"
         "[oscar-stats] full-hit total: TTFT=0.80s E2E=23.85s TPOT=45.1ms | decode batches/30s=145")
     assert row == before
     for fields in (dict(dropped_records=2), dict(persistence_error="bad\nerror"),

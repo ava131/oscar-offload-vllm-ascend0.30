@@ -103,6 +103,9 @@ def variant_config(config: dict, variant: str | None) -> dict:
     if selected.get('oscar_dequant_policy', 'native_phase') not in ('native_phase', 'fp32_metadata'):
         raise ValueError('oscar_dequant_policy must be native_phase or fp32_metadata')
     if variant == "candidate":
+        mode = selected.setdefault("current_fia_mode", "c")
+        if mode not in ("v1", "b", "c"):
+            raise ValueError("current_fia_mode must be v1, b or c")
         selected['oscar_dequant_policy'] = 'fp32_metadata'
         # Recipe4's proxy-fitted clip table regressed user model quality.
         # The fixed candidate entrypoint restores recipe3 even when its
@@ -114,6 +117,7 @@ def variant_config(config: dict, variant: str | None) -> dict:
         else:
             selected.pop("rotation_variant", None)
     elif variant in {"baseline", "native"}:
+        selected.pop("current_fia_mode", None)
         selected.pop('oscar_dequant_policy', None)
         selected.pop("rotation_variant", None)
         selected.pop("rotation_k_clip", None)
@@ -241,6 +245,7 @@ def runtime_feature_summary(config: dict, variant: str | None) -> dict:
     from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask, official_cv_operator
     cluster_mask = cluster_optimization_mask(config)
     return {"variant":variant,"optimizations":variant_features(config),
+            "current_fia_mode": config.get("current_fia_mode"),
             "cluster_optimization_mask": cluster_mask,
             **({"cluster_operators": [official_cv_operator(f"attention_cv_official_cluster{size}_out", config)
                                       for size in (4, 16)]}
