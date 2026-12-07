@@ -1,29 +1,25 @@
 # OSCAR Ascend 外部适配工程
 
-固定优化交付入口：`git pull --ff-only && bash scripts/install_serve.sh --variant candidate`。每轮实现均须同步编译、候选配置和实际算子路由；直启与probe共用`tools/serving_variants.py`候选预设。该直启命令仍不运行测试/probe/AISBench，后四卡只需追加`--rear-cards`。
+OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确窗口和 Ascend C Cube/Vector 算子。GDN 使用原生算子。正式服务和探针共用 `tools/serving_variants.py` 中的 candidate 配置。
 
-已实现 FULL 层 INT2 缓存、真正的 Cube/Vector attention、融合旋转/裁剪/写入、精确窗口、MTP 位置修正、固定图缓冲、外部插件及一键安装/探针/服务流程。GDN 使用原生状态和 reshape。新增代码不覆盖原生 vLLM/Ascend 源文件。
+在已通过设备探针的机器上，运行 `git pull --ff-only && bash scripts/install_serve.sh --variant candidate` 可编译并启动正式服务。后四张卡追加 `--rear-cards`。
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-**已回退到方案 C 之前的 `checkpoint-v0.30@a8b6485`。** 正式服务直接使用页首的 candidate 命令。下表是用户提供的 233 条 GSM8K 请求的 AISBench 实测，每组均成功 233 条，共 8,530,103 个输入 token，每条生成 512 个 token。
+当前候选使用方案 C 之前的 `checkpoint-v0.30@a8b6485`。下表比较 910B4 上同一组 233 条 GSM8K 请求。四次运行均采用 PD 合部、TP4，客户端并发上限为 32，输入总量为 8,530,103 token，输出总量为 119,296 token。
 
-| 233 条请求，PD 合部 | v0.23 整轮 | v0.30 整轮 | 墙钟缩短 | 全程输出吞吐（token/s） | 吞吐提升 |
+| 服务 | v0.23 整轮 | v0.30 整轮 | 节省时间 | 整轮输出吞吐（token/s） | 吞吐提升 |
 |---|---:|---:|---:|---:|---:|
-| 原生 | 2,116.98 s | 1,585.23 s | **531.75 s（25.12%）** | 56.35 → 75.25 | **33.54%** |
-| OSCAR | 1,668.28 s | 1,499.49 s | **168.79 s（10.12%）** | 71.51 → 79.56 | **11.26%** |
+| 原生 | 2,116.98 s | 1,585.23 s | 531.75 s | 56.35 → 75.25 | **33.54%** |
+| OSCAR | 1,668.28 s | 1,499.49 s | 168.79 s | 71.51 → 79.56 | **11.26%** |
 
-原生多节省 **362.96 秒**，OSCAR v0.30 仍比原生 v0.30 早 **85.74 秒**完成。用户确认这组是 **prefill/decode 合部**。两类工作共享同一组卡与调度步，TTFT、TPOT 都会受同批其他请求影响。归因以相同工作量的整轮吞吐、持续驻留数和混批执行路径为准。[233 条请求的工作量与实测](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-source-audit)
+**两版之间可确认的 FULL attention 差异在分页 KV 读写。** vLLM-Ascend 的 #11713 把 910B4 上的原生 BF16 写入切换到 `npu_scatter_pa_kv_cache`。#14340 和 #17925 使分页 FIA 可以直接读取符合布局条件的 K/V 视图。普通 Qwen FULL 在两版都使用 FIA V1。OSCAR 采用新版 vLLM 的页分配描述符，有历史的 FULL 层继续执行自己的 INT2 读写、三源注意力和 FP32 合并。GDN 的卷积权重预打包则由两侧共同继承。现有日志缺少各项改动的设备耗时。[上游提交、执行条件与 OSCAR 对应路径](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-commits)
 
-原生平均 Running 从 13.67 升到 14.58，中、后段的生成吞吐由约 49 升到 73–75 token/s。OSCAR 在 0.23 已有 26.33 个平均驻留请求，0.30 为 26.35，滚动前缀命中率均值仍从 30.0% 升至 43.2%。**源码上优先怀疑带历史 FULL attention 在混批步中的成本。** 原生更新了 BF16 KV 写入和分页读取，OSCAR 的部分命中、长输入续算仍走 perf 分支的 INT2 历史读取、精确窗口和 FP32 合并，还按长短行形状分派。一个混批步耗时缩短，同批 decode 也能更早推进。主模型两侧都调用 v0.30 dense FFN。这组日志缺少每步新算量、实际批形状和设备耗时，尚不能把 362.96 秒分摊给某个核。[混批证据、源码与判别方法](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-serving)
+**优先核查长历史的解包和反量化，其次核查新行的量化和打包。** 前缀命中会跳过命中行的前向与 KV 写入。剩余 query 和后续生成仍要读取这些行。OSCAR 按历史 tile 解包 K/V，以 FP32 scale 和 zero 重建数值，再转为 BF16 供 Cube 计算。同一查询簇可以复用本次重建，后续步再次访问同一前缀时仍需解包。写侧对新 K/V 做裁剪、量化并打包。通用写核完成量化后才检查无效 slot，传入 padding 时会有额外工作。[233 条请求的命中统计](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-serving) · [编解码调用点与判别指标](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-codec)
 
-**量化成本要分写、读两侧看。** 命中的前缀沿用原来的 INT2 页；新 K/V 经过裁剪、量化和打包。写核在检查无效 slot 之前已对输入行做量化，带 padding 的步可能付出额外工作。读侧按需解包历史 tile，用 FP32 scale/zero 重建，再将 BF16 操作数交给 Cube。同一簇可复用解包结果，后续步再访问这段历史仍需重建。D256 的单条 K/V 历史记录由原生 BF16 的 1,024 B 降至 144 B；整页另外包含精确窗口等数据。两版 OSCAR 沿用同一编解码核源码。它能解释为何原生读写提速无法等比例传递，目前缺少这 233 条合部负载的编解码耗时。[量化、打包、解包与反量化的源码及历史设备计时](docs/qwen27b_v023_v030_aisbench_qa.md#gsm8k-233-codec)
+完整重放 5,000 token、按整页命中时，v0.30 单机路径可复用前 4,608 个已验证的 token。v0.23 的 MTP 路径会回退最后一个匹配块。按各自页大小计算，升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
 
-此前的 `32k_228` 是另一份负载，结论方向相反。该组中 OSCAR 整轮缩短 251.39 秒（14.16%），原生缩短 43.59 秒（2.38%）。两组分别归档。[228 条请求的日志与六个原问](docs/qwen27b_v023_v030_aisbench_qa.md)
-
-在完整重放 5,000-token 输入的整页算例中，v0.30 单机路径允许复用到本地已验证的第 4,608 个 token。v0.23 的 MTP 路径会回退最后一个匹配块，因此升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
-
-当前 910B4 candidate 对满足条件的零历史后缀调用原 FIA V1。q1/q4、C4、C16 自定义注意力核内部已用 Ascend C `SoftmaxFlashV2`。[算子 V1/V2 对照](docs/qwen27b_v023_v030_aisbench_qa.md#operator-interfaces)
+当前 910B4 candidate 对满足条件的零历史后缀调用 FIA V1。q1/q4、C4、C16 自定义注意力核内部使用 Ascend C `SoftmaxFlashV2`。[算子 V1/V2 对照](docs/qwen27b_v023_v030_aisbench_qa.md#operator-interfaces)
 
 本分支从 `codex/oscar-perf-profile@79c5461e` 移植，目标为 **Ascend 910B4，TP4**。vLLM 和 vLLM-Ascend 均固定到 **v0.30.0 正式标签**，提交分别为 `ced6857afa0e`、`c09d3e20b9c4`。Ascend 的 910B Dockerfile 也指定 vLLM v0.30.0。上游镜像使用 Python 3.12、CANN 9.2.1，Ascend 依赖清单指定 Torch 2.10.0、torch-npu 2.10.0.post7、triton-ascend 3.6.0.post2。项目编译目标取 `configs/target.json` 中的 **`ascend910b4`**。两个只读源码子模块可用 `git submodule update --init --depth 1` 取到 `references/`。部署使用当前 Python 环境中已安装的发行版。[完整提交及参考目录](docs/reference_manifest.md)
 
@@ -40,7 +36,7 @@
 
 ### 物理页与精确窗口
 
-下表使用与 perf 对照的 **D256、每 rank 一个 KV head、BF16 GDN、MTP3** 测试几何。conv shape 为 `(6,2560)`，SSM shape 为 `(12,128,128)`。实际预算由加载后的状态 shape 推导。
+perf 与 v0.30.0 的对照配置均为 **D256、每个 rank 一个 KV head、BF16 GDN、MTP3**。conv 形状为 `(6,2560)`，SSM 形状为 `(12,128,128)`。部署时按模型实际加载的状态形状计算页预算。
 
 | 每层的物理量 | perf | v0.30.0 candidate |
 |---|---:|---:|
@@ -51,7 +47,7 @@
 | none 模式，FULL 物理页 | 2,688 token | 2,688 token |
 | 精确 K、V 和 int64 位置标签 | 323 行，共 333,336 B | 323 行，共 333,336 B |
 
-同一层区域内，`N` 为池的物理页数。下图每一段先容纳全部 `N` 页，再进入下一段；层视图在 backing 中可以有非零起始偏移。
+每层按 conv、SSM、padding 的顺序划分存储区域。每个区域连续存放池内全部 `N` 个物理页的对应部分。层视图在底层缓冲区中的起始偏移可以非零。
 
 ```text
 层区域起点                  + N × conv_bytes           + N × ssm_bytes
@@ -66,11 +62,11 @@
 - 主机测试使用 conda 环境 `llm_deploy`，其中预装 vLLM 0.28.0、Torch 2.14.0。缓存、调度、MTP、构建复用及候选路由专项回归通过 166 项；BF16 参考计算、旋转、反量化和分派回归通过 140 项。移植测试直接执行上述两个 v0.30.0 标签的规划器、状态 reshape、block table、调度器、GDN 和 proposer 相关函数。从已初始化子模块的工作区运行核心移植测试可用 `TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q tests/test_release_cache_bridge.py tests/test_release_prefix_checkpoint.py tests/test_v030_runtime_hooks.py tests/test_compact_later_mtp.py::test_release_candidate_compacts_v030_predictor_through_native_decorator`。
 - 独立 conda 环境使用 Python 3.12、Torch 2.10.0+cpu 和 torch-npu 2.10.0.post7。v0.30.0 专项测试通过 63 项；实际参数解析器接受完整 candidate 命令，实际 KV spec 注册表接受 OSCAR FULL spec。已用本机 CANN **9.3.0** 和 GCC 13 针对 `ascend910b4` 编译、链接生产 AIC/AIV 核库及 Python 扩展，核对构建清单的 68 项能力并验证二次构建复用。仅有驱动桩的主机在核库加载时中止，算子装载及调用仍待 910B4 验证。上游镜像使用 CANN 9.2.1。
 - `llm_deploy` 全量 pytest 结果为 3,163 项通过、158 项失败、141 项跳过、8 项 setup 错误。逐项对比 `79c5461e` 在同一环境下的全量结果，158 个失败用例和 8 个 setup 错误在 perf 基线中也出现。部分历史用例断言 PC 默认关闭，与 perf 的目标配置冲突；8 个 setup 错误均缺少历史日志 `reports/target_64k_120_20261009.txt`。
-- 910B4 真机服务、图回放、端到端精度及速度待现场证据。质量口径为 PC 开启的 127 条样本，两侧各 10 轮取 top-3 均值，accuracy/easy/hard/short 差距分别小于 1 个百分点。速度分别看 32K 和 64K、各 300 请求 × 512 输出；移植前后用 perf 作对照，原历史性能目标另以同参 native 作对照。此前用户确认的速度记录对应 `614c739`。
+- 该次移植验证尚缺 910B4 正式服务、图回放、端到端精度及速度记录。质量验收使用开启 PC 的 127 条样本，两侧各跑 10 轮、取 top-3 均值，accuracy/easy/hard/short 四项差距均须小于 1 个百分点。速度验收分别使用 32K 和 64K 输入，各 300 个请求，每个生成 512 token。移植对照为 perf 分支，历史性能目标的对照为同参 native。用户此前确认的速度记录对应 `614c739`。
 
 ## LongBench v2 离线统计：按输入长度分析准确率与无答案回复
 
-使用已完成的 AISBench 日志和对应 `outputs/` 结果，无需重跑 benchmark、启动模型或连接 NPU。脚本从日志自动查找各轮保存的结果，默认按 **4096 token** 分桶，并使用最多 **8 个工作线程**并行分析。
+脚本从已完成的 AISBench 日志中查找各轮 `outputs/` 结果，在本机离线统计。默认每 **4,096 token** 分一个输入长度区间，最多使用 **8 个工作线程**。
 
 在 AISBench 目录执行（本工程位于相邻的 `new_oscar_ascend` 目录）：
 
@@ -89,13 +85,13 @@ python tools/longbench_length_stats.py /path/to/ais_bench.log \
 
 `--bench-root` 指向包含 `outputs/` 的 AISBench 根目录，仅在日志中的结果路径无法直接找到或已搬迁时需要。CSV 路径必须尚不存在，以免覆盖已有报告。
 
-终端以彩色表格输出相同输入长度区间的以下指标：
+终端按输入长度区间显示彩色统计表。
 
 | 指标 | 统计口径 |
 | --- | --- |
 | 准确率 | 每轮先计算区间准确率，再对有样本的轮次等权平均；标出最高准确率区间 |
 | 无答案数量与比例 | AISBench 提取规则未提取出 A/B/C/D 的回复；错误选项仍算已给出答案。比例按每轮区间比例等权平均 |
-| 无答案回复平均输出长度 | 对该区间所有已知长度的无答案回复汇总求平均，包含 reasoning；不是各轮均值的再次平均 |
+| 无答案回复平均输出长度 | 合并该区间各轮输出长度已知的无答案回复，再按回复数计算均值，长度包含 reasoning |
 | 覆盖率与错误统计 | 显示参与轮次、可分类样本及输出长度覆盖率；末尾汇总跳过的轮次/记录、路径和原因 |
 
 优先使用保存的输入/输出 token 数。缺少计数时，在 CPU 上用本地 tokenizer 重建：路径优先级为 **`--tokenizer` → 保存的 AISBench 模型配置 → 本工程 `configs/target.json` 的 `model`**，无需手动重复传入当前模型路径。此时需要当前 Python 环境已安装 Transformers；不加载模型权重、不下载文件。重建长度会明确标注，各轮打印输入长度最小值/最大值；原服务若使用自定义 chat template，需注意其与本地默认模板的差异。
@@ -109,7 +105,7 @@ python tools/longbench_length_stats.py /path/to/ais_bench.log \
 - `--no-color`：关闭颜色；重定向输出时也会自动关闭颜色。
 - `--strict`：遇到不可用记录/轮次时失败；默认跳过并在末尾报告。输出长度缺失不会删除已知的准确率或无答案统计。
 
-没有可用样本时显示 `N/A` 并返回非零状态，不生成虚假的准确率。无答案判定沿用 AISBench 提取器，不是语义拒答或截断检测；缺失/请求失败记录单独计入错误汇总。完整字段说明、分母、计分一致性检查及自定义字段用法见 [LongBench 长度统计使用说明](docs/longbench_length_stats.md)。
+无可用样本时，脚本显示 `N/A` 并返回非零状态。“无答案”按 AISBench 是否提取出选项判定。语义拒答和生成截断需另行检查。缺失记录和请求失败单列在错误汇总中。字段、分母和计分检查见[使用说明](docs/longbench_length_stats.md)。
 
 ## 提取 LongBench v2 子集用于测速
 
@@ -135,25 +131,25 @@ python ../new_oscar_ascend/tools/extract_longbench_speed.py \
   --count 20 --seed 42 --min-tokens 32768 --max-tokens 65536
 ```
 
-- `question` 使用 AISBench 风格的完整长上下文提示词，不仅是原数据集中的短问题；不会包含原答案标签。
-- `--count` 为必填的精确条数；按 `--seed` 无放回抽样，输出按原数据顺序排列。候选不足或数据字段不完整时明确报错，不写出不足条数的结果。
-- 长度筛选按完整 chat prompt 的 token 数，默认读取本工程 `configs/target.json` 的 `model` tokenizer，也可用 `--tokenizer /path/to/model` 覆盖。计数在 CPU 上重建，不启动模型、不下载权重；不会裁剪或填充 prompt。若原服务采用自定义 chat template，应核对模板一致性。
+- `question` 包含 AISBench 风格的完整上下文、问题和四个选项，省略原答案标签。
+- `--count` 指定确切条数，必须填写。脚本按 `--seed` 无放回抽样，并按原数据顺序输出。候选不足或字段不全时会报错。
+- 长度筛选按完整 chat prompt 的 token 数进行。脚本在 CPU 上使用本地 tokenizer，直接编码原 prompt，保留原始长度。默认 tokenizer 来自本工程 `configs/target.json` 的 `model`，也可用 `--tokenizer /path/to/model` 指定。原服务若使用自定义 chat template，计数时须使用相同模板。
 - 不传长度边界时只需 Python 标准库，不加载 tokenizer。JSON 数组和 JSONL 均按记录流式读取；不修改原始数据，也不覆盖已存在的输出文件。
-- `answer="none"` 仅为测速格式占位，不适用于准确率评测。
+- `answer="none"` 是测速占位值。准确率评测需要真实答案。
 
 ## fe0 精度基准与历史复用实验
 
-用户最新candidate完整耗时约19分钟，8分钟目标尚未达到。本轮已实现q4/q1/C4共用的精确fast unpack候选（位平面布局和FP16 metadata批量转换），CANN编译与官方CPU-debug22/22通过；目标NPU精度/图/净收益仍须短probe。完整方案与边界见[fast unpack](docs/fast_unpack.md)。
+fe0 阶段的 candidate 在用户负载上整轮约 19 分钟，目标为 8 分钟。q4/q1/C4 共用的 fast unpack 候选采用位平面布局和 FP16 metadata 批量转换，已通过 CANN 编译及官方 CPU-debug 的 22 项测试。该阶段的目标 NPU 数值、图回放和速度仍需短探针验证。[fast unpack](docs/fast_unpack.md)
 
-2026-09-28：已从用户实际负载中定位到MTP后两轮q1的历史任务偏载，新增独立调度实验。后续不再要求重跑AISBench；下一轮仅用短probe：
+2026-09-28 的记录显示，MTP 后两轮 q1 的历史任务分布不均。新增的调度实验使用短探针复核。
 
 ```bash
 git pull --ff-only && bash scripts/install_observe_serve.sh --variant candidate --probe-only
 ```
 
-此模式完成原算子/图/速度门及新增fast unpack门后退出，不加载模型。q1真机已逐位通过，N128/S3耗时下降69.39%、N16384/S1下降85.10%；完整服务收益不外推。下一轮关注`PERF_FAST_UNPACK`。已完成的q4诊断默认不再重复，显式`--diagnose-q4`可重新采证，见[q4诊断口径](docs/q4_diagnostic.md)与[本次实际负载分析](docs/observation_20260928.md)。
+该模式执行原算子、图回放、速度和 fast unpack 检查，随后退出，无需加载模型。q1 真机输出已逐位核对，N128/S3 和 N16384/S1 的算子耗时分别下降 69.39% 和 85.10%。短探针的结果见 `PERF_FAST_UNPACK`。显式传入 `--diagnose-q4` 可重跑已完成的 q4 诊断。[q4 诊断](docs/q4_diagnostic.md) · [原负载记录](docs/observation_20260928.md)
 
-当前以用户确认精度正确的`fe0e925`为基准。原`attention_cv.cpp`及store/rotate/merge等计算内核保持该版本字节一致；默认仍运行原算子。`codex/aisbench-stable`保持精确的fe0提交。新C4算子仅在显式候选模式中使用，冻结容差没有放宽，也未重新加入已回退的AR/位图或元数据向量化。
+该实验以用户确认精度的 `fe0e925` 为基准。`attention_cv.cpp` 和 store/rotate/merge 内核沿用该提交，默认执行原算子。当时的 `codex/aisbench-stable` 固定在 fe0。新 C4 算子需显式启用候选模式，按原容差验证。已撤回的 AR、位图和元数据向量化均未启用。
 
 ### 一键验证候选并启动，用户自行运行 AISBench
 
@@ -161,7 +157,7 @@ git pull --ff-only && bash scripts/install_observe_serve.sh --variant candidate 
 git pull --ff-only && bash scripts/install_observe_serve.sh --variant candidate
 ```
 
-它安装/编译，先执行fe0数值门，再对新旧算子做相同输入逐位对拍、图回放及交替A/B测速；任何失败立即停止，绝不自动换成另一个服务。通过后才启动候选测试服务。模型质量与8分钟目标仍待用户完整评测，算子通过不代表这些目标完成。
+脚本安装并编译后，先核对 fe0 数值基准，再对新旧算子做同输入逐位比较、图回放和交替 A/B 测速。全部通过后才启动候选服务，任何一项失败即退出。模型质量和 8 分钟整轮目标另用完整负载评估。
 
 ### 一键观察 fe0 的实际 AISBench 负载
 
@@ -175,7 +171,7 @@ git pull --ff-only && bash scripts/install_observe_serve.sh --variant baseline
 
 ## 现有完整部署与 K4 探针入口
 
-以下入口保留原fe0默认路径；本轮C4实验和外部负载采证使用上面的`install_observe_serve.sh`。
+以下记录对应 fe0 阶段的部署。C4 实验和外部负载采样使用上一节的 `install_observe_serve.sh`。
 
 在 node93 的本项目目录执行这一条命令：
 
@@ -183,9 +179,9 @@ git pull --ff-only && bash scripts/install_observe_serve.sh --variant baseline
 git pull --ff-only && bash scripts/install_probe_serve.sh
 ```
 
-默认读取 `configs/target.json`：物理 NPU **0,1,2,3**、`ascend910b4`、TP=4、端口 **8989**，模型为 `/softwarePlatform/c00879303/Qwen3.5-27B-w8a8-mtp`。这些值来自本次启动文档附录 A/F；全部子进程使用同一配置，不继承其他任务卡号。脚本使用当前 `python3`，也可通过 `OSCAR_PYTHON` 指定已有解释器；node93 无需创建 `.venv`、安装 Lima 或运行 `validate_vm.sh`。
+当时的 `configs/target.json` 配置为物理 NPU **0,1,2,3**、`ascend910b4`、TP=4、端口 **8989**，模型路径为 `/softwarePlatform/c00879303/Qwen3.5-27B-w8a8-mtp`。设备和端口取自启动文档附录 A/F，各子进程都读取本轮配置。node93 使用当前 `python3`，也可用 `OSCAR_PYTHON` 指定解释器。
 
-默认流程：安装构建依赖/插件 → 编译算子 → 真 NPU 算子对拍及 CV/旋转探针 → 自动准备旋转文件 → TP4/MTP/长输入/图服务探针 → 回收本任务进程及 NPU 资源 → 正式服务并验证真实请求。**探针保留且失败即停止**；启动流程不执行环境清单、原生源码扫描或 readiness 前置审计。安装、编译、数值、服务或资源清理失败都会保留日志和退出码，不改走原生 FULL 或 CPU。每个阶段的输出、服务启动日志及 traceback 都实时显示在当前终端，同时写入 `logs/<本次运行>/`；失败时打印阶段名、退出码和日志路径，无需打开文件才能看到错误。该流程尚未在目标 NPU 全程执行。此次启动修订对应档案 #74–76/#94–98/#107/#117/#123–125；最新真机CV数值失败记录见 #126。
+脚本依次安装依赖和插件、编译算子、在 NPU 上核对算子数值并运行 CV/旋转探针、准备旋转文件，再执行 TP4/MTP/长输入/图服务探针。成功回收本轮进程和 NPU 资源后，启动正式服务并发送验证请求。任一阶段失败即停止，终端显示阶段名、退出码和日志路径。各阶段输出、服务日志和 traceback 实时打印，同时写入 `logs/<本次运行>/`。启动流程已移除环境清单、原生源码扫描及 readiness 前置审计。修订见档案 #74–76/#94–98/#107/#117/#123–125。当时尚无完整设备流程的验收记录，真机 CV 数值失败见 #126。
 
 已跑通过完整探针、只想重新编译安装并直接启动时（不运行任何测试或probe）：
 
@@ -193,9 +189,9 @@ git pull --ff-only && bash scripts/install_probe_serve.sh
 git pull --ff-only && bash scripts/install_serve.sh --variant candidate
 ```
 
-它只执行安装构建依赖/插件 → 编译算子 → 自动准备旋转文件，全部成功后以 `tools.target_cli` 前台路径直接拉起正式服务（与 `scripts/serve_direct.sh` 同一启动入口）；任一相位失败即保留真实退出码并停止，不会拉起服务。该入口不执行算子/服务探针和配对性能门，不能充当验收证据；正式验收仍使用 `scripts/install_probe_serve.sh`。
+直启脚本安装依赖和插件、编译算子并准备旋转文件，随后通过 `tools.target_cli` 在前台启动正式服务，与 `scripts/serve_direct.sh` 使用同一入口。任一阶段失败即退出。需要运行算子、服务探针和配对速度检查时，使用 `scripts/install_probe_serve.sh`。
 
-`--variant candidate`生成本轮有效配置并启用C4历史复用、后续MTP q1调度和新fast unpack；新版本应先通过上面的真实NPU短probe。终端打印`SERVE_MODE variant=candidate C4=on Q1=on FAST_UNPACK=on`。它不启用独立q4 profile算子。`--variant baseline`使用fe0；省略该参数时遵循原配置，当前`configs/target.json`默认未启用这些实验路径。原配置文件不会被修改。
+在这次实验中，`--variant candidate` 生成本轮配置并启用 C4 历史复用、后续 MTP q1 调度及 fast unpack。新版本先通过上述 NPU 短探针，正式服务启动时打印 `SERVE_MODE variant=candidate C4=on Q1=on FAST_UNPACK=on`。独立 q4 profile 算子仅用于诊断。`--variant baseline` 选择 fe0。省略参数则读取当时的 `configs/target.json`，其中这些实验默认关闭。
 
 使用后四张物理卡 **4,5,6,7**、端口 **7878**，增加`--rear-cards`：
 
@@ -220,7 +216,7 @@ python3 -m tools.deploy --only probe-ops
 python3 -m tools.service_probe --config configs/target.json --output reports/service.json --log-dir logs/service
 ```
 
-**最新真机结果：128、16K、32K、50K四个串行请求均已生成16个token，并开始混合并发探针（#130）。** 32K和50K仍很慢，完整并发/质量/性能尚未验收。本轮将历史INT2与当前BF16的逐token搬运改为有界分块DMA，保持计算公式、精度阈值与固定UB/GM预算；提速幅度待目标实测。日志会明确debug_sync是否启用，并区分客户端等待、host事件及设备同步检查点。ArgSort转AiCPU告警已由用户确认基线也有，本轮未改该原生路径。[最新原文](reports/target_serial_50k_progress.txt)。
+**档案 #130 的真机运行完成了 128、16K、32K、50K 四个串行请求，每个生成 16 个 token，随后进入混合并发探针。** 其中 32K 和 50K 的响应仍慢。当时把历史 INT2 和当前 BF16 的逐 token 搬运改为有界分块 DMA，沿用原公式、精度阈值和 UB/GM 预算。记录未给出该改动的速度收益、完整并发及质量验收结果。日志分别标出客户端等待、host 事件、设备同步检查点和 `debug_sync` 状态。用户在原生基线也观察到 ArgSort 转 AiCPU 告警。[现场记录](reports/target_serial_50k_progress.txt)
 
 当前运行的采证（只读本轮进程、日志、trace和所属PID的CANN日志，不启动模型、不接触设备、不发信号）：
 
@@ -236,7 +232,7 @@ bash scripts/debug_service.sh
 
 它保留目标参数、全部探针和图模式，对tokens≥1024的非捕图调用增加NPU流同步检查点，逐rank记录 `phase_begin`、`waiting_for_device`、`device_completed`。`waiting_for_prior_work` 表示还在等待此前原生工作。捕图期间不会插入同步；普通入口默认关闭这些检查点。同步调试会改变调度和耗时，不能当作性能验收数据。
 
-以下仅用于本地开发，不是 node93 的部署步骤。已配置本项目 `.venv` 的开发机可运行 CPU 测试：
+已配置项目 `.venv` 的本地开发机可运行 CPU 测试。
 
 ```bash
 .venv/bin/python -m pytest -q
@@ -250,15 +246,15 @@ bash scripts/validate_vm.sh
 
 此命令在 Lima `oscar` VM 的独立 `/home/sunao2000.linux/gpt_new_oscar` 目录编译、链接，并运行同一份 AscendC kernel 的官方 CPU 调试器。首次配置可加 `--bootstrap`，仅安装该目录独立虚拟环境的依赖；不访问 VM 中旧项目代码。报告在 [reports/vm/validation.json](reports/vm/validation.json)，最新一轮共61个算子用例通过，另含 MTP/padding 元数据检查。
 
-一键性能诊断已并入 `git pull --ff-only && bash scripts/install_probe_serve.sh`：它自动依次启动原生和 OSCAR 服务，对同一组 **synthetic** 的 20K/23K/27K/30K 四路并发、每路64输出 token 测量 TTFT/TPOT/E2E 与吞吐，确认两轮资源释放，再按冻结的速度比值决定是否进入正式服务。终端仅打印少量阶段/资源状态、故障与最多8行配对 `PERF_*` 摘要；完整输出仍在本轮 `logs/`。只需把这些摘要或失败行直接贴回。`bash scripts/probe_concurrency.sh` 是省去完整安装/功能门的单命令快路径：它先校验AscendC构建签名，源码漂移则自动重编并跑真NPU CV/旋转数值门，然后自动跑原生→OSCAR两轮，无需第二条 `--native` 命令。正式服务就绪后等待 `OBSERVER_READY`，再用自己的压测程序发送32并发长请求；被动报告只观测该流量，不生成数据集或请求。单批 synthetic 速度门不是全工况性能验收。详见[服务探针](docs/service_probe.md)。
+`git pull --ff-only && bash scripts/install_probe_serve.sh` 依次启动原生和 OSCAR 服务，使用同一组合成输入比较 TTFT、TPOT、E2E 和吞吐。四路并发的输入长度分别为 20K、23K、27K、30K，每路输出 64 token。两轮均释放资源后，脚本按预设速度比值决定是否启动正式服务。终端打印阶段及资源状态、错误和最多 8 行 `PERF_*` 摘要，完整输出保存在本轮 `logs/`。单独运行 `bash scripts/probe_concurrency.sh` 可跳过完整安装与功能检查。脚本核对 Ascend C 构建签名，源码发生变化时重新编译并执行 NPU CV/旋转数值检查，随后自动比较原生和 OSCAR。正式服务打印 `OBSERVER_READY` 后，可用自己的压测程序发送 32 并发长请求。报告采集这些请求的实际流量；前面的四路合成测试只覆盖指定形状。[服务探针](docs/service_probe.md)
 
-一键配对中的原生阶段只用于明确的基线测量，OSCAR失败绝不会切换到原生服务。HTTP测量不伪造设备时间或MTP query长度；硬件、数值、显存、profiler证据齐全后才能做最终验收。[性能协议](benchmarks/README.md)与[分相位profiling](docs/profiling.md)给出数据格式和命令。
+配对测试独立运行原生基线。服务端错误会终止本轮测试。HTTP 日志记录客户端可见的时延，设备耗时和 MTP query 长度需从相应的设备和服务记录取得。验收所需的硬件、数值、显存及 profiler 证据见[性能协议](benchmarks/README.md)与[分相位 profiling](docs/profiling.md)。
 
 算子采用独立 `ascendc_library` + 同流 direct-launch 的原生已有工程方式；交付两个共享库和带签名manifest，不安装custom OPP vendor。这一实现方式的差异见[算子设计](docs/ascendc_design.md)。Python wheel本身不含NPU二进制，目标入口首次使用本机CANN编译。扩展保留相邻 `lib` 的运行搜索路径，loader 使用 manifest 中校验过的 kernel 绝对路径加载，不要求手工设置本项目的 `LD_LIBRARY_PATH`（档案 #125）。后续源码、工具链、参数签名及产物指纹一致时复用已有产物，跳过 CMake 配置和编译；有变化或产物损坏时重新构建。
 
-默认旋转为论文明确支持的data-free Hadamard，在NPU生成、绑定模型/PR指纹，不能冒充样本校准。严格artifact加载、样本统计和旋转构造API另在 `rotations.py`；缺层不能静默identity，MTP draft采用档案#86的明确identity策略并告警。模型级质量容差仍须在目标实测前定义。
+fe0 阶段默认在 NPU 上生成 data-free Hadamard 旋转，按模型和 PR 指纹绑定产物。样本统计、旋转构造与产物校验在 `rotations.py`。目标层缺失时报错。MTP draft 按档案 #86 使用 identity 并记录告警。模型质量容差须在目标实测前确定。
 
-详细状态：[检查清单](docs/checklist.md)、[全局设计](docs/design.md)、[原生接缝](docs/native_integration.md)、[运行时](docs/runtime_implementation.md)、[参考语义](docs/semantics.md)、[算子清单](docs/operator_inventory.md)、[服务探针](docs/service_probe.md)。`references/` 只读且不入新工程Git；目标部署不依赖它，本地完整native源码契约测试需要这些已提供的参考树。
+设计和部署细节见[检查清单](docs/checklist.md)、[全局设计](docs/design.md)、[原生接缝](docs/native_integration.md)、[运行时](docs/runtime_implementation.md)、[参考语义](docs/semantics.md)、[算子清单](docs/operator_inventory.md)和[服务探针](docs/service_probe.md)。完整的原生源码契约测试使用 `references/` 中的只读参考树。目标部署使用已安装的发行版。
 
 ## Conversation dataset token statistics
 
