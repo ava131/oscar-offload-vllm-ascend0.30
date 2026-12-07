@@ -1,6 +1,6 @@
 # Qwen3.8-27B 在 Ascend 910B4 上从 v0.23 到 v0.30 的性能问答
 
-**两份数据集给出了方向相反的升级结果。** 用户提供的 233 条 GSM8K 请求中，原生升级节省 531.75 秒，OSCAR 节省 168.79 秒。下节按实际执行路径分析两者的差异。在此前的 `32k_228/gsm8k.jsonl` 上，八份现场日志的摘要显示，**OSCAR 节省的整轮时间约为原生的 5.77 倍**。
+**两组负载给出了方向相反的升级结果。** 用户提供的 233 条 GSM8K 请求中，原生升级节省 531.75 秒，OSCAR 节省 168.79 秒。下节按实际执行路径分析两者的差异。在此前的 `32k_228/gsm8k.jsonl` 上，八份现场日志的摘要显示，**OSCAR 节省的整轮时间约为原生的 5.77 倍**。
 
 在这 228 个请求上，原生从 1,833.06 秒降到 1,789.47 秒，节省 **43.59 秒（2.38%，1.024×）**。OSCAR 从 1,775.06 秒降到 1,523.67 秒，节省 **251.39 秒（14.16%，1.165×）**。同为 v0.30，OSCAR 比原生早 265.80 秒完成。原生平均首 token 到达时间缩短 **11.433 秒**，首 token 后的平均时间反而增加 **5.933 秒**。OSCAR 平均请求耗时缩短 **35.379 秒**，其中 **31.730 秒**来自首 token 后。两者的滚动前缀命中率均上升；缺少每请求实际复用量及同形状执行计时，无法判定缓存、调度或算子各贡献了多少秒。
 
@@ -8,7 +8,7 @@
 
 ## 233 条 GSM8K 请求：原生升级收益大在哪里？OSCAR 保留了哪些旧路径？
 
-四组客户端表均报告并发峰值 32、233 条成功、0 条失败，输入合计 8,530,103 token（每条 32,329–41,692，平均 36,609.88），输出合计 119,296 token（每条 512）。下表取各次运行的 `Benchmark Duration` 和请求均值。客户端没有给出服务端的实际 commit、环境开关、命中 token 或设备计时。O30 的表在 08:23 输出，早于同日 09:03 的方案 C 资格验证；源码按用户指定的方案 C 前 checkpoint 审查。
+四组客户端表均报告并发峰值 32、233 条成功、0 条失败，输入合计 8,530,103 token（每条 32,329–41,692，平均 36,609.88），输出合计 119,296 token（每条 512）。下表取各次运行的 `Benchmark Duration` 和请求均值。服务端数字来自用户提供的八份日志提取摘要：引擎周期统计位于 bench 文件，启动配置位于 vllm 文件。相同的输入分布支持工作负载可比，摘要未给出请求顺序、预热、初始缓存状态或发送速率。O30 的客户端表在 08:23 输出，当天方案 C 的四卡资格验证在 09:03，下面的源码以方案 C 前的 checkpoint 为准。
 
 | 客户端指标 | 原生 0.23 | 原生 0.30 | OSCAR 0.23 | OSCAR 0.30 |
 |---|---:|---:|---:|---:|
@@ -19,9 +19,33 @@
 | 平均 TPOT（ms） | 221.9 | 181.1 | 344.9 | 303.3 |
 | 整轮输出吞吐（token/s） | 56.3519 | 75.2546 | 71.5084 | 79.5578 |
 
-**按每个请求看，原生比 OSCAR 多获得的 46.9204 秒 E2EL 改善，几乎全部可以定位到首 token 之前。** 原生 TTFT 缩短 49.5025 秒，OSCAR 缩短 2.2426 秒，相差 47.2599 秒。首 token 后两者分别缩短 20.8886 和 21.2281 秒，这一段 OSCAR 反而多省 0.3395 秒。原生 p99 TTFT 也从 301.93 降到 160.71 秒，OSCAR 从 155.15 降到 141.21 秒。OSCAR 在 0.23 已有明显较低的 TTFT 起点。按整轮墙钟算，两者分别快 1.335× 和 1.113×。请求并发重叠，不能将每请求秒数乘以请求数去分摊 362.96 秒的整轮差距。
+**用户确认这四组在 910B4 上采用 PD 合部。** 长 prompt 的 prefill chunk 和其他请求的 decode 可以共享一个调度步、同一组 TP 卡及 KV 池。一个长 chunk 读历史或写 KV 的时间发生变化，既可能改变别人的 token 间隔，也可能让下一条请求更早获准执行。因此以固定工作量的整轮输出吞吐比较升级：原生从 56.35 到 75.25 token/s（**+33.54%**），OSCAR 从 71.51 到 79.56（**+11.26%**）。同为 v0.30，OSCAR 仍领先 85.74 秒。TTFT 和 TPOT 描述客户端体验；将请求按首 token 前后相减，无法分离设备上的 prefill、decode 或量化耗时。
 
-### 首先检查带历史的 FULL attention
+<a id="gsm8k-233-serving"></a>
+
+### 为什么同样升级到 0.30，OSCAR 的提速比例更小？
+
+| 233 条请求的引擎采样或启动值 | 原生 0.23 | 原生 0.30 | OSCAR 0.23 | OSCAR 0.30 |
+|---|---:|---:|---:|---:|
+| KV 容量（token） | 625,620 | 645,162 | 1,615,538 | 1,574,896 |
+| Running 时间均值 / 峰值 | 13.67 / 19 | 14.58 / 21 | 26.33 / 32 | 26.35 / 32 |
+| Waiting 时间均值 | 16.78 | 15.65 | 4.76 | 4.37 |
+| Waiting > 0 时的平均 Running | 13.75 | 14.76 | 25.71 | 26.16 |
+| 滚动前缀命中率的时间加权均值 | 0.53% | 9.0% | 30.0% | 43.2% |
+| 早 / 中 / 后三段生成吞吐（token/s，按各组采样条数三等分） | 74.4 / 48.9 / 48.6 | 75.5 / 73.3 / 74.9 | 61.6 / 74.3 / 78.3 | 95.5 / 64.5 / 91.0 |
+| Engine 000 样本数 / 首末样本跨度（s） | 208 / 2,071 | 160 / 1,590 | 167 / 1,660 | 142 / 1,410 |
+
+**1. 两种服务升级前的 KV 容量和运行批量不同。** O23 的 KV token 容量约为 N23 的 2.58 倍。它当时平均已有 26.33 个请求驻留，峰值触及客户端并发 32。升级后原生容量增加 3.12%，在有积压时平均多驻留 1.01 个请求；OSCAR 容量下降 2.52%，全程平均 Running 仅增加 0.02。原生更有机会把容量与前缀共享的改善转化为额外驻留。两版 OSCAR 平均仍有 4–5 个请求等待，峰值不足以证明设备饱和。队列长度还受引擎完成工作速度影响，无法单独给出吞吐提升的原因。O30 引擎采样跨度比客户端墙钟短约 89 秒，整轮吞吐统一采用客户端记录。[引擎吞吐与队列快照的取数](../references/vllm-v0.30.0/vllm/v1/metrics/loggers.py#L242)
+
+**2. 值得追查的是原生为何能维持中后段吞吐，以及混合 prefill/decode 的工作量是否改变。** 原生两版早段都约 75 token/s；到中段，旧版跌到 48.9，新版仍有 73.3，此时平均 Running 仅从 13.5 变到 14.8，KV 占用同在 95% 左右。原生在 Running 12–16 桶的生成吞吐除以平均 Running 也从 3.88 升到 4.95（+27.6%）。OSCAR 在 24–28 桶从 2.03 升到 2.23（+9.9%），在 28–33 桶从 3.31 升到 4.30（+29.9%）。高驻留时 OSCAR 也能取得接近三成的提升。每个点把区间生成吞吐和该区间末次调度快照放在一起，桶内可混有长 prefill 和短 decode。更少的待算 prompt、更少的 prefill 干扰或更快的分页 attention 都能使生成吞吐上升。MTP 接受率四组约 45%，对「接受了更多草稿 token」的解释支持较弱。[吞吐和 Running 的打印口径](../references/vllm-v0.30.0/vllm/v1/metrics/loggers.py#L268)
+
+**3. OSCAR 已经获得前缀复用改善，但命中后仍有工作。** 原生的滚动命中率时间均值升了 8.47 个百分点，OSCAR 升了 13.2 个百分点。OSCAR 自身的完成请求统计也支持复用增加。O23 最后记录 233 个完成请求，其中 181 个纳入缓存统计，79 个有复用，本地命中 token 占这 181 个请求输入的 39.4%。O30 最后一条记录覆盖 223 个完成请求，其中 164 个纳入、76 个有复用，本地 token 占 45.0%。这两个子集的 fresh token 占比分别为 60.6% 和 55.0%，external 均为 0.0%。两份摘要均报 `full-hit=0`，其定义为首次执行时剩余 prompt 为零；命中 checkpoint 后仍有尾部的请求另计。未纳入统计的请求缺少逐条原因。[OSCAR 纳入条件、token 分母与 full-hit 定义](../oscar_ascend/integration/serving_stats.py#L278)
+
+例如，一条 36,864-token 请求若命中 18,432 token（8 个 OSCAR 联合页），仍有 18,432 个新 token。按每步共享的 16,384-token 预算，至少还需两个 prefill 步。命中部分可以沿用页里的压缩码，省去前缀投影、量化和打包。后续每个新 query 在 FULL 层仍要关注可见历史，访问压缩历史的 tile 仍要解包、反量化。这个算例说明，在 PD 合部里，即使命中率提高，历史读端的工作也可随同批请求一起占用设备。
+
+**命中率和软件栈的可比范围。** v0.30 引擎每次打印时报告最近请求窗口的命中 token 数除以查询 token 数，窗口默认按约 1,000 次请求观察成组维护。v0.23 参考实现在查找后记账，v0.30 在准入成功后记账。第一个采样点 N23 为 19.8%、O30 为 32.7%，都无法还原基准开始时的缓存状态。滚动比率的时间均值也不能乘以 8,530,103 推算节省的 token。OSCAR 两版的 CANN 为 9.1.0 / 9.2.1，torch-npu 为 2.10.0.post4 / post7；原生两次对应的包版本未给出。各自命中本机构建缓存只能说明该次构建可复用。仅凭这些记录无法隔离运行库、构建产物以及批形状的影响。[v0.23 计数位置](https://github.com/vllm-project/vllm/blob/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm/v1/core/kv_cache_manager.py#L228) · [v0.30 准入记账](../references/vllm-v0.30.0/vllm/v1/core/sched/scheduler.py#L1202) · [滚动窗口实现](../references/vllm-v0.30.0/vllm/v1/metrics/stats.py#L35)
+
+### 哪一条 OSCAR 专有执行路径最值得查？
 
 原生以 vLLM `0fc695fc` 和 Ascend v0.23.0 `5cb98caa` 为旧参考，GDN 另含项目采用的 PR12607。新参考是 v0.30.0 发布标签 `ced6857a` 和 `c09d3e20`。OSCAR 对照是 perf `79c5461e` 与回退目标 `a8b6485`。两个 OSCAR 版本的 **整个 `csrc/` 目录 Git tree 都是 `4b87dcd9c55a9b4175dee76ff2983f6aeba7333d`**，FULL 分派、混合分批和数值合并的核心 Python 源码也一致。release 的适配实际改了页分配描述符、状态视图和 proposer 接口。相同源码仍可能因编译器、运行库或批形状而有不同耗时。[移植参考](reference_manifest.md) · [release 页与状态适配](../oscar_ascend/integration/cache_release.py)
 
@@ -34,11 +58,30 @@
 
 原生读写的版本差异可直接对照 [v0.23 设备封装](https://github.com/vllm-project/vllm-ascend/blob/5cb98caaadeff42b5b62b996e34bb2aaa29d20fd/vllm_ascend/device/device_op.py#L49)、[v0.30 设备封装](../references/vllm-ascend-v0.30.0/vllm_ascend/device/device_op.py#L144)、[release 的 block-first 视图与布局条件](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L5894) 和 [release 的分页读取与混批条件](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L832)。OSCAR 调用点见 [带历史的 FULL 分派与合并](../oscar_ascend/integration/impl.py#L103)、[零历史后缀](../oscar_ascend/integration/current_only_dispatch.py#L96)、[窗口及 INT2 写回](../oscar_ascend/integration/official_math.py#L55)、[混批准入](../oscar_ascend/integration/mixed_decode_split.py#L31) 和 [按形状选核](../oscar_ascend/ops/cv_dispatch.py#L226)。
 
-**decode 与图回放也有实现差异。** 原生 0.23 已能捕获 `FIA V1.out`，0.30 改成用 `FIAParamProvider` 为捕获的任务提供实际长度和页表，由 `UpdatableGraph` 更新。OSCAR q4 验证和 later-draft q1 使用自己的 CV 核及固定地址元数据，依赖原生 runner 在 replay 前更新缓冲。它不执行原生 FIA 任务重绑定。两版原生都已有 learnable-sink 专用 V2 路径，普通 Qwen FULL 的精确 K/V sink token 与这种可学习权重不同。考虑到本组两边首 token 后的改善相近，仅凭新版有 V2 或有新的图更新接口，解释不了主要差距。[原生 v0.23 图调用](https://github.com/vllm-project/vllm-ascend/blob/5cb98caaadeff42b5b62b996e34bb2aaa29d20fd/vllm_ascend/attention/attention_v1.py#L958) · [v0.30 注册](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L687) · [图任务更新](../references/vllm-ascend-v0.30.0/vllm_ascend/compilation/updatable_graph.py#L147) · [OSCAR 的地址绑定](../oscar_ascend/integration/metadata.py#L198)
+**decode 与图回放也有实现差异。** 原生 0.23 已能捕获 `FIA V1.out`，0.30 改成用 `FIAParamProvider` 为捕获的任务提供实际长度和页表，由 `UpdatableGraph` 更新。OSCAR q4 验证和 later-draft q1 使用自己的 CV 核及固定地址元数据，依赖原生 runner 在 replay 前更新缓冲。两版原生都已有 learnable-sink 专用 V2 路径，普通 Qwen FULL 的精确 K/V sink token 与这种可学习权重不同。评估图更新的贡献需要相同实际行数和历史长度的回放计时。[原生 v0.23 图调用](https://github.com/vllm-project/vllm-ascend/blob/5cb98caaadeff42b5b62b996e34bb2aaa29d20fd/vllm_ascend/attention/attention_v1.py#L958) · [v0.30 注册](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L687) · [图任务更新](../references/vllm-ascend-v0.30.0/vllm_ascend/compilation/updatable_graph.py#L147) · [OSCAR 的地址绑定](../oscar_ascend/integration/metadata.py#L198)
 
-**同一调度器最终交给 FULL 层的历史长度也可能不同。** 以项目 D256、单 KV head、BF16 GDN、MTP3 的 align 几何为例，原生 FULL 物理页从 768 变成 512 token；OSCAR 的适配器为精确窗口保留页预算，两版仍为 2,304 token。对于同一共享前缀，能落到可读页边界的 token 数因而可能不同。这会改变实际新算量和 TTFT。这些是源码几何算例，233 条记录没有打印实际页数或命中 token。[OSCAR 对齐入口](../oscar_ascend/integration/cache_release.py#L9) · [物理页与联合边界](../oscar_ascend/layout.py#L130)
+**页边界还会改变交给 FULL 层的批形状。** 233 条的原生启动记录报告 attention block 从 768 变成 512 token，Mamba 页 padding 从 3.76% 增至 23.67%。两版 OSCAR 均打印 `joint=2304, gdn=768`，O30 的 128 是内核 KV 块，2,304 是联合边界。O30 的 attention block 和 padding 百分比没有独立日志。OSCAR 在可达时先把本次 prefill 裁到联合 checkpoint，再交给 release splitter 作最终裁剪。同样的 16,384-token 预算和命中率可能生成不同长短的尾块，改变 C4/C16 选核、同批 decode 工作量及解包复用程度。具体批次分布需要逐步记录。[OSCAR 对齐入口](../oscar_ascend/integration/cache_release.py#L9) · [联合边界裁剪](../oscar_ascend/integration/prefix_checkpoint.py#L142) · [交回原生 splitter](../oscar_ascend/plugin.py#L342)
 
 **GDN 的状态视图也有区别。** 0.23 的原生 GDN 将 conv 和 SSM 各自放在连续区域。0.30 的 runner 在 hybrid 且该层未与其他层共用同一 raw tensor 时，可创建按物理页跨步的状态视图。OSCAR 在 GDN reshape 调用期间显式选择连续布局，以便同一池中保留 INT2 和精确窗口。两端都能执行 0.30 GDN 的按行状态读写，实际 stride 可以不同。发生块的写时复制时，OSCAR 还要复制精确窗口和位置标签。现有客户端日志不能确定这两个差异的成本。[原生状态布局条件](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L6065) · [OSCAR reshape 与物理复制](../oscar_ascend/integration/cache_release.py#L108) · [按实际 stride 读取状态](../references/vllm-ascend-v0.30.0/vllm_ascend/ops/triton/mamba/state_index.py#L124)
+
+<a id="gsm8k-233-codec"></a>
+
+### OSCAR 的量化、打包、解包和反量化会限制合部吞吐吗？
+
+**会产生原生 BF16 路径没有的工作，影响取决于每步有多少新行要写，以及多少历史 tile 被重复访问。** 两版 OSCAR 的编解码核源码相同。即使共有的模型算子一起提速，只要编解码仍占用混批步的关键路径，OSCAR 整轮就可能获得较小的相对收益。这是可以从代码提出并检验的解释，耗时占比仍需当前负载的设备记录。
+
+| 哪些行触发 | OSCAR 的实际执行 | 对 PD 合部的含义 |
+|---|---|---|
+| 冷首块、新的后续 chunk、decode/MTP 本步的新 K/V | 当前 K 按头中心化，Q/K/V 在 BF16 旋转域计算。写端复用已经旋转的 K/V。每个 token、每个 KV head 的 K 与 V 各自做幅值排序与裁剪、求 min/max、计算 scale/zero、映射到 0–3，并打包。有效 slot 写码和 FP32 metadata；需要保留的 sink/recent 行额外写入旋转域 BF16 K/V 和位置标签。 | 新算行多时，原生直接写 BF16 KV；OSCAR 多做逐行量化，换取更小的历史记录。D256 下，K、V 各 64 B 码加 16 B metadata 共 144 B，原生一对 BF16 K/V 为 1,024 B。7.11 倍只比较单条历史记录，精确窗口、GDN、工作区及实际 HBM 流量另计。 |
+| 传给写核的 padding 行 | `store_aligned_int2` 对一个 tile 的 K、V 做完量化及打包，才检查各行的 `slot < 0` 并跳过落页。原生 0.30 的普通 decoder `reshape_and_cache` 在调用写算子前按 `num_actual_tokens` 裁切 K/V 与 slot。 | 若 OSCAR 通用路径实际传入的 padded 行较多，可能花费向量时间却没有有效写入。OSCAR 零历史后缀也会裁切实际行。需统计**传给 writer 的行数**和有效 slot 数；仅看图捕获尺寸、配置 batch 或 Running 都无法判断这个成本。 |
+| 部分命中后的第一步、长 prompt 续算、后续 q4/q1 | 复用已命中页的压缩码。历史路径按 256 个 KV 位置的 tile 组织，取码后移位、掩码，按 FP32 `(code − zero) × scale` 重建 K/V，再舍入为 BF16 操作数，经工作区交给 Cube 做 QK/PV。精确窗口和本步 K/V 直接使用旋转域 BF16。 | 缓存命中省去前缀的重复编码和前向，之后的 query 再次访问同一压缩前缀仍需解包。没有整段 BF16 历史常驻副本，因而同一物理压缩页可跨请求共享，解包后的 tile 仅在当前任务或簇内复用。 |
+| 多个 query 组同时读历史 | 满足请求、KV head、split 与历史范围条件时，C16/C4 可让同一簇内的多个 query 组共享一次历史 tile 重建；q4/q1 的同一任务也让多行共用本次 tile。下一步或下一簇再次访问同一段需要重新读取并重建。 | 长连续 query 有机会摊薄解包与发布成本。更多短尾、零散 query 或跨请求访问同一页，可以在命中率上升的同时使每个有效 query 分担更多读侧工作。各类步出现了多少次仍未知。 |
+
+源码入口见[旋转与复用已旋转 K/V](../oscar_ascend/integration/official_math.py#L36)、[裁剪及量化](../csrc/kernels/store_aligned_int2.cpp#L32)、[码打包](../csrc/kernels/striped_store_pack.h#L64)、[量化与 slot 检查的次序](../csrc/kernels/store_aligned_int2.cpp#L137)、[解包与反量化](../csrc/kernels/attention_aligned_unpack.h#L77)、[C16 簇内历史复用](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L1150)、[C4 簇内历史复用](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L1133)及 [q4/q1 的历史流水](../csrc/kernels/attention_cv_official_decode.cpp#L753)。
+
+写侧 padding 的对照范围可从两个调用点复核。[原生 decoder 写入前裁切](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L1188) · [OSCAR 零历史后缀写入](../oscar_ascend/integration/current_only_dispatch.py#L125)
+
+**旧 910B4 计时给出了量级参照。** 一次关闭 APC 的 32K、BS4 合成负载中，同一个 rank 的暖 prefill 采样窗口记录了 19 次完整 INT2 store，共 27.614 ms；历史/窗口 attention 核共 1,199.604 ms，里面还含 QK/PV、softmax 及数据交接。另一次较早实现的单请求 32K C16 诊断中，四个 rank 各选一个代表 AIV，其 K+V 解包/重建各为 5.413–5.424 ms（约 7%），softmax 为 23.419–23.789 ms（约 30%）。诊断插桩引入约 11% 扰动。这支持将解包与其后的 BF16 发布、softmax、Cube/Vector 交接分别看待。233 条合部负载的命中、并发、核版本和形状都与这些历史窗口不同，不能用 7% 乘这次墙钟。[BS4 设备窗口](../reports/timer_analysis_20261019/user_timer_summary.txt#L96) · [C16 诊断口径与分项](c16_breakdown_analysis_20261020.md)
 
 ### FFN 有没有漏掉升级？
 
@@ -50,9 +93,13 @@ FFN 的计算可直接对照 [v0.23 的 gate/up、激活与 down](https://github
 
 ### 怎样判断哪一处贡献最大
 
-若已有服务日志或 profiling，先按 **相同本地新算 token、历史长度、实际 query 长度及同批 decode 行数**配对带历史的 prefill 步，比较原生的 KV scatter + 分页 FIA 与 OSCAR 的 prepare、旋转、C4/C16、merge、store 的设备耗时和步数。另列冷首块，避免把只读当前 K/V 的 FIA 混进历史读取的测量。若相同形状的设备时间已经分化，才有依据进一步定位读、算或写；若两侧步时接近，应核对请求在首 token 前等待了多久、实际新算多少 token。TTFT 包含排队，而 AISBench 这里的 `Prefill Token Throughput` 可由平均输入长度除以平均 TTFT 复算，不能单独作为设备速度证据。
+已有的服务日志或设备 trace 可用三个问题区分原因。匹配条件是**本步实际新算 prompt token、历史长度、实际与 padded query 行数、同批 decode 行数和相同 TP rank**。冷首块、带历史的混批和纯 decode 分开。各桶先比较 v0.23 → v0.30，再比较原生与 OSCAR 的变化。
 
-FFN 的判别条件更具体：先核对 dense FlashComm 实际开关，再按 `M=本步实际或 padded token 行数` 配对 gate/up 和 down GEMM，并将主模型与 later MTP 分开。只有同形状、同通信模式的 FFN 本身仍出现显著分歧，才支持将 FFN 列为主要差异。目前能确认的是 FULL 注意力在两条服务中使用不同的读算写路径，尚不能从这四张客户端表确定某个核贡献了多少秒。233 条负载没有对应的服务端计数，不能借用下节 228 条负载的命中率、运行批量或容量。
+1. **每轮执行的工作变了吗？** 按桶统计步数、新算 prompt token、生成 token 及 C4/C16/q4/q1 调用量。若相同形状的步时接近，而步数或形状占比明显变化，首先考虑复用、准入与混排带来的工作量变化。
+2. **新 K/V 写入限制了混批步吗？** 原生核对 scatter，OSCAR 核对每个有效写入行的 store 耗时及输入行/有效行比。若有设备内部分项，再看 `quantize`、`pack`、窗口和 tag 写入。较多有效行与较多无效 slot 对应不同的开销来源。
+3. **反复读历史限制了混批步吗？** 配对相同历史及 Q 形状，对照原生分页 FIA 与 OSCAR 历史读取、K/V 解包、BF16 发布、softmax 和 merge。若写入行相近、历史越长差距越大，且解包或发布的实测耗时同步增长，读侧假设才更强。若只有融合核总时长，可定位到 FULL 路径，不能全算作反量化。最后检查各项是否拉长同一混批步的设备完成时间；多卡、Cube/Vector 和流水的重叠耗时不能相加成墙钟。[已有设备内分项的定义](../oscar_ascend/internal_breakdown_schema.py#L10)
+
+FFN 可按 `M=本步实际或 padded token 行数`、相同通信模式配对 gate/up 和 down GEMM，并将主模型与 later MTP 分开。233 条的服务端摘要已有驻留、命中和生成吞吐，但缺少逐步形状、编解码分项及设备完成时间。AISBench 的 `Prefill Token Throughput` 又可由平均输入长度除以平均 TTFT 复算。以上数据都不足以给某个核分摊墙钟秒数。
 
 ## 228 条请求的四组现场实测
 
@@ -194,7 +241,7 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 
 > what about e2e improvement for native qwen3.8-27b, is it because of the bigger prefix cache hit rate or ops improvement?
 
-**答：要按数据集判断。在 `32k_228` 上，原生每个请求平均快 5.500 秒，可定位到首 token 更早到达。在 233 条请求上，原生平均快 70.391 秒，其中 49.503 秒来自 TTFT。** 要区分复用量变化与算子执行变化，还需各自的新算量和步时。下表仍取同一批 228 个请求，用平均 E2EL 减平均 TTFT 得到首 token 到请求完成的平均时间。各行的变化量按 v0.30 减 v0.23 计算。
+**答：要按数据集判断。在 `32k_228` 上，原生每个请求平均快 5.500 秒，可定位到首 token 更早到达。在 233 条 PD 合部负载上，原生完成相同工作量的吞吐提高了 33.54%，超出平均 Running 的增幅。** 要区分复用量变化与算子执行变化，还需各自的新算量和步时。下表仍取同一批 228 个请求，用平均 E2EL 减平均 TTFT 得到首 token 到请求完成的平均时间。各行的变化量按 v0.30 减 v0.23 计算。
 
 | 客户端平均每请求变化（秒） | 原生 | OSCAR |
 |---|---:|---:|
@@ -220,7 +267,7 @@ OSCAR 继续使用 798 KiB 页预算。其 FULL 层在原生池上放置 INT2 �
 
 **输入与输出的比例决定哪段改进更能反映到整轮时间。** 对长输入、短输出或排队久的负载，应先比较本地实际新算量与 TTFT。若新算量相近，则检查排队时长和相同 prefill 形状的步时。对生成较长的负载，还应比较首 token 后耗时、上下文长度相近时的 decode 步时及 MTP 接受量。`32k_228` 每条输出固定 512 token，OSCAR 的收益主要出现在首 token 后；其他负载可能把更多时间花在等待和 prefill。
 
-跨数据集应逐个报告两种服务各自的 `T23 − T30`（节省秒数）和 `1 − T30/T23`（降幅），再单列同版本谁更快。233 条请求的结果已将相对收益差定位到首 token 之前，具体的缓存复用、等待和设备执行耗时仍缺乏分项证据。[233 条负载源码对照](#gsm8k-233-source-audit)
+跨数据集应逐个报告两种服务各自的 `T23 − T30`（节省秒数）、`1 − T30/T23`（墙钟降幅）和同版本谁更快。对 233 条 PD 合部负载，区分缓存、批形状及编解码影响要看混批实际工作与设备步时；客户端首 token 前后时延仅描述请求体验。[233 条合部负载的源码和证据](#gsm8k-233-serving)
 
 <a id="operator-interfaces"></a>
 
