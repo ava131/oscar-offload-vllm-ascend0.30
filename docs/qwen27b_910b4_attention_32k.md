@@ -2,6 +2,41 @@
 
 Qwen 的全注意力层（FULL attention）用每个新位置的 query 与可见位置的 K 计算分数，再按权重汇总 V。原生 v0.30 更新了分页 BF16 K/V 的写入和读取。OSCAR 使用同一版页分配接口，FULL 层继续把历史 K/V 压成 INT2 存储，计算时按需重建。
 
+<a id="attention-terms"></a>
+
+## 一步推理中，谁准备数据，谁计算 attention？
+
+以 32,768 个输入 token、实际复用前 26,214 个为例。剩余 6,554 个位置需要产生新的 Q、K、V。Q 表示当前位置查什么，K 用于与 Q 匹配，V 保存按匹配权重取回的内容。
+
+| 术语 | 在这一步做什么 |
+|---|---|
+| **Model runner（模型执行器）** | 调度器决定本步处理哪些请求、每个请求算多少个新 token。每个 TP rank 上的 runner 接收调度结果，把 token、位置、真实长度、页表和写入槽位整理成张量，再运行模型或回放已捕获的图。页表告诉读核去哪里找已有 K/V，槽位告诉写核把新 K/V 放在哪里。[调度结果](../references/vllm-v0.30.0/vllm/v1/core/sched/scheduler.py#L1401) · [Ascend runner 准备输入](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L1279) |
+| **FIA（Fused Infer Attention Score，融合推理注意力算子）** | 对一个新 query，FIA 计算它与可见 K 的点积、缩放并按因果掩码做 softmax，再用这些权重对 V 求和。输出是这个位置的向量。普通原生 FULL 层可把 BF16 缓存页和页表传给 FIA V1（算子接口版本），写入新 K/V 另有 scatter 算子。OSCAR 可在符合条件的零历史批尾对本步 K/V 调用 FIA。例中第一个新 query 能看到 26,214 个历史位置和自己，最后一个能看到全部 32,768 个位置。OSCAR 对这样的后缀走带历史的路径。[原生 FIA 入参](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L831) · [OSCAR 对当前 K/V 的 FIA 调用](../oscar_ascend/integration/current_attention.py#L167) |
+| **KV clip（数值限幅）** | OSCAR 在历史写入端，对每个 token、每个 KV 头的旋转域 K 和 V 分别取 256 个分量，按绝对值选阈值 T，将超界值截到 +T 或 −T，再量化为 0、1、2、3 四档。本候选 K 的 0.96 对应第 246 小的绝对值，V 的 0.92 对应第 236 小。限幅减轻极端值对量化范围的影响，同时损失极端值的幅度。全部 256 个分量仍参与编码。精确窗口另存限幅前的旋转域 BF16 值。[阈值与量化](../csrc/kernels/store_aligned_int2.cpp#L38) · [候选参数](../configs/target.json#L77) · [窗口输入](../oscar_ascend/integration/official_math.py#L66) |
+| **Crop（按有效行裁切）** | Crop 沿 token 轴取有效切片。例如一个批次的缓冲有 6,560 行，本步只有前 6,554 行有效，写核只需接收这 6,554 行。切片保留行内所有数值，也保留 26,214 个已命中的历史位置。原生普通 decoder 对 K、V、slot 一起切片。OSCAR 的零历史尾段也会切片，通用写核则可能收到 padding 行。[原生有效行切片](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L1188) · [OSCAR 尾段切片](../oscar_ascend/integration/current_only_dispatch.py#L66) |
+| **Tile（计算分块）** | OSCAR 历史核把一组 query 对一段 K/V 的计算分块执行，KV 轴上每个 tile 最多 256 个位置。核为当前 tile 取数、解包、计算，再累计到同一组 query 的结果。页决定数据存放和共享的位置，tile 决定本轮取多少数据参与计算。页表按 128 个 token 寻址，一个 256 位置的 tile 可能需要查多个表项。一个核可以依次处理多个 tile。[KV tile 大小](../csrc/include/oscar_attention_launch.h#L12) · [页表寻址](../csrc/kernels/attention_cv_official_decode.cpp#L285) · [逐 tile 计算](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L552) |
+
+<a id="kv-memory-layout"></a>
+
+### 同一层的 K/V 在设备内存里怎样排列？
+
+下图从左到右表示地址递增。原生示例采用 v0.30 支持的块间交错 BF16 布局。OSCAR 示意当前 candidate 的共享混合缓存，`p` 是同一个物理页号。[原生跨步视图](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L5891) · [OSCAR 压缩区视图](../oscar_ascend/integration/specs.py#L175) · [窗口与标签视图](../oscar_ascend/lifecycle.py#L92)
+
+```text
+原生 BF16    [K 块0][V 块0][K 块1][V 块1] …
+             K 块内的每个 token、每个 KV 头占 256 × 2 B，V 同样占 512 B。
+
+OSCAR 层区间 [各页的 conv 区][各页的 SSM 区]              [各页的对齐保留区]
+                             └─ FULL 页 p 的压缩历史记录   └─ 页 p 的窗口 K、窗口 V、位置标签
+
+一条 INT2 历史记录（一个 token、一个 KV 头，共 144 B，偏移区间含左端、不含右端）
+  [0,64)    K 压缩码      [64,128)   V 压缩码
+  [128,132) K scale       [132,136)  K zero
+  [136,140) V scale       [140,144)  V zero
+```
+
+原生的 K 视图按步长从 K 块 0 读到 K 块 1。OSCAR 用页表定位压缩记录，读取 128 B 压缩码和 16 B FP32 量化参数。K 和 V 各有自己的步长 scale 和零点 zero，读核按 `(code − zero) × scale` 重建数值。窗口标签用于核对环形槽里保存的页内位置。图中的 conv、SSM 是混合缓存规划器对内存区的命名。一个块号归 FULL 组使用时，OSCAR 可以在对应的 SSM 区间存放压缩历史。[记录写入与窗口标签](../csrc/kernels/store_aligned_int2.cpp#L147) · [从压缩码重建](../csrc/kernels/attention_aligned_unpack.h#L77)
+
 <a id="workload-32k"></a>
 
 ## 32K 算例：六成请求各命中八成前缀
@@ -97,6 +132,23 @@ vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应
 | GDN 线性注意力预打包卷积权重 | 权重加载后准备卷积核所需排列，后续 GDN forward 可复用，省去每步重复整理权重。 | **两侧都采用。** GDN 调用原生实现。该提交处理静态模型权重，OSCAR 的 FULL 层仍须逐步打包新产生的 K/V。 | [Ascend #15590 · 3db3f931](https://github.com/vllm-project/vllm-ascend/commit/3db3f931e155da9b496febe8a42d9bd7d9f52849) |
 | GDN 的 Q/K/V 布局复制 | 对 K、V 头维相等且为 16 的倍数等适用形状，prefill 可从按头排列的卷积输出直接取得 Q/K/V 视图。decode 分别整理各分量，单 token 可省去复制。具体分支取决于本步元数据。 | **两侧都采用。** OSCAR 的 FULL 替换点位于 GDN 之外，GDN 仍执行 v0.30 的前向。两边触发各分支的次数取决于批形状。 | [Ascend #18727 · 9a137234](https://github.com/vllm-project/vllm-ascend/commit/9a137234427cb23c20dce994e896ae1487d4c557) |
 | 拆分同一步中的短 decode 与长 prefill | #11948 引入按阶段拆分 FIA，#14949 补充显式 batch-invariant 路径。普通 910B4 默认配置不满足 A5 硬件条件，摘要也未报告显式开启 batch-invariant。 | **OSCAR 使用自己的长短行分派。** 短行须在批首连续排列，每行最多 4 个 query，短段合计最多 128 个，后段须达到选核阈值。 | [Ascend #11948 · a7e05750](https://github.com/vllm-project/vllm-ascend/commit/a7e0575095585f7164d0df34a31b7014e339af03) · [#14949 · 923e372b](https://github.com/vllm-project/vllm-ascend/commit/923e372b9a40e70cc851a59e937b0c2aa38cd9ee) |
+
+<a id="native-ideas-for-oscar"></a>
+
+### 哪些原生做法值得移植到 OSCAR？
+
+对前述 32K 深度命中请求，只有新行需要写回，读核仍会在后缀 prefill 和后续生成中多次访问长历史。可先查读核是否反复等待同一页表项，再根据写核实际收到的 padding 行数和连续槽位长度，决定写端的优先级。下表列出基于现有源码的改法，收益需按设备步时验证。
+
+| 借鉴点 | OSCAR 的具体改法 | 哪些步可能获益 |
+|---|---|---|
+| **第 3 项，按页号和步长直接寻址** | OSCAR 已按 tile 读取 INT2 历史。C4、C16 及短 query 读核还会在装载 tile 的多个子段时调用 `Physical()`，从设备内存取当前请求的一个 128-token 页表项并等待。可在同一读任务内复用刚校验过的表项，后续子段仍在同一逻辑块时直接算页内偏移。换请求、换块时重新查表并校验。 | 有多个子段落在同一块内的历史读取。先看页表加载及等待是否减少。解包、反量化和因果计算仍需执行。两个请求共享前缀也各自使用本步页表。[C4 查表](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L677) · [短 query 查表](../csrc/kernels/attention_cv_official_decode.cpp#L286) · [C16 搬运](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L695) |
+| **第 3 项，让能接受跨步视图的消费者直接读输入** | `workspace.projection()` 遇到非连续 Q/K/V 会先复制到工作区，随后 OSCAR 再做中心化或旋转。可为已验证、无重叠的输入步长直接调用这些运算，结果仍写入现有连续 BF16 缓冲，交给 CV 核或零历史 FIA。仅在后端确实支持该步长时采用。 | 投影输出需要整理且复制耗时可见的 prefill 或 decode。输入原本连续时已经直接返回。对比 trace 中显式复制、后端隐式格式转换和整步耗时。[当前复制条件](../oscar_ascend/runtime.py#L255) · [旋转的输入和输出](../oscar_ascend/integration/official_math.py#L36) |
+| **第 1 项的写入边界，尽早排除 padding** | 原生两版都先取有效行，#11713 更换了 scatter 算子。OSCAR 的通用写核先对 K/V 排序、量化，再检查负 slot。可在设备端把原有 slot 判断移到量化前，对已确认的 padding 设置原有状态并跳过这两次量化。保留有效行和异常槽位的检查，捕获图仍用相同形状和地址。 | 有 padding 的混批或验证步。输入已裁切的零历史尾段，以及没有 padding 的步，缺少这项收益。若单步只有少量 padding，要计入提前读 slot 的开销。[写核量化与 slot 顺序](../csrc/kernels/store_aligned_int2.cpp#L137) |
+| **第 1 项的 scatter 写法，按目标槽位组织搬运** | 保留 OSCAR 的限幅、量化、144 B 格式和先读后写顺序。当前写核对每条有效历史记录单独发起搬运并等待。可在同一写任务内识别同一物理页、目的地址连续、量化成功的记录，按对齐要求合并搬运。遇到跨页、离散槽位或错误行时结束该段。精确窗口和标签继续按原来的覆盖顺序更新。 | 较长的新算后缀或冷请求，前提是物理地址确实连续。离散 q1 写入可合并的记录较少。核对每个有效行的写入耗时及搬运次数。这里借鉴的是分页写入的接口思路，原生 BF16 scatter 无法直接产生 OSCAR 的压缩记录。[逐记录写回](../csrc/kernels/store_aligned_int2.cpp#L156) |
+
+**第 2、4 项已有对应实现。** 第 2 项的分配描述符已经接入，可继续用同一 backing 的视图表达不同层的区间。第 4 项解决原生 FIA 任务如何更新主机长度参数。OSCAR 的目标 q4 图直接读取固定地址上更新后的设备长度和页表，q1 草稿走 eager。两项都缺少一个尚待移植、可直接省去的 FULL 计算步骤。[缓存分配](../oscar_ascend/integration/cache_release.py#L43) · [图元数据](../oscar_ascend/integration/metadata.py#L184)
+
+验证上述候选时，先固定输入、命中页、批形状和物理槽位，对比压缩记录、精确窗口、标签、错误状态和 attention 输出。再分别看带历史 prefill、q4 和 q1 的设备步时。最后用相同请求集的 PD 合部整轮输出吞吐判断净收益。普通服务日志能报告负载和吞吐，区分查页、复制和写核所占的时间需要设备 trace。
 
 
 <a id="gsm8k-233-codec"></a>
