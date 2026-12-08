@@ -169,11 +169,15 @@ vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应
 
 `slot_mapping[i]` 是第 i 行新 K/V 的物理写入槽号。**0 是合法槽号，约定值 −1 表示本行没有可写槽位。** 常见来源有三类。
 
-- **批尾补齐。** runner 对齐批形状时，把真实 token 之后的槽号填成 −1。上例只有最后两行属于这种情况。[原生补齐逻辑](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L3586)
+- **批尾补齐。** runner 对齐批形状时，把真实 token 之后的槽号填成 −1。上例的分段代码在调用写核前就裁掉了最后两行。[原生补齐逻辑](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L3586) · [零历史尾段裁切](../oscar_ascend/integration/current_only_dispatch.py#L66)
 - **后续 MTP 草稿。** 例如长 prompt 还在处理中间的 prefill 块，本步不应为它采样。OSCAR 根据原生的 `discard_request_mask`，只把该请求对应的后续草稿行标为 −1，本步正常 prefill 行照常写入。原生也会屏蔽草稿位置达到模型长度上限的行。[不采样请求的判定](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L1481) · [OSCAR 草稿行标记](../oscar_ascend/integration/draft_discard.py#L160) · [草稿位置上限](../references/vllm-ascend-v0.30.0/vllm_ascend/spec_decode/llm_base_proposer.py#L2136)
 - **图捕获的合成输入。** OSCAR 在建立捕获元数据时把模拟行设为 −1，避免写入真实 KV。上面的零历史裁切用于真实执行。[捕获用 slot](../oscar_ascend/integration/backend.py#L116)
 
 前缀缓存命中会让引擎跳过已缓存的 token，只为本步的新行准备写槽。上例若 B 的 10 个有效槽号中出现负值，或最后两个补齐槽中出现非负值，OSCAR 会在进入 FIA 前报错。通用写核对负 slot 跳过写回的行为已列在上表。[有效区与补齐区校验](../oscar_ascend/integration/current_only_dispatch.py#L86)
+
+#### 什么情况下 padding 行会进入 OSCAR 写核？
+
+主模型回放固定大小的 decode 图时，若本步有效 token 行数小于图的行数，且 OSCAR 通用路径把整块 K/V 传给写核，批尾补齐行就会进入写核。例如，5 个请求各验证 4 个 token，共 20 行。当前配置在 16 行和 24 行之间没有其他图规格。这个验证步若回放 24 行图，runner 会把最后 4 行的 slot 填为 −1。通用写核收到 24 行，对每行的 K 和 V 分别做 INT2 量化和打包，随后检查 slot 并跳过最后 4 行的写回。若有 6 个请求各验证 4 个 token，同一张图恰好用满 24 行，写核处理的都是有效行。[图规格配置](../configs/target.json#L23) · [图大小选择](../references/vllm-v0.30.0/vllm/v1/cudagraph_dispatcher.py#L81) · [通用路径传入的行数](../oscar_ascend/integration/impl.py#L196) · [量化、打包和写回顺序](../csrc/kernels/store_aligned_int2.cpp#L137)
 
 <a id="gsm8k-233-codec"></a>
 
