@@ -6,7 +6,7 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-当前候选使用方案 C 之前的 `checkpoint-v0.30@a8b6485`。在 910B4 的 233 条 GSM8K 请求上，PD 合部服务从 v0.23 升到 v0.30 后，原生整轮输出吞吐提高 33.54%，OSCAR 提高 11.26%。[32K attention 对照、术语与 KV 内存布局](docs/qwen27b_910b4_attention_32k.md) · [OSCAR 可借鉴的原生优化](docs/qwen27b_910b4_attention_32k.md#native-ideas-for-oscar)
+当前候选使用方案 C 之前的 `checkpoint-v0.30@a8b6485`。在 910B4 的 233 条 GSM8K 请求上，PD 合部服务从 v0.23 升到 v0.30 后，原生整轮输出吞吐提高 33.54%，OSCAR 提高 11.26%。[从前缀命中到 FULL attention 的完整讲解](docs/qwen27b_910b4_attention_32k.md) · [批尾补齐、负 slot 与 K/V 量化](docs/qwen27b_910b4_attention_32k.md#current-suffix-slots) · [OSCAR 可借鉴的原生优化](docs/qwen27b_910b4_attention_32k.md#native-ideas-for-oscar)
 
 完整重放 5,000 token、按整页命中时，v0.30 单机路径可复用前 4,608 个已验证的 token。v0.23 的 MTP 路径会回退最后一个匹配块。按各自页大小计算，升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
 
