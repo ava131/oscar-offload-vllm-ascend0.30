@@ -77,29 +77,76 @@ BS1 长上下文每个生成步增加的 K/V 很少，却要读取几乎整个�
 
 例如一侧通道 32 的编码为 1、其余全为 0。官方写入字节 32 的值为 `0x01`。本仓写入字节 0 的值为 `0x04`。两个读核都能还原通道 32，交换原始缓存则会读错通道。每行压缩载荷都为 `64+64+16=144 B`，单头 BF16 K/V 为 1,024 B。`1024/144≈7.11` 衡量这条记录的压缩比，整模型容量还受到窗口、GDN、页填充和并行布局影响。[官方物理张量][sg-pool] · [官方 GDN 状态池][sg-gdn] · [本仓打包][local-pack] · [本仓页布局][local-layout]
 
-## 4. unpack、反量化与 attention 的执行顺序
+<a id="prefill-decode-flow"></a>
 
-| 路径 | 官方 SGLang | 本仓 910B4 |
+## 4. 从前缀查找到生成结束，两边怎样执行同一请求
+
+**前缀命中长度**指请求入场时复用的 token 数。**本步历史长度**指本次 attention 开始时已有多少位置可读，包括复用的前缀、本请求先前算完的 prefill 块和已经提交的生成位置。冷请求即使跨请求命中为 0，在 decode 时也可以有 128K 历史。下表跟踪合部服务的真实输入。HP 表示高精度 BF16 槽。[官方请求匹配][sg-lookup] · [本仓 checkpoint][local-apc] · [本仓任务范围][local-tasks]
+
+### 4.1 Prefill 到首个输出 token
+
+| 步骤 | 本仓 vLLM 0.30 / 910B4 | 官方 SGLang 27B / standard mixed |
 |---|---|---|
-| 带历史的 extend | 按槽号取历史，INT2 用移位和掩码解成 0…3，再用 FP32 `(code−z)×s` 重建，输出模型 dtype。HP 槽直接取精确 K/V。每层先得到 BF16 前缀，再按请求拼接 current K/V，交给可用的 FA3、FlashInfer ragged 或 SDPA。一个展开结果可供该次 extend 的所有 query 读取。 | prepare 给每个请求生成压缩历史、精确历史和 current 三类任务。Vector 按 tile 读取压缩记录、拆位和反量化，Cube 用 BF16 操作数做 QK/PV。精确历史用标签定位，本步 current 直接用旋转后的输入。各段保留 FP32 partial/LSE，合并后做 BF16 逆旋转。中间会发布有界的 BF16 tile，无需分配整个前缀的 BF16 张量。 |
-| 稳态 decode | 先按请求把槽分成 HP 与 INT2 两路索引，每路再分 KV split。grouped kernel 让共享一个 KV 头的 Q 头一起读取同一片历史。默认 grouped uniform 路径可把 scale/zero 转到 Q 的 dtype 后重建。两路都活跃且满足维度、logit cap 等条件时，共用一次 Stage 1 启动，各 split 仍产生 FP32 partial/LSE，由 Stage 2 合并。 | q4/q1 路径均使用压缩历史、窗口和 current。candidate 采用 `fp32_metadata`，所有阶段都在 FP32 完成 `(code−z)×s` 再舍入 BF16，保留精度策略。每个源的 split 共同进入 LSE 归并。 |
-| 可选后端 | FOSCAR 有独立的 64-token 页内分区布局及 paged decode，启用需要相应开关、库和页配置。27B 配方的默认 standard mixed 路径使用上两行流程。 | 910B4 使用自定义 Ascend C 读核。零历史且满足条件的 current-only 尾段可直接用原生 FIA（融合推理 attention）。 |
+| 1．查找前缀、恢复状态 | vLLM 查原生 hash/block，按可恢复的 FULL 页、精确窗口和 GDN checkpoint 确定命中深度。命中时取得页引用，从该位置给新增 query 分块和分槽。未命中则从位置 0 开始。 | radix 查可共享的 sink 和压缩历史，避开请求私有 recent 环，并检查 GDN 状态。将复用的槽号写入请求槽表，为新增位置分配 HP 或 INT2 槽。两边都要为新的 logits 留出计算位置，即使整个 prompt 相同也可能需要计算一段页尾。[官方槽分配][sg-alloc] · [匹配上限][sg-cap] · [本仓联合边界][local-apc] |
+| 2a．**冷首块**，本步历史为 0 | 若属于合格的真实 eager prefill 批尾，先校验零历史与有效行，旋转 Q/K/V，再用 TND current-only FIA 计算块内因果 attention。若批内位置或执行模式不满足条件，常规 CV 的历史任务为空，current 仍需计算。 | 旋转本步 Q/K/V，按槽类型写入当前 K/V。整批无前缀时，恢复函数直接返回空 K/V。若同批其他请求有历史，仅本请求取零行前缀。稠密 attention 直接使用本步旋转后的 BF16 K/V。[本仓零历史判定][current-plan] · [官方写入顺序][sg-ext-write] · [官方空前缀][sg-empty] |
+| 2b．**命中后的第一块**，或**未命中请求的后续块**，本步已有历史 | 仅对新增位置产生 Q/K/V。压缩历史、精确 sink/recent、本步因果 K/V 分成三类任务。按本步 query 长度和阶段选核，符合条件的历史组走 C4/C16。精确历史取自页快照，本步 current 直接取旋转输入。各路产生 FP32 partial/LSE 并合并。 | 每层根据本次历史槽索引分别恢复 K/V。HP 直接取 BF16，INT2 拆位后用 FP32 `(code−z)×s` 重建，再舍入。逐请求拼接历史与本步 BF16 K/V，按实际 Q/K 长度及因果掩码调用 FA3、FlashInfer 或 SDPA。current 直接取旋转输入，省去了从刚写入的 INT2 槽重读。[本仓三路计算][local-impl] · [官方前缀重建][sg-rebuild] · [官方稠密计算][sg-ragged] |
+| 3．完成本层、分块续算、采样首 token | 在旋转域完成 attention 后逆旋转，再为有效 K/V 写入 INT2 历史，并为需要保留的位置写 BF16 快照和标签。先读后写可以防止本块覆盖仍要读取的旧 recent。GDN 走原生路径。 | 本层的槽写入在稠密 attention 前完成，输出在 attention 后逆旋转。非末 prefill 块将 sink 以外的新位置分给 INT2，末块再保留 recent。两边都在下一块沿用本请求已算完的历史，在最后一个 prefill 块取得用于采样首个输出 token 的 logits。[本仓读写次序][local-impl] · [官方分块规则][sg-alloc] · [官方结果处理][sg-first-token] |
 
-源码见 [官方 extend 主路径][sg-extend]、[前缀重建][sg-rebuild]、[grouped decode][sg-decode]、[可选 FOSCAR 页布局][sg-foscar]、[本仓解码与合并][local-impl] 和 [本仓解包][local-unpack]。
+### 4.2 首个输出 token 之后的 decode
 
-## 5. C4、C16 和其他成组操作分别复用什么
-
-**C4/C16 沿同一请求的新 query 位置分组，GQA 沿 Q 头分组，KV split 沿历史位置分段。** 对 27B，本仓一个 query 组的预算为 128 个矩阵行，能放 `floor(128/6)=21` 个新 token，每个位置对应 6 个 Q 头，共 126 个有效行。4 组覆盖 84 个新位置，16 组覆盖 336 个新位置。符合条件时，这些组共享一份历史 K/V tile 的拆位、反量化和发布，每组仍各自计算 QK、softmax、PV 和 LSE。[本仓选核][dispatch] · [设备侧成簇判定][c4-members]
-
-| 实际路径 | 哪些输入能进入 | 数据怎样流动 |
+| 场景或步骤 | 本仓 vLLM 0.30 / 910B4 | 官方 SGLang 27B / standard mixed |
 |---|---|---|
-| C4 resident，`attention_cv_official_resident_cluster4_out` | 进入 C4 的步骤中，4 个完整组属于同一请求、KV 头和 split，具有相同的非空历史区间，区间终点等于该步 context，行对齐且状态有效。 | Vector 分小段展开历史，组装至多 256 行的 K/V tile。Cube 的两个 L1 槽同时驻留 K、V，两个 score 工作槽交替使用，P 保存在各成员 Q 工作槽的后半区。调度依次穿插 `QK0,QK1,PV0,QK2,PV1,QK3,PV2,PV3`。4 组分别维护 FP32 累计输出。[C4 执行循环][c4-loop] |
-| C16 pipeline，`attention_cv_official_pipeline_cluster16_out` | 当前 host 将 `max_query_len≥8192` 的步骤送入 C16。设备继续检查 16 个组的同请求、同头、同区间等条件。`max_query_len` 是**本步**的最大 query 长度。命中 32K 前缀后只来 1 个新 token 不会因此进入 C16。 | Cube 载入一次 K，依次完成 16 组 QK，经 4 对信号交接 score/P，再载入一次 V，完成 16 组 PV。Vector 交替准备前后两个 KV tile。softmax 的最大值与归一化和可留在 UB。每成员 FP32 输出累计仍有跨 tile 的工作区读写。尾部不满 16 组或来源不符合时，核内逐任务处理。[C16 Cube][c16-cube] · [C16 Vector 与状态][c16-vector] |
-| q4 / q1 解码，`attention_cv_official_decode_out` / `…_q1_out` | target 小步（含 MTP3 验证）本步可有至多 4 个 query，later draft 单 query 有独立入口。 | 单头每步分别最多有 24 或 6 个有效 Q 行使用该段历史，核按 M32 执行。它们没有 C4/C16 那样的 4/16 个完整时间组。历史长、BS1 时，增加可并行的有效 KV split 或减少每 tile 交接成本更相关。[解码选核][dispatch] · [q4 解码核][decode-local] |
-| SGLang grouped decode、split 与 Stage 2 | 同请求、同 KV 头的一组 Q 头读一段历史。27B 的 GQA6 在 CUDA 对应 6 个有效头，tile 可填充到 8 头。D256 满足 mixed Stage 1 的维度条件，还需两路索引均非空，无 logit cap 等限制。 | grid 的轴是请求、Q 头组、历史 split。每个程序处理 HP 或 INT2 一路，生成 partial。Stage 2 将各 split 归并，CUDA 在不要求输出 LSE 且启用快速归并时，可沿 D 每 16 维并行。官方 extend 则由稠密后端在展开的 KV 上复用多行 query。[官方 grouped 与归并][sg-decode] · [官方 fused 条件][sg-fused] |
-| 其他成组操作 | 本仓 cluster mask=15 启用成员 softmax 统计量驻留、缓存 softmax tiling、成批读取 Q 与成批发布结果，另启用累计值延迟初始化。写端 opt4 每次最多合并 8 条同页连续记录。SGLang 在满足规模条件时按 512 个位置分块建立 HP/INT2 索引，迁出核按 token 块、头、层展开。 | 成员复用降低历史读端重复工作。opt4 减少 GM **写指令**。SGLang 的 8 行迁出决定**何时**把 BF16 变成 INT2。三者计算的单位、数据方向和适用阶段各不相同。[本仓 cluster 开关][mask] · [官方索引构建][sg-indices] · [本仓写端实测][old-runs] |
+| **请求入场时零命中** | 常规 decode 第一步已有该请求完整的 prompt 历史，从本请求建立的压缩页和精确窗口读取。 | 请求槽表已指向 prefill 写入的槽，后续从这些 HP/INT2 槽读取。很短的 prompt 可只有 HP 历史。 |
+| **请求入场时命中前缀** | block table 中同时可见共享前缀、请求自己的后缀和已提交的生成位置，按当前精度边界读取。 | 共享 sink/压缩槽与本请求后缀共同构成逻辑历史，recent 环归本请求持有。两边的 decode 都根据当前已分配的页或槽工作，每个新输出 token 无需再做一次入场前缀匹配。[本仓历史任务][local-tasks] · [官方 decode 索引][sg-indices] |
+| 1．准备新位置和 Q/K/V | 普通 target 小步或 MTP 验证可走 q4。首轮 draft 仅在合格的 prefill 阶段有零历史 FIA 分支，其余按本步形状选核。后续单位置 draft 走 q1。按有效行与 slot 准备任务并旋转 Q/K/V。 | 常规 decode 为每个请求追加一个 HP recent 槽。迁出计数到界时，先将旧 8 行量化并更新映射。每层先将新位置的旋转 K/V 写进 HP，再旋转 Q，读取含新槽的序列。[本仓派发][dispatch] · [官方 decode 分配][sg-decode-alloc] · [官方写入入口][sg-decode-entry] |
+| 2．读历史、计算、归并 | q4/q1 从带状 INT2 记录拆出 K/V，按 `fp32_metadata` 在 FP32 计算 `(code−z)×s` 再舍入 BF16。另读旧精确窗口，按因果位置使用本步尚未写缓存的 current。三路 FP32 partial/LSE 合并后逆旋转。 | grouped decode 让共享 KV 头的 Q 头一起处理一个历史 split。INT2 在核内解包，普通 grouped uniform 路径可在 Q dtype 中应用 scale/zero。HP 路直接读 BF16，包括刚写入的当前行。满足条件时 HP/INT2 共用一次 Stage 1 启动，Stage 2 归并，随后逆旋转。[官方 grouped 读核][sg-decode] · [本仓解包][local-unpack] · [官方 decode][sg-decode-main] · [官方融合条件][sg-fused] |
+| 3．本层写入、提交与下一步 | attention 读完旧窗口后才写本步有效 K/V。MTP 依原生接受/拒绝协议决定实际提交和交付的 token，后续步沿用相应的位置与状态。 | 本层的当前行已在 HP 槽中。采样每步推进一个位置，下一步复用更新后的请求槽表。请求结束时，各自的缓存管理器按所有权与共享引用释放资源。[本仓写入][local-impl] · [官方按层写入][sg-decode-write] · [官方 mixed 启用条件][sg-gate] |
+| **若进入单步时确实没有任何旧位置** | 在 target decode 模式下，压缩历史与窗口范围都为空，小步 CV 只算 current。相同的单行若属于合格的零历史 eager prefill，则按上表走 FIA。 | 普通服务由 prefill 采样首个输出 token。若考察 decode 接口的单行边界，当前 HP 槽写入后只有它参与 attention。有效区间由索引指针决定，图缓冲的分配长度不能说明存在 INT2 历史。[本仓阶段门][local-stage] · [官方 decode 入口][sg-decode-entry] |
 
-**如何判断当前请求真的获得了 cluster 复用。** `OSCAR_TRACE_DIR/worker-<pid>.jsonl` 的 `attention_dispatched.cv_operator` 记录选核。聚簇探针中的 `eligible_clusters`、`grouped_leaders`、`shared_history_kv_tiles` 才说明多少组实际复用了历史。`avoided_history_kv_loads` 统计逻辑 tile 的重复加载，无法直接换算 HBM 字节或端到端秒数。例如当前批只有一个 7,424-query 的恢复后缀，且进入通用 CV 时，host 会选择 C4。同批另一个请求使最大 query 长度达到 8,192 时，host 可选择 C16，但设备仍逐请求检查成员。写端 `ATTENTION_OPT` 汇总只统计第 2、3、4 项写入及投影优化。[选核事件](../oscar_ascend/telemetry.py#L33) · [已有聚簇探针](../tools/probe_history_reuse.py)
+**32K 算例。** 若请求入场时可复用 25,344 个 token，prefill 从余下 7,424 个位置开始，零命中则需计算全部 32,768 个位置。处理首个已采样 token 时，两条路径都能关注之前的 32,768 个位置。前缀命中省去前缀位置本身的重算，后续新 query 仍需访问它们。第 5 节按相同后缀比较解包次数，第 6 节推导两边的命中上限。官方另提供可选的 64-token FOSCAR paged decode，27B 默认配方使用上述 standard mixed 路径。[可选 FOSCAR 页布局][sg-foscar]
+
+<a id="grouped-ops"></a>
+
+## 5. 两个实现中的成组算子逐项对照
+
+### 5.1 同一批新 query，各走哪个 attention 核
+
+本仓 27B candidate 的 CV 读核有四个派发入口。**C4/C16** 把同一请求的若干个 query 组放在一起处理压缩历史。一个组最多容纳 128 个矩阵行，每个 token 对应 6 个 Q 头，因此一组最多有 `floor(128/6)=21` 个新 token。**q4/q1** 的数字直接指一个任务能处理的新 token 数，二者共用 M32/KV256 解码核模板。官方 SGLang 的标准 mixed extend 和单 token mixed decode 分别沿其他维度组织工作。[本仓派发映射][local-map] · [q4/q1 模板实例][local-owners] · [官方 extend][sg-extend] · [官方 decode grid][sg-group-grid]
+
+| 本仓路径和分组条件 | 本仓怎样计算、复用哪些数据 | 官方 SGLang 如何完成相同的工作 |
+|---|---|---|
+| **C4 resident**，`attention_cv_official_resident_cluster4_out`。4 个完整组共 84 个新位置。成员须同请求、同 KV 头、同 split，覆盖同一非空历史区间，且区间终点到达本步已有历史末端。 | Vector 为 4 组展开并发布同一个至多 256 行的历史 K/V tile。Cube 将 K、V 同时保存在两个 L1 槽，按 `QK0,QK1,PV0,QK2,PV1,QK3,PV2,PV3` 穿插计算。两份 score 槽轮换，P 保存在各成员自己的 Q 工作槽后半区。每组单独维护 softmax 和输出。[成员判定][c4-members] · [C4 乘法循环][c4-loop] | 对相同的带历史 extend，先按前缀索引条目和 KV 头恢复 K/V，再把整段新 Q 与拼接好的 BF16 K/V 交给稠密后端。相隔 84 个新位置不触发额外一次 OSCAR 前缀恢复。不同 query tile 仍可能再次读取已展开的 K/V。[恢复核][sg-prefix-entry] · [拼接与调用][sg-ragged] |
+| **C16 pipeline**，`attention_cv_official_pipeline_cluster16_out`。host 在本步最大 query 长度至少 8,192 时选此入口。设备检查同历史区间的 16 个完整组（336 个新位置）。 | 先载 K 供 16 组 QK，再载 V 供 16 组 PV，4 对信号交接 score/P。Vector 交替准备两个 KV tile。每成员的 softmax 统计可驻留 UB，FP32 输出累计在相邻 tile 间仍有工作区读写。[C16 Cube][c16-cube] · [C16 Vector][c16-vector] | 同一条标准 extend 路径也覆盖长 query。FA3 接收每请求的 Q/K 累计长度，FlashInfer ragged 接收长度、头数及因果参数。稠密库决定内部 query tile 和片上复用范围。只有 SDPA 后备在此层代码中显式切 Q，默认每次最多 1,024 个位置，尾块取实际长度。[后端分派][sg-ragged] · [SDPA 尾块][sg-sdpa] |
+| **C1 核内独立组**。无法成簇的历史组、零散尾组，以及精确窗口和 current 任务。GQA6 的普通短 prefill（例如最大 query 长度 5–83）的 C4 入口也可只执行独立组。 | 同一组内仍复用 GQA 的 KV，组与组之间分别处理各自的 tile。C4/C16 都保留该循环，因此看到 C16 算子名不能推出所有 query 都获得了 16 组复用。[短组映射][local-map] · [核内普通任务][local-c1] | 对同一段短 query 或不满尾组的请求，按该请求的实际长度截取 BF16 前缀和 current，用因果关系限制当前位置能看到的键。标准路径没有额外的 OSCAR C1 回退调用。[官方 extend][sg-extend] |
+| **q4 target / 小步**，`attention_cv_official_decode_out`。本步每请求最多 4 个位置，含 MTP3 的 target 验证。普通主模型单位置也可走 q4。 | `OwnerTile=4`，每个 KV 头最多 4×6=24 个有效 Q 行共享历史 tile，按各位置的因果边界计算。长 INT2 历史走双缓冲，Vector 为下一 tile 准备 K/V，Cube 执行 QK/PV。窗口和 current 按各自来源读取。[派发][dispatch] · [历史流水][local-q-pipe] | 标准 mixed decode 每个请求每步接收 **1 个**新位置，按请求、Q 头组、KV split 分工。该配置关闭投机解码，缺少一次验证 4 个位置的同配置入口。若输入的是 4 个已知的 extend token，走上方稠密 prefill。连续生成 4 个 token 则涉及逐步采样，两种工作量须分开。[官方分配][sg-decode-alloc] · [投机开关][sg-gate] |
+| **q1 later draft**，`attention_cv_official_decode_q1_out`。后续草稿阶段且本步最大 query 长度为 1。 | `OwnerTile=1`，每个任务处理一个新位置、6 个有效 Q 头行。保留 q4 的历史流水，改为按单位置分配工作，便于将不同请求分散到多个核。[q1/q4 实例][local-owners] · [派发][dispatch] | 最接近的计算形状是普通单位置 decode。同一个 KV 头供 6 个有效 Q 头读取。CUDA 头 tile 可补到 8 并屏蔽多余行。其余并行来自请求和历史 split。官方此步生成正式 token，本仓 q1 推进草稿。比较 TPOT 应按最终交付 token 计数。[官方头分组][sg-group-grid] · [头 tile 约束][sg-head-tile] |
+| **零历史 current-only FIA**。真实 eager prefill 或合格首轮 draft 的零历史批尾，通过元数据和设备校验。 | 对批尾按各请求长度调用原生 TND FIA，直接处理本步 BF16 Q/K/V，随后逆旋转并写缓存。若批首有历史请求，先按常规 CV 路径处理它们。[本仓批尾分派][current-suffix] | 零历史时标准 extend 返回空的前缀 K/V，直接以当前段作为稠密 attention 的 K/V。与 C4/C16 相同，后端通过各请求的 Q/K 长度划分边界。[空前缀分支][sg-empty] · [官方 extend][sg-extend] |
+
+### 5.2 其余成组操作如何对应
+
+| 分组的对象 | 本仓 910B4 | 官方 SGLang 27B |
+|---|---|---|
+| **请求与有效行** | 合格 eager 混合批按请求边界拆为批首短请求（各 ≤4 个位置、合计 ≤128）和含长 query 的后段，分别派发 FULL attention。合格 later draft 可把 padding 缓冲缩为每请求 1 个实际行，保留原 CV 分片预算。图捕获和 dummy 路径受单独约束。[混合批拆分][mixed-split] · [later draft 行压缩][compact-mtp] | extend 用累计长度把多个请求合到一次变长 attention 调用。decode grid 保留独立的请求轴。不同请求即使指向同一物理页，标准前缀恢复仍按各自的索引条目工作。[变长调用][sg-ragged] · [前缀恢复][sg-prefix-entry] |
+| **任务、索引和层间复用** | prepare 按请求、KV 头、三类来源、split 建任务，负槽截断连续有效行组。在满足条件的同一 eager forward 内，多个 FULL 层可复用准备好的任务或槽位。[任务生成][local-tasks] · [复用条件][local-prepare] | decode 按 HP/INT2 划分槽位，支持按 512 个位置分块计数、前缀和与 scatter，形成各层使用的两路索引。规模条件不满足时走顺序构建。共享的是索引，每层的 K/V 各自读取。[官方索引构建][sg-indices] |
+| **按历史区间分片、跨来源归并** | 压缩历史、精确历史、current 各预留 S 个 split，产出 FP32 partial/LSE。每个 `(token,Q头)` 单独按 split 顺序归并，写最终 LSE 和状态，再做输出逆旋转。[选择 S][local-split] · [归并][local-merge] | HP 和 INT2 各有索引和 split 数。满足条件时两类 Stage 1 程序共享一次 launch，各自产生 partial，同一 Stage 2 归并。CUDA 快速 Stage 2 在无需对外输出 LSE 时可沿 D 每 16 维分片。[Stage 1][sg-fused] · [Stage 2][sg-stage2] |
+| **批量读取 Q、发布结果与旋转** | C4/C16 的 mask=15 同时启用成员 softmax 统计驻留、softmax tiling 缓存、批读 Q、批量发布 partial/LSE，另启用累计值延迟初始化。Q/K/V 的旋转可给 attention 和写核共用。[本仓 mask][mask] · [旋转][local-math] | mixed extend 预旋转后为写缓存和 attention 共用 K/V。decode 可按 token 行、Q 头批量执行 Q 旋转与输出逆旋转。稠密 prefill 库内部的 softmax 调度由后端决定。[官方输入复用][sg-ext-write] · [小行数旋转][sg-fastrot] |
+| **量化分组、pack 与连续写** | D256 时每个 `(token,KV头,K或V)` 各自量化。写核在一个 tile 里最多处理 8 条记录，跳过负槽，可将同页相邻记录合为一次压缩历史 DMA。相邻行仍各有独立 scale/zero。[本仓 writer][local-store] | 普通写核以 `(token块,KV头)` 并行，每行独立量化。decode 按请求将最老 8 行从 BF16 迁出，多层共享迁出槽计划，再各自编码。另有可选 FOSCAR 按物理页去重、展开再 gather 的路径，27B 默认使用标准池。[普通写核][sg-pack] · [跨层迁出][sg-flush] · [可选页重建][sg-foscar-rebuild] |
+
+**运行时如何识别这些路径。** `OSCAR_TRACE_DIR/worker-<pid>.jsonl` 中的 `attention_dispatched.cv_operator` 给出本次选核。若有与该生产核、同次调用对应的 `cluster_stats`，其中 `eligible_clusters`、`grouped_leaders`、`shared_history_kv_tiles` 可区分选核与实际成簇。已有 C4 探针展示这些计数的定义，使用的是旧 C4 入口。`avoided_history_kv_loads` 按逻辑 tile 计数。写端 `ATTENTION_OPT` 的 opt4 只计压缩历史写 DMA。[选核事件](../oscar_ascend/telemetry.py#L33) · [聚簇探针](../tools/probe_history_reuse.py) · [写端计数][old-runs]
+
+源码中还保留 fast/striped、window-range/balanced、bundle/MDL/hybrid-L1、member-pipeline/L1-reuse、BF16/aligned/control、official 基础/finite/perf 及 pipeline C4 等实现或派发中间名。部分名称参与形状分派后再映射到上表四个最终 CV 入口，其余仅供其他配置或对照实验使用。研究用 request-window 读核还需要单独的存储格式。统计一次请求的开销时应以最终入口和设备执行分支为准。[算子族与最终映射][local-map] · [candidate 开关](../tools/serving_variants.py#L142) · [研究格式读核](../oscar_ascend/integration/cache_storage_ops.py#L10)
+
+### 5.3 同一个 32K 请求在 C4、C16 与 SGLang 上的工作量
+
+取已有历史 **25,344**、本步新增 **7,424** 的同一请求，按一层、一个 KV 头计算。假定所有行有效、S=1、历史页驻留。新 query 形成 `ceil(7,424/21)=354` 组。压缩历史任务扫描候选区间 `[64,25,344)`，每组跨 `ceil(25,280/256)=99` 个 KV tile。精确 recent 对应位置在该来源中由 mask 屏蔽，精确窗口和 current 的计算另计。[三类来源范围][local-tasks] · [工作量算法](../tools/analyze_long_context_work.py#L33)
+
+| 同一请求所在的批次和路径 | 该请求的历史解包工作 | 可复用的范围 |
+|---|---|---|
+| 本仓，仅调度这 7,424 个位置，选 C4 | 88 个完整四组簇，余 2 组独立处理。逻辑 K/V tile 展开 `(88+2)×99=8,910` 次。 | 每个完整簇覆盖 84 个新位置。 |
+| 本仓，若同批另一个带历史请求有 8,192 个新位置，且两者实际进入同一 CV 调用，选 C16 | 对原请求形成 22 个完整十六组簇，余 2 组独立处理，展开 `(22+2)×99=2,376` 次。原请求的历史 QK/PV tile 对数在两种分派下同为 `354×99=35,046`。 | 每个完整簇覆盖 336 个新位置。另一个请求改变 host 选核，不与原请求共享成员。 |
+| 官方 SGLang，上述任一批次中的原请求 | 按该请求的 25,344 个前缀索引条目恢复一份 BF16 K/V，HP 条目直接读取，INT2 条目才拆位。该份 K+V 有效载荷为 **24.75 MiB**。与 current 拼接后的 32,768 行 K+V 为 **32 MiB**。 | 这份展开结果供该请求本步全部 7,424 个 query 使用。稠密 kernel 实际读取 BF16 的次数取决于后端分块与缓存。[K/V 恢复和拼接][sg-extend] |
+
+C16 相对 C4 减少了这个例子里的重复解包，代价是维护更多成员状态。SGLang 进一步扩大了恢复结果的复用范围，同时付出整段 BF16 临时存储和拼接的代价。表中给出的是计算次数与张量载荷，设备延迟还取决于矩阵计算、同步和内存读写。对 TPOT，应比较第 5.1 节的 q4/q1、有效 split 和最终交付的 token 数。
 
 ## 6. 前缀命中如何改变工作量
 
@@ -126,7 +173,6 @@ SGLang 的 radix 按 token 序列查找可共享的 sink 和已提交压缩历�
 | **3．单步槽索引和页址计划** | 官方按块 count、前缀和、scatter，一次建立两路索引供多层使用。本仓已能在符合条件时复用 prepare，但读核仍需在 tile 中查 block table。可按物理连续段生成小型描述符，同步调用的 FULL 层只复用同一 block-table 组及代次的地址计划，各层仍使用自己的 K/V。 | 长 decode、小 batch 或多 FULL 层重复查址。统计重复加载的表项、计划构建时间和每层实际省掉的查表，再比较净设备步时。覆盖图回放、MTP 接受/拒绝、COW、释放后页号复用，避免读到旧页。[官方索引构建][sg-indices] · [本仓 prepare][local-impl] |
 | **4．多行量化与精确窗口写入** | 官方普通写核一次处理多行。当前 writer 已批读、合并历史 DMA，仍逐有效行分别调用 K、V 量化器，并为需要的窗口行重新读旋转 BF16。可先并行处理多行精确 clip/pack，或复用片上裁剪前 BF16 完成窗口写。若排序耗时高，D256 的 .96/.92 可分别精确选第 11/21 大值，替换完整归并。 | 冷 prefill、新增 token 多的步骤。逐字节比较 144 B、精确 K/V、标签、非法槽状态。覆盖并列值、常量、非有限值和页尾。分开计量 quant、历史 GM 写、窗口重读与写入。233 条采样层旧 opt4 已把每次历史 DMA 提到平均 7.68 行（上限 8），此处主要考察算术和窗口搬运。[本仓逐行量化与窗口重读][local-store] · [已有计数][old-runs] |
 | **5．小行数旋转与校验** | 官方 decode 使用按头、支持 stride 的小矩阵核处理 Q 和输出，按 GQA 关系取旋转矩阵。本仓已经复用旋转后的 K/V、使用预分配输出。Q 的结果校验、K 中心化和最终输出校验仍有独立步骤。可针对 q1/q4 合并旋转后的校验与目标写入，或融合 K 中心化和旋转并保留原 BF16 中间舍入。 | 小 batch 的启动与中间发布占比高时。对齐每头输出、status、图缓冲地址和校准 PT。旧 opt2 在已测层省下的显式复制为 0 B，该结果不能用来估算融合收益。[官方小行数旋转][sg-fastrot] · [本仓旋转与输出][local-math] |
-
 | **6．暖 prefill 的 current 因果 attention** | 官方把新 token 直接交给稠密 attention 后端。本仓零历史已有原生 FIA，带历史时 current 仍由 CV 的第三类任务计算，各 query 组分别处理可见的本块位置。可为这个 BF16 三角区域试用专门的分块 QK/PV 路径，直接产出与现有 merge 契约一致的 FP32 partial 和 LSE，历史和窗口继续使用现有读取器。当前原生 FIA 返回的 BF16 partial 会提前舍入，无法直接接入这个位置。[本仓精度边界][local-impl] · [三类任务的范围](../csrc/kernels/attention_official_tasks.cpp#L145) | 长 query、已有历史的 prefill。按压缩历史、精确窗口、current 三类分别数有效 tile，再比较 current 阶段设备时间、整个 FULL 层 event 和输出。验证因果边缘、分块边界、FP32 归并和最终一次逆旋转。若主要耗时落在历史，这一项的收益相应受限。 |
 
 **较大改动的取舍。** 官方“先写 BF16、每 8 行再量化”能推迟短请求的历史写入，但直接采用会改变本仓每个物理页可恢复的精确窗口。需要同时解决 MTP3 的部分接受、丢弃后的环位置、跨请求共享、COW 和页释放顺序，适合在写核已被证实为瓶颈后单独评估。官方完整前缀物化会消耗随历史长度增长的 BF16 临时空间。本仓曾记录过全历史恢复的高开销，宜优先改进 C4/C16 的有界复用。官方也允许将 V 旋转折叠到 dense 投影权重，但 27B 默认关闭，折叠会改变舍入位置，输出逆旋转仍须遵守该模型的门控位置。[官方迁出][sg-alloc] · [官方权重折叠][sg-absorb] · [本仓 C16 读核][c16-cube]
@@ -174,3 +220,29 @@ SGLang 的 radix 按 token 序列查找可共享的 sink 和已提交压缩历�
 [local-apc]: ../oscar_ascend/integration/prefix_checkpoint.py#L54
 [local-split]: ../oscar_ascend/runtime.py#L116
 [local-merge]: ../csrc/kernels/merge_lse_bf16.cpp#L48
+[sg-ragged]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_backend.py#L1551
+[sg-prefix-entry]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/quantized_kv_prefill.py#L223
+[sg-sdpa]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_backend.py#L1737
+[sg-decode-alloc]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/mem_cache/allocation.py#L752
+[sg-group-grid]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_ops/decode_attention.py#L2316
+[sg-head-tile]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/kernels/ops/attention/decode_attention.py#L114
+[sg-ext-write]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_backend.py#L2977
+[sg-empty]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/quantized_kv_prefill.py#L480
+[sg-stage2]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_ops/decode_attention.py#L2652
+[sg-foscar-rebuild]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/quantized_kv_prefill.py#L394
+[sg-lookup]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/managers/schedule_batch.py#L1723
+[sg-first-token]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/managers/scheduler_components/batch_result_processor.py#L258
+[sg-decode-write]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/mem_cache/unified_kv_pool.py#L1704
+[sg-decode-main]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_backend.py#L3723
+[sg-decode-entry]: https://github.com/FutureMLS-Lab/OSCAR/blob/218d3ff3036ea4cae54da66e388e2737c072503d/python/sglang/srt/layers/attention/triton_backend.py#L4079
+[local-map]: ../oscar_ascend/ops/cv_dispatch.py#L139
+[local-owners]: ../csrc/kernels/attention_cv_official_decode.cpp#L844
+[local-q-pipe]: ../csrc/kernels/attention_cv_official_decode.cpp#L707
+[local-c1]: ../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L361
+[current-suffix]: ../oscar_ascend/integration/current_only_dispatch.py#L26
+[current-plan]: ../oscar_ascend/integration/current_only_plan.py#L35
+[mixed-split]: ../oscar_ascend/integration/mixed_decode_split.py#L30
+[compact-mtp]: ../oscar_ascend/integration/compact_later_mtp.py#L136
+[local-tasks]: ../csrc/kernels/attention_official_tasks.cpp#L114
+[local-prepare]: ../oscar_ascend/integration/prepare_reuse.py#L47
+[local-stage]: ../oscar_ascend/integration/metadata.py#L116

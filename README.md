@@ -6,7 +6,7 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-[官方 SGLang OSCAR 与本仓的 attention 实现对照](docs/sglang_oscar_vs_ascend_v030.md)涵盖 INT2 位布局、量化与反量化、前缀命中、C4/C16 和 q4/q1，并按 BS=1、128K 的 prefill 与 decode 分别列出可移植优化。
+[官方 SGLang OSCAR 与本仓的 attention 实现对照](docs/sglang_oscar_vs_ascend_v030.md)涵盖 INT2 布局、编解码和 BS=1、128K 的优化分析。[零历史与前缀命中时的 prefill / decode 全流程](docs/sglang_oscar_vs_ascend_v030.md#prefill-decode-flow) · [C4、C16、C1、q4、q1 及其他成组操作逐项对照](docs/sglang_oscar_vs_ascend_v030.md#grouped-ops)
 
 当前候选以方案 C 之前的 `checkpoint-v0.30@a8b6485` 为基础，默认启用可移植表第 2、3、4 项。910B4 的 233 条 GSM8K 实测中，采样 FULL 层的 Q/K/V 已连续，写核跳过 3,536 条负槽记录，连续段合并减少了 86.98% 的压缩历史写 DMA 指令。[逐项实测与整轮耗时](docs/qwen27b_910b4_attention_32k.md#attention-port-233-results) · [开关和 AISBench 命令](docs/qwen27b_910b4_attention_32k.md#attention-port-run) · [DeepSeek 日志分析提示词](docs/qwen27b_910b4_attention_32k.md#attention-port-prompt)
 
