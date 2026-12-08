@@ -6,7 +6,7 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-当前候选以方案 C 之前的 `checkpoint-v0.30@a8b6485` 为基础，默认启用可移植表第 2、3、4 项。FULL 层可以直接读取符合条件的跨步输入，写核可以在量化前跳过负槽，并按段写入连续的 INT2 历史记录。[三项实现、开关和单轮 AISBench 命令](docs/qwen27b_910b4_attention_32k.md#attention-port-run) · [给本地 DeepSeek 的增量日志分析提示词](docs/qwen27b_910b4_attention_32k.md#attention-port-prompt)
+当前候选以方案 C 之前的 `checkpoint-v0.30@a8b6485` 为基础，默认启用可移植表第 2、3、4 项。910B4 的 233 条 GSM8K 实测中，采样 FULL 层的 Q/K/V 已连续，写核跳过 3,536 条负槽记录，连续段合并减少了 86.98% 的压缩历史写 DMA 指令。[逐项实测与整轮耗时](docs/qwen27b_910b4_attention_32k.md#attention-port-233-results) · [开关和 AISBench 命令](docs/qwen27b_910b4_attention_32k.md#attention-port-run) · [DeepSeek 日志分析提示词](docs/qwen27b_910b4_attention_32k.md#attention-port-prompt)
 
 在移植前的 233 条 GSM8K 请求上，910B4 的 PD 合部服务从 v0.23 升到 v0.30 后，原生整轮输出吞吐提高 33.54%，OSCAR 提高 11.26%。[从前缀命中到 FULL attention 的完整讲解](docs/qwen27b_910b4_attention_32k.md) · [批尾补齐、负 slot 与 K/V 量化](docs/qwen27b_910b4_attention_32k.md#current-suffix-slots)
 

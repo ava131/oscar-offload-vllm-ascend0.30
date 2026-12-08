@@ -253,11 +253,25 @@ python -m tools.attention_benchmark --run-dir <共享的本次服务日志目录
 
 三项计数只覆盖日志中标明的 **TP rank 0、目标模型的一个 FULL 层**。同一轮用 `run_id` 和 `benchmark_id` 配对。完整窗口中的 0 表示该层实际省下的对应工作量为零；`unavailable` 表示观测不完整。新旧负载可比时可以计算组合改动的实测整轮差值。单轮全开只提供这一组耗时，逐项 E2E 秒数记为 `unmeasured`。
 
-**12 月 8 日的 233 条 GSM8K 实测。** 用户提供的客户端日志摘要显示，旧 O30 用时 1499.4877 秒，新 O30 用时 1492.3685 秒，两轮均成功生成 119296 个 token。两次测量相差 7.1192 秒（0.475%）。新轮摘要的 `run_id` 以 `feb16c6d` 开头，所附服务日志的 ID 以 `95c7d51f` 开头。后者的命中率、Running、Waiting 和 MTP 接受率只能用于后者。新轮摘要记录了三个开关均已启用、`layer=null`、三项 `coverage=unavailable`。这组数据无法区分优化收益与轮间波动。
+**采样修复前的记录。** 12 月 8 日首份摘要（`feb16c6d…`）记录了 233 条请求和 1492.3685 秒耗时。该轮 `layer=null`，三项覆盖均为 `unavailable`，所附服务日志属于另一轮（`95c7d51f…`）。
 
 **计数缺失的原因和修复。** vLLM 0.30 默认关闭微批，此时 `use_ubatching=False`、`num_ubatches=0`。旧采样代码仅在 `num_ubatches == 1` 时给 TP0 绑定 FULL 层。按上游默认配置可以复现 `sample_layer_unavailable`。修复后的代码按 `use_ubatching` 判断。在客户端从其他目录运行 AISBench 时，同一个包装器会在首个请求前打印 `AISBENCH_OBSERVATION`，给出采样层、TP rank 和对应的 `serve_log` 路径。采样不可用时，该行显示具体原因，客户端继续测量整轮耗时。[上游微批定义](../references/vllm-v0.30.0/vllm/config/parallel.py#L596) · [采样层绑定](../oscar_ascend/runtime.py#L781)
 
-读修复后的结果时，先核对 `coverage`。覆盖完整时，第 2 项查看 `avoided_explicit_copy_bytes`。Qwen 的融合 MRoPE 分支直接生成连续 Q/K/V，该分支原本就无需复制。第 3 项查看 `avoided_kv_quant_calls`，只有本步实际裁掉行或写核收到负槽才会产生节省。第 4 项查看 `avoided_history_dma`，离散写入和跨页写入都会截断可合并段。三个计数分别表示字节、量化次数和搬运次数。已有同条件对照轮次时，例如比较 `2,3` 和 `2,3,4`，整轮时间差可用于估计第 4 项在前两项已开启时的增量收益。[上游 Q/K/V 分配](../references/vllm-ascend-v0.30.0/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py#L322)
+<a id="attention-port-233-results"></a>
+
+### 910B4 上的 233 条 GSM8K 请求用到了哪些优化？
+
+用户提供的 12 月 8 日日志摘要将客户端、服务和计数配对到同一轮，`run_id=9ca11d120154459996099926c54e84b3`，`benchmark_id=33166757-089d-434a-9434-9d58f2f42f09`。三项均开启，TP rank 0 的主模型 FULL 层 `language_model.model.layers.3.self_attn.attn` 三项覆盖均为 `complete`。下表采用该轮服务日志第 2136–2139 行及对应的 `attention-summary.json` 计数。
+
+| 优化 | 采样层实测 | 对本轮的解释 |
+|---|---|---|
+| 2．直接读取跨步投影 | 2,755 次投影中，Q、K、V 每次都已连续。三者的 `bypass` 和 `copied` 均为 0，省去的显式复制为 **0 B**。 | 旧路径本来就能直接用这些连续输入。这个布局与上游融合 MRoPE 算子的输出相符，计数只记录到达 OSCAR 时的布局。[上游 Q/K/V 分配](../references/vllm-ascend-v0.30.0/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py#L322) |
+| 3．提前跳过无效行 | 调用前额外裁掉 **0 行**。写核内跳过 **3,536 条负槽记录**，每条各省一次 K 和 V 量化，共 **7,072 次**。 | 本轮节省来自核内分支。结合至少 5,063,714 条成功写入的记录，负槽占写核访问记录的比例最多约 **0.070%**。[计数口径](../oscar_ascend/attention_observation.py#L90) |
+| 4．按段写压缩历史 | 5,063,714 条有效记录用了 659,075 次历史写 DMA。与本轮相同记录逐条写入相比，少发 **4,404,639 次（86.98%）**。 | 每次 DMA 平均写 **7.68 条**，当前每个 tile 最多合并 8 条。两种写法都写入 729,174,816 B 有效历史数据（每条 144 B）。精确窗口、标签写入另计。[写核的合并条件和计数](../csrc/kernels/store_aligned_int2_runs.cpp#L75) |
+
+**整轮耗时。** 新旧 O30 均使用 CANN 9.2.1、torch_npu 2.10.0.post7 和 TP4，均成功完成 233 条请求，输入 8,530,103 个 token，输出 119,296 个 token。AISBench 用时从 **1499.4877 秒**降至 **1482.9611 秒**，单轮差 **16.53 秒（1.102%）**。整轮输出吞吐从 **79.5578** 升至 **80.4445 token/s**。来源为用户摘录的旧、新客户端日志第 39、54 行及新轮摘要。
+
+每 8 条记录合成一次 DMA，历史写指令数最多可减少 87.5%。第 4 项在采样层已接近这个上限。写核仍要逐条量化、打包有效记录，后续 attention 仍要读取历史、解包、反量化并计算。日志没有给出历史写 DMA 在端到端关键路径上的耗时占比。滚动前缀命中率的时间均值从 43.24% 变为 42.06%，平均 Running 从 26.35 变为 25.49。累计 local 统计在旧轮覆盖 223 条请求，在新轮覆盖全部 233 条。新旧实现各一次的耗时无法分离这些差异、轮间波动和各项优化的贡献。若已有相同负载的 `2,3` 和 `2,3,4` 数据，可用这两组的耗时差估计第 4 项在前两项开启时的增量。
 
 <a id="attention-port-prompt"></a>
 
@@ -270,7 +284,7 @@ python -m tools.attention_benchmark --run-dir <共享的本次服务日志目录
 2. 用 Common Metric 的 Benchmark Duration 统一换算秒。表列旧/新耗时、旧减新节省秒数、耗时降幅、旧/新加速比和整轮输出 token/s，并用生成 token 总数除以总秒数复算吞吐。历史 OSCAR v0.30 的 233 条结果约为 1499.49 s、119296 个输出 token；只有在旧文件中核对后才用作基线。PD 合部的 TTFT、TPOT 只作背景。
 3. 各用一行解释 attention_opt=2/3/4。第 2 项列 Q/K/V 的 contiguous、bypass、copied 和省去的显式复制字节。第 3 项列调用前裁掉的 token 行、核内跳过的负槽记录和省掉的 K/V 量化次数。第 4 项列历史记录数、实际 DMA 数、两者之差及减少比例。注明层名与 rank，区分 enabled、实测 0、coverage=unavailable。旧日志缺计数时保留空值。不要把次数或字节换算成秒，不要乘以层数或 TP 数。
 4. 对比两轮可取得的前缀复用统计。累计本地命中/查询 token 与每 10 s 的滚动命中率分开列，注明时间或请求覆盖率。必要时附 Running、Waiting 与 MTP 接受率，用于识别负载差异。
-5. 最后写三句话：整轮实际变化多少，哪项在采样层确实减少了什么工作，哪些因素仍无法归因。单轮全开时逐项节省秒数写“未测”。输出限两张表和三句结论。
+5. 最后三句话分别说明整轮耗时差、采样层各项减少的工作量，以及尚无法归因的因素。各一次的旧版与新版全开对照写“单轮耗时差”，逐项节省秒数写“未测”。输出限两张表和三句结论。
 ```
 
 <a id="oscar-paged-read-example"></a>
