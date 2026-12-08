@@ -220,14 +220,43 @@ vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应
 
 | 原生做法 | OSCAR 现状 | OSCAR 的不足 | 建议改法 | 适用场景与验证指标 |
 |---|---|---|---|---|
-| **第 3 项：按页号和步长读取历史** | C4、C16 和短 query 读核按子段读取 INT2 历史。每个子段调用 `Physical()` 取得并校验页表项，再计算页内偏移。[C4](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L677) · [C16](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L695) · [短 query](../csrc/kernels/attention_cv_official_decode.cpp#L286) | 同一个读任务内，多个子段可能落在同一个 128-token 逻辑块。每次调用仍会读取同一个 4 B 表项，并等待它返回后才搬运压缩数据。 | 在当前请求的读任务内保留上一次校验通过的逻辑块号和物理地址。块号相同时只算行偏移，换块时重新查表，任务结束即丢弃。 | 后缀 prefill 和生成步反复访问长历史时，对比每个历史 tile 的查表次数、等待时间和整步耗时。 |
+| **按页号和步长读取历史**（上游第 3 项）。原生把 BF16 缓存视图、页表、块长和实际长度交给分页 FIA。[读页算例](#oscar-paged-read-example) | OSCAR 的 C4、C16 和短 query 核按子段读 INT2 记录。`Physical()` 先取出表项，换算物理页与页内行，再按步长搬运一段记录。 | 同一任务中落在同一逻辑块的两个子段，可能各读取一次相同的 4 B 表项，并各等待一次。 | 在当前执行单元内复用同一请求、同一逻辑列已校验的地址。换列时查新表项。 | 按读核和历史长度统计重复查表、等待及整步耗时。 |
 | **第 3 项：直接消费跨步视图** | `workspace.projection()` 将 Q/K/V 视为三维张量。视图连续时直接返回，否则先复制到预分配的连续工作区，再进行中心化或旋转。[投影输入](../oscar_ascend/runtime.py#L255) · [旋转](../oscar_ascend/integration/official_math.py#L36) | 对下游算子本可直接读取的非连续视图，这次复制增加一次设备读写。连续输入已跳过复制。 | 对已验证可直接读取且无重叠的步长，让中心化或旋转算子接收原视图，结果仍写入现有连续 BF16 缓冲。其他步长沿用现有路径。 | 对实际触发复制的 prefill 或 decode，核对显式复制是否消失、后端是否新增格式转换，以及整步耗时。 |
 | **第 1 项：只处理有效写入行**（两版原生均已裁切，#11713 更换写算子） | 零历史尾段在调用写核前已裁到有效行。通用路径按 K/V 张量的行数调用写核，可能把批尾补齐行一起传入。[尾段裁切](../oscar_ascend/integration/current_only_dispatch.py#L66) · [通用路径](../oscar_ascend/integration/impl.py#L196) | 写核在量化后才检查 slot。对传入的补齐行，它也读取 K、V，分别转为 FP32、排序限幅、量化和打包，随后因 slot 为 −1 跳过写回。这些行内操作消耗带宽和算力。[写核执行顺序](../csrc/kernels/store_aligned_int2.cpp#L137) | 调用方能按有效行数切片时，先裁掉批尾补齐行。图回放需要固定形状时，可在核内提前检查 slot，让补齐行跳过量化和打包，保留现有状态语义和有效行检查。 | 按写核实际收到的补齐行数分组，对比写核耗时和整步耗时，并检查无补齐时提前读 slot 的成本。 |
-| **第 1 项：按目标槽位组织写入** | 写核计算各行的物理目标地址。K 和 V 量化均成功后，按“一个 token、一个 KV 头”写一条 144 B 历史记录，每次搬运后等待完成。窗口和标签另行更新。[记录与窗口写回](../csrc/kernels/store_aligned_int2.cpp#L156) | 即使同页内多条记录的目标地址连续，仍要逐条发起并等待搬运。片上暂存的行距为 160 B，直接把整段原样复制会把填充字节写入历史区。 | 在同一写任务内合并同页、目标连续且量化成功的记录，用支持行距的搬运或紧密打包排除填充。遇到断点就结束该段。保留窗口和标签的覆盖顺序。 | 长后缀或冷请求中，先统计连续写入段长度，再对比每个有效行的搬运次数、写核耗时和整步耗时。离散 q1 槽位可合并的机会较少。 |
+| **按目标槽位组织写入**（上游第 1 项）。原生对每层本步的有效 K、V 和槽号调用一次 BF16 scatter。[写入算例](#oscar-slot-write-example) | OSCAR 也按批调用写核。核内把每个 token、每个 KV 头的 K/V 编成一条 144 B 记录，逐条写回，另行更新精确窗口和标签。 | 同页相邻记录仍逐条搬运和等待。片上行距为 160 B，目标行距为 144 B。 | 在同一写任务内按目标地址合并连续的有效记录，搬运时排除片上行间的 16 B 填充。 | 比较长后缀和离散 q1 槽位的连续段长度、历史记录搬运次数、写核及整步耗时。 |
 
 **“可省去的 FULL 计算步骤”具体指什么？** 在 FULL 层的现有实现中，可以尝试消除重复的页表读取、下游算子能够直接读取时的张量复制，以及补齐行的 K/V 编码。连续槽位合并写入还可以减少搬运次数。对真实新 query，QK 点积、softmax 和对 V 的加权求和都要执行。采用 INT2 布局时，参与计算的历史分量也要解包、反量化。多个 query 共享一次 tile 重建才能减少重复的解包。上游第 2 项的页描述符和第 4 项的图参数更新解决的是内存定位和回放传参。[簇内重建](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L548) · [缓存分配](../oscar_ascend/integration/cache_release.py#L43) · [图参数更新入口](../oscar_ascend/integration/impl.py#L55)
 
 验证上述候选时，先固定输入、命中页、批形状和物理槽位，对比压缩记录、精确窗口、标签、错误状态和 attention 输出。再分别看带历史 prefill、q4 和 q1 的设备步时。最后用相同请求集的 PD 合部整轮输出吞吐判断净收益。普通服务日志能报告负载和吞吐，区分查页、复制和写核所占的时间需要设备 trace。
+
+<a id="oscar-paged-read-example"></a>
+
+### 第一行的读页优化如何减少重复寻址？
+
+**原生怎样读。** 一个 32K 请求命中前缀后，新 query 仍要访问前缀里的 K/V。原生为每个请求保留一行页表，每列对应 128 个 token。在本例配置下，每个 512-token 分配页拆成 4 个内核块。runner 为符合条件的合并缓冲建立交错视图，内存顺序为 `K块0、V块0、K块1、V块1…`。在 D256、每个 rank 一个 KV 头时，一个 K 块占 `128 × 256 × 2 B = 64 KiB`，从一个 K 块到下一个 K 块的步长为 128 KiB。带历史的分页 FIA 接收这些视图、页表和实际长度，直接按块寻址，调用方无需将历史页重新拼成连续张量。冷首块直接使用本步 K/V。[物理页展开](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/block_table.py#L305) · [交错视图及步长](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L5891) · [FIA 按阶段取参](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L831) · [分页调用](../references/vllm-ascend-v0.30.0/vllm_ascend/device/device_op.py#L209)
+
+**OSCAR 怎样读。** 假设两套服务各自将这条请求的第一个物理页分配为 7，取请求内从 0 开始的历史位置 130。两侧都查页表第 `130 // 128 = 1` 列，块内行都是 2。区别在于怎样用表项取数。
+
+| 实现 | 页表第 1 列存什么 | 怎样定位第 130 行 |
+|---|---|---|
+| 原生 BF16 | `7 × 4 + 1 = 29` | 按 K 视图的块步长到内核块 29，再按行步长到第 2 行。V 用自己的视图做相同寻址。 |
+| OSCAR INT2 | 一个 2,304-token 物理页展开为 18 个内核块，表项为 `7 × 18 + 1 = 127` | `Physical()` 从设备内存读取并校验表项，算出物理页 `127 // 18 = 7`、页内行 `(127 % 18) × 128 + 2 = 130`。在当前单 KV 头配置下，记录地址为该页压缩历史区起点加 `130 × 144 B`。 |
+
+**重复发生在哪里。** 以长历史的 C16 任务为例，前 64 个位置属于精确窗口。压缩历史从位置 64 开始时，一个向量执行单元先搬第 64–79 行，再搬第 96–111 行。每段已能一次搬多行，同一份压缩记录也供 K、V 分别解包。两段的起点却都落在页表第 0 列，现有循环两次调用 `Physical()`，各发起一次 4 B 表项搬运，再等待标量取得块号。[历史任务起点](../csrc/kernels/attention_official_tasks.cpp#L150) · [C16 取页与分段搬运](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L694) · [同一份记录分别解包 K/V](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L548) · [C4 对应路径](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L677)
+
+**可移植的部分。** 原生视图提供了“块号定位、块内按步长取行”的做法。OSCAR 可以在当前任务的同一执行单元保存最近一次校验通过的页表列和地址基址。示例中第二段只需加上新的行偏移，可省一次表项读取与等待，两段 INT2 数据仍各自搬运和解包。跨到位置 128 就要查第 1 列，换请求或任务也要重新查表。短 query 核的分段方式不同，连续两段若落在不同列便没有这项收益。原生发布源码能确认 FIA 的入参和视图步长，FIA 设备核内部的查表次数需单独测量。[短 query 的分段与查表](../csrc/kernels/attention_cv_official_decode.cpp#L298)
+
+<a id="oscar-slot-write-example"></a>
+
+### 第四行的写入优化如何利用连续槽位？
+
+**原生怎样写。** 在本配置下，runner 按请求取一段页表，用各 token 的位置从中选出内核块号，预先算出 `slot = 内核块号 × 块长 + 块内行`。普通 decoder 在 attention 前裁出本步有效的 K、V、slot 数组。v0.23 调用 `_npu_reshape_and_cache`，v0.30 的 910B4 默认路径将这三个输入整理为连续张量，对本层调用一次 `npu_scatter_pa_kv_cache(cache_mode="Norm")`。数组第 i 项指定第 i 行的目的槽，目标为已有的 K、V 缓存，每个 D256 BF16 向量各占 512 B。上游测试用槽号 `[0, -1, 3]` 核对第 0、3 槽按输入更新，中间行跳过。一次 scatter 能提交多个连续或离散槽位。调用接口和测试给出的是写入语义，底层 DMA 怎样分组需设备证据。[生成槽号](../references/vllm-ascend-v0.30.0/vllm_ascend/ops/triton/compute_slot_mapping.py#L84) · [裁切并提交本层输入](../references/vllm-ascend-v0.30.0/vllm_ascend/attention/attention_v1.py#L1188) · [默认 Norm scatter](../references/vllm-ascend-v0.30.0/vllm_ascend/device/device_op.py#L165) · [槽号测试](../references/vllm-ascend-v0.30.0/tests/e2e/nightly/single_node/ops/singlecard_ops/test_pa_kv_cache_ops.py#L24)
+
+**OSCAR 怎样写。** OSCAR 先读完旧精确窗口并完成 attention，再把本层 K/V 和槽号交给一次自定义写核调用。核内每组最多处理 8 条记录，每条对应一个 token 的一个 KV 头。它分别量化并打包 K 和 V，检查槽号、位置和两次量化的状态。通过检查后，每条记录把 128 B 压缩码和 16 B 量化参数一起写到物理页，对这 144 B 发起一次 `DataCopyPad`，等待完成，再处理后续写入。命中 sink 或需要保留的 recent 位置还会另写 BF16 窗口和位置标签。[先读后写](../oscar_ascend/integration/impl.py#L347) · [分组与量化](../csrc/kernels/store_aligned_int2.cpp#L133) · [逐条搬运、窗口和标签](../csrc/kernels/store_aligned_int2.cpp#L153)
+
+**四条新记录的例子。** 在每 rank 一个 KV 头的配置下，假设同一写核工作组有四条有效记录，槽号按输入顺序为 `[2314, 2315, 2316, 6932]`。按 OSCAR 每页 2,304 个槽计算，前三条落在物理页 1 的第 10、11、12 行，最后一条落在页 3 的第 20 行。现有写核发起四次历史记录搬运。前三条在目标页上连续，共 432 B，但在片上暂存区的起点为 0、160、320 B，目标区内的相对起点为 0、144、288 B。若直接从片上起点复制 432 B，就会把行间填充写入下一条记录。
+
+**可移植的部分。** OSCAR 已经整批接收槽号，可以进一步在核内按**目标字节地址**识别连续段。对上例，先在片上排紧前三条记录，或使用已验证能表达源、目标行距的搬运方式，再按一个 432 B 段和一个 144 B 段写回。这样有机会将四次历史搬运及相应等待减为两组。遇到负槽、错误行、重复槽、地址跳跃或跨页时结束当前段，保留每行状态及窗口和标签的覆盖顺序。长后缀连续写同一页时有合并机会，多请求 q1 若各自只写一个离散槽，仍须分别搬运。应分别核对历史字节、窗口和标签，再比较同批形状下的写核及整步耗时。[目的地址与片上行距](../csrc/kernels/store_aligned_int2.cpp#L163) · [窗口覆盖条件](../csrc/kernels/store_aligned_int2.cpp#L170)
 
 ## 为什么这组请求上原生的吞吐提升比例更大？
 
