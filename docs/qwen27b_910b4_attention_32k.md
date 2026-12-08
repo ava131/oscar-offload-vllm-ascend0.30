@@ -143,13 +143,37 @@ vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应
 |---|---|---|---|---|
 | **第 3 项：按页号和步长读取历史** | C4、C16 和短 query 读核按子段读取 INT2 历史。每个子段调用 `Physical()` 取得并校验页表项，再计算页内偏移。[C4](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L677) · [C16](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L695) · [短 query](../csrc/kernels/attention_cv_official_decode.cpp#L286) | 同一个读任务内，多个子段可能落在同一个 128-token 逻辑块。每次调用仍会读取同一个 4 B 表项，并等待它返回后才搬运压缩数据。 | 在当前请求的读任务内保留上一次校验通过的逻辑块号和物理地址。块号相同时只算行偏移，换块时重新查表，任务结束即丢弃。 | 后缀 prefill 和生成步反复访问长历史时，对比每个历史 tile 的查表次数、等待时间和整步耗时。 |
 | **第 3 项：直接消费跨步视图** | `workspace.projection()` 将 Q/K/V 视为三维张量。视图连续时直接返回，否则先复制到预分配的连续工作区，再进行中心化或旋转。[投影输入](../oscar_ascend/runtime.py#L255) · [旋转](../oscar_ascend/integration/official_math.py#L36) | 对下游算子本可直接读取的非连续视图，这次复制增加一次设备读写。连续输入已跳过复制。 | 对已验证可直接读取且无重叠的步长，让中心化或旋转算子接收原视图，结果仍写入现有连续 BF16 缓冲。其他步长沿用现有路径。 | 对实际触发复制的 prefill 或 decode，核对显式复制是否消失、后端是否新增格式转换，以及整步耗时。 |
-| **第 1 项：只处理有效写入行**（两版原生均已裁切，#11713 更换写算子） | 零历史尾段先裁到有效行。通用写核对每行 K、V 分别排序限幅、量化和打包，随后才读取 slot，遇到负 slot 就跳过写回。[尾段裁切](../oscar_ascend/integration/current_only_dispatch.py#L66) · [通用写核](../csrc/kernels/store_aligned_int2.cpp#L137) | 当通用写核收到 padding 行时，两次量化的结果都会被丢弃。已裁掉的行和没有 padding 的批次没有这项开销。 | 在设备端先识别已标记的 padding 行，按现有约定记录状态并跳过量化。保留有效行的槽位、位置和数值检查，以及捕获图的形状和地址。 | 按混批或 q4 验证步的 padding 占比分组，比较写核及整步耗时，同时检查 padding 很少时提前读 slot 的成本。 |
+| **第 1 项：只处理有效写入行**（两版原生均已裁切，#11713 更换写算子） | 零历史 FIA 和写核只接收批尾零历史请求的真实 token 行（见[切片示例](#current-suffix-slots)）。通用写核对每行 K、V 分别排序限幅、量化和打包，随后才读取 slot，遇到负 slot 就跳过写回。[尾段裁切](../oscar_ascend/integration/current_only_dispatch.py#L66) · [通用写核](../csrc/kernels/store_aligned_int2.cpp#L137) | 当通用写核收到 padding 行时，两次量化的结果都会被丢弃。已裁掉的行和没有 padding 的批次没有这项开销。 | 在设备端先识别已标记的 padding 行，按现有约定记录状态并跳过量化。保留有效行的槽位、位置和数值检查，以及捕获图的形状和地址。 | 按混批或 q4 验证步的 padding 占比分组，比较写核及整步耗时，同时检查 padding 很少时提前读 slot 的成本。 |
 | **第 1 项：按目标槽位组织写入** | 写核计算各行的物理目标地址。K 和 V 量化均成功后，按“一个 token、一个 KV 头”写一条 144 B 历史记录，每次搬运后等待完成。窗口和标签另行更新。[记录与窗口写回](../csrc/kernels/store_aligned_int2.cpp#L156) | 即使同页内多条记录的目标地址连续，仍要逐条发起并等待搬运。片上暂存的行距为 160 B，直接把整段原样复制会把填充字节写入历史区。 | 在同一写任务内合并同页、目标连续且量化成功的记录，用支持行距的搬运或紧密打包排除填充。遇到断点就结束该段。保留窗口和标签的覆盖顺序。 | 长后缀或冷请求中，先统计连续写入段长度，再对比每个有效行的搬运次数、写核耗时和整步耗时。离散 q1 槽位可合并的机会较少。 |
 
 **第 2 项决定缓存放在哪里，第 4 项决定回放时怎样取得本步参数。** OSCAR 在启动时已按第 2 项的描述符为各层建立缓存视图。第 4 项让原生 FIA 在图回放时取得最新的序列长度和页表。OSCAR 的 q4 验证核直接从固定的设备地址读取这些值，q1 草稿按 eager 执行。对每个新 query，两侧仍需计算 Q 与可见 K 的分数，做 softmax，再按权重汇总 V。采用这两项改动都不会减少这些运算。[缓存分配](../oscar_ascend/integration/cache_release.py#L43) · [OSCAR 图参数更新入口](../oscar_ascend/integration/impl.py#L55)
 
 验证上述候选时，先固定输入、命中页、批形状和物理槽位，对比压缩记录、精确窗口、标签、错误状态和 attention 输出。再分别看带历史 prefill、q4 和 q1 的设备步时。最后用相同请求集的 PD 合部整轮输出吞吐判断净收益。普通服务日志能报告负载和吞吐，区分查页、复制和写核所占的时间需要设备 trace。
 
+
+<a id="current-suffix-slots"></a>
+
+#### 为什么零历史尾段要裁切？什么时候会出现负 slot？
+
+这里的“尾段”指**批次末尾连续排列的请求**。对其中每个请求，本步开始前的历史 KV 长度都是 0。比如一个新请求的首个 prefill 块可以满足条件。32K 请求若已复用 26,214 个历史 token，剩下的 6,554 行也要读这段历史，会走带历史的 attention 路径。[尾段判定](../oscar_ascend/integration/current_only_plan.py#L21)
+
+回归测试用 16 行输入缓冲举例，其中 14 行属于本步的真实 token。下表的行号从 0 开始，右端不含在切片内。[测试输入及预期输出](../tests/test_current_only_dispatch.py#L19)
+
+| 本批行号 | 行的来源 | 执行方式 |
+|---|---|---|
+| `[0:4]` | 请求 A 续算 4 行，此前已有 96 行 KV | A 走带历史的 OSCAR 路径。 |
+| `[4:14]` | 请求 B 首次计算 10 行，此前没有 KV | 从 Q、K、V 和 slot 中取这 10 行。FIA 计算 B 的注意力，随后 OSCAR 按这 10 个 slot 写回。 |
+| `[14:16]` | 为批形状补齐的 2 行，slot 均为 `-1` | 检查补齐标记，将对应输出置零。 |
+
+这里 `cut=4` 是 B 的起始行，`actual=14` 是全批真实行数。零历史 FIA 根据本段各请求的累计长度划分 Q/K/V，本例中累计长度的末值是 10。这个调用不接收 slot 参数。若传 `[4:16]`，长度检查会发现输入有 12 行，与声明的 10 行不符。`[4:14]` 同时排除了已交给另一条路径的 A 和末尾 padding，保留了两个请求的全部有效行。若全批都是零历史请求且没有 padding，这个切片就是整个批次。[分段与裁切](../oscar_ascend/integration/current_only_dispatch.py#L36) · [FIA 长度检查](../oscar_ascend/integration/current_attention.py#L148)
+
+`slot_mapping[i]` 是第 i 行新 K/V 的物理写入槽号。**0 是合法槽号，约定值 −1 表示本行没有可写槽位。** 常见来源有三类。
+
+- **批尾补齐。** runner 对齐批形状时，把真实 token 之后的槽号填成 −1。上例只有最后两行属于这种情况。[原生补齐逻辑](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L3586)
+- **后续 MTP 草稿。** 例如长 prompt 还在处理中间的 prefill 块，本步不应为它采样。OSCAR 根据原生的 `discard_request_mask`，只把该请求对应的后续草稿行标为 −1，本步正常 prefill 行照常写入。原生也会屏蔽草稿位置达到模型长度上限的行。[不采样请求的判定](../references/vllm-ascend-v0.30.0/vllm_ascend/worker/model_runner_v1.py#L1481) · [OSCAR 草稿行标记](../oscar_ascend/integration/draft_discard.py#L160) · [草稿位置上限](../references/vllm-ascend-v0.30.0/vllm_ascend/spec_decode/llm_base_proposer.py#L2136)
+- **图捕获的合成输入。** OSCAR 在建立捕获元数据时把模拟行设为 −1，避免写入真实 KV。上面的零历史裁切用于真实执行。[捕获用 slot](../oscar_ascend/integration/backend.py#L116)
+
+前缀缓存命中会让引擎跳过已缓存的 token，只为本步的新行准备写槽。上例若 B 的 10 个有效槽号中出现负值，或最后两个补齐槽中出现非负值，OSCAR 会在进入 FIA 前报错。通用写核对负 slot 跳过写回的行为已列在上表。[有效区与补齐区校验](../oscar_ascend/integration/current_only_dispatch.py#L86)
 
 <a id="gsm8k-233-codec"></a>
 
