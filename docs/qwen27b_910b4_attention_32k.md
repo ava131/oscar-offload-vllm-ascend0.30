@@ -143,7 +143,7 @@ vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应
 |---|---|---|---|---|
 | **第 3 项：按页号和步长读取历史** | C4、C16 和短 query 读核按子段读取 INT2 历史。每个子段调用 `Physical()` 取得并校验页表项，再计算页内偏移。[C4](../csrc/kernels/attention_cv_official_resident_cluster4.cpp#L677) · [C16](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L695) · [短 query](../csrc/kernels/attention_cv_official_decode.cpp#L286) | 同一个读任务内，多个子段可能落在同一个 128-token 逻辑块。每次调用仍会读取同一个 4 B 表项，并等待它返回后才搬运压缩数据。 | 在当前请求的读任务内保留上一次校验通过的逻辑块号和物理地址。块号相同时只算行偏移，换块时重新查表，任务结束即丢弃。 | 后缀 prefill 和生成步反复访问长历史时，对比每个历史 tile 的查表次数、等待时间和整步耗时。 |
 | **第 3 项：直接消费跨步视图** | `workspace.projection()` 将 Q/K/V 视为三维张量。视图连续时直接返回，否则先复制到预分配的连续工作区，再进行中心化或旋转。[投影输入](../oscar_ascend/runtime.py#L255) · [旋转](../oscar_ascend/integration/official_math.py#L36) | 对下游算子本可直接读取的非连续视图，这次复制增加一次设备读写。连续输入已跳过复制。 | 对已验证可直接读取且无重叠的步长，让中心化或旋转算子接收原视图，结果仍写入现有连续 BF16 缓冲。其他步长沿用现有路径。 | 对实际触发复制的 prefill 或 decode，核对显式复制是否消失、后端是否新增格式转换，以及整步耗时。 |
-| **第 1 项：只处理有效写入行**（两版原生均已裁切，#11713 更换写算子） | 零历史 FIA 和写核只接收批尾零历史请求的真实 token 行（见[切片示例](#current-suffix-slots)）。通用写核对每行 K、V 分别排序限幅、量化和打包，随后才读取 slot，遇到负 slot 就跳过写回。[尾段裁切](../oscar_ascend/integration/current_only_dispatch.py#L66) · [通用写核](../csrc/kernels/store_aligned_int2.cpp#L137) | 当通用写核收到 padding 行时，两次量化的结果都会被丢弃。已裁掉的行和没有 padding 的批次没有这项开销。 | 在设备端先识别已标记的 padding 行，按现有约定记录状态并跳过量化。保留有效行的槽位、位置和数值检查，以及捕获图的形状和地址。 | 按混批或 q4 验证步的 padding 占比分组，比较写核及整步耗时，同时检查 padding 很少时提前读 slot 的成本。 |
+| **第 1 项：只处理有效写入行**（两版原生均已裁切，#11713 更换写算子） | 零历史尾段在调用写核前已裁到有效行。通用路径按 K/V 张量的行数调用写核，可能把批尾补齐行一起传入。[尾段裁切](../oscar_ascend/integration/current_only_dispatch.py#L66) · [通用路径](../oscar_ascend/integration/impl.py#L196) | 写核在量化后才检查 slot。对传入的补齐行，它也读取 K、V，分别转为 FP32、排序限幅、量化和打包，随后因 slot 为 −1 跳过写回。这些行内操作消耗带宽和算力。[写核执行顺序](../csrc/kernels/store_aligned_int2.cpp#L137) | 能确定有效尾界时，在调用写核前裁掉批尾。图回放需要固定形状时，可在核内提前检查 slot，让补齐行跳过量化和打包，保留现有状态语义和有效行检查。 | 按写核实际收到的补齐行数分组，对比写核耗时和整步耗时，并检查无补齐时提前读 slot 的成本。 |
 | **第 1 项：按目标槽位组织写入** | 写核计算各行的物理目标地址。K 和 V 量化均成功后，按“一个 token、一个 KV 头”写一条 144 B 历史记录，每次搬运后等待完成。窗口和标签另行更新。[记录与窗口写回](../csrc/kernels/store_aligned_int2.cpp#L156) | 即使同页内多条记录的目标地址连续，仍要逐条发起并等待搬运。片上暂存的行距为 160 B，直接把整段原样复制会把填充字节写入历史区。 | 在同一写任务内合并同页、目标连续且量化成功的记录，用支持行距的搬运或紧密打包排除填充。遇到断点就结束该段。保留窗口和标签的覆盖顺序。 | 长后缀或冷请求中，先统计连续写入段长度，再对比每个有效行的搬运次数、写核耗时和整步耗时。离散 q1 槽位可合并的机会较少。 |
 
 **第 2 项决定缓存放在哪里，第 4 项决定回放时怎样取得本步参数。** OSCAR 在启动时已按第 2 项的描述符为各层建立缓存视图。第 4 项让原生 FIA 在图回放时取得最新的序列长度和页表。OSCAR 的 q4 验证核直接从固定的设备地址读取这些值，q1 草稿按 eager 执行。对每个新 query，两侧仍需计算 Q 与可见 K 的分数，做 softmax，再按权重汇总 V。采用这两项改动都不会减少这些运算。[缓存分配](../oscar_ascend/integration/cache_release.py#L43) · [OSCAR 图参数更新入口](../oscar_ascend/integration/impl.py#L55)
@@ -177,14 +177,16 @@ vLLM v0.23.0、v0.30.0 的提交为 `0fc695fc`、`ced6857a`，vLLM-Ascend 对应
 
 #### 什么情况下 padding 行会进入 OSCAR 写核？
 
-主模型回放固定大小的 decode 图时，若本步有效 token 行数小于图的行数，且 OSCAR 通用路径把整块 K/V 传给写核，批尾补齐行就会进入写核。例如，5 个请求各验证 4 个 token，共 20 行。当前配置在 16 行和 24 行之间没有其他图规格。这个验证步若回放 24 行图，runner 会把最后 4 行的 slot 填为 −1。通用写核收到 24 行，对每行的 K 和 V 分别做 INT2 量化和打包，随后检查 slot 并跳过最后 4 行的写回。若有 6 个请求各验证 4 个 token，同一张图恰好用满 24 行，写核处理的都是有效行。[图规格配置](../configs/target.json#L23) · [图大小选择](../references/vllm-v0.30.0/vllm/v1/cudagraph_dispatcher.py#L81) · [通用路径传入的行数](../oscar_ascend/integration/impl.py#L196) · [量化、打包和写回顺序](../csrc/kernels/store_aligned_int2.cpp#L137)
+主模型回放固定大小的 decode 图时，通用路径会把整块 K/V 传给写核。例如，5 个请求各验证 4 个 token，实际共 20 行。这个验证步若选中 24 行图，runner 就把批尾 4 行的 slot 填为 −1。这 4 行随有效行进入同一次写核调用。若有 6 个请求各验证 4 个 token，同一张图恰好用满 24 行。[图规格配置](../configs/target.json#L23) · [图大小选择](../references/vllm-v0.30.0/vllm/v1/cudagraph_dispatcher.py#L81) · [通用路径传入的行数](../oscar_ascend/integration/impl.py#L196)
+
+在 20 行补到 24 行的例子中，每个 KV 头多处理了 4 行 K 和 4 行 V。写核读取这些值，分别转换、限幅、量化和打包，到写回时才检查 slot。末尾 4 行没有缓存槽位，生成的压缩记录全部丢弃。额外开销发生在这次调用内部。提前检查 slot 即使仍让写核接收 24 行，也可以省去补齐行的量化和打包。[量化与打包](../csrc/kernels/store_aligned_int2.cpp#L32) · [slot 检查与写回](../csrc/kernels/store_aligned_int2.cpp#L153)
 
 <a id="gsm8k-233-codec"></a>
 
 ### 哪些 attention 成本最值得查？
 
 1. **统计每次重建服务的 query 数。** C4/C16 在同请求、同 KV 头、同历史范围且查询组齐全时共享一个 256 位置的历史 tile。两个请求即便引用同一页，也会各自重建。应分别统计共享 tile 和独立 tile，以分辨相同命中率下的解包次数。[C16 成簇条件](../csrc/kernels/attention_cv_official_pipeline_cluster16.cpp#L472) · [q4/q1 流水](../csrc/kernels/attention_cv_official_decode.cpp#L753)
-2. **比较写核收到的行数和真正写入的行数。** OSCAR 的通用写核先量化，再跳过负 slot。若输入含 padding，会多做量化。零历史尾段已裁到实际 token 数，可与混批通用路径分开核对。[量化与 slot 检查顺序](../csrc/kernels/store_aligned_int2.cpp#L137) · [零历史尾段](../oscar_ascend/integration/current_only_dispatch.py#L69)
+2. **统计写核实际处理的批尾补齐行。** 每次调用都记录写核收到的总行数及其中的批尾补齐行数。另计有效请求范围内被 MTP 显式屏蔽的草稿行。按补齐行数对比设备耗时，判断这些操作对整步耗时的影响。[写核](../csrc/kernels/store_aligned_int2.cpp#L137) · [MTP 草稿行标记](../oscar_ascend/integration/draft_discard.py#L160)
 3. **区分三路合并和零历史分支。** 通用路径把历史、窗口和本步 K/V 的 partial、LSE 用 FP32 合并，再舍入、逆旋转。符合条件的批尾零历史后缀可直接用当前 K/V 调用 FIA。比较设备耗时时应保留这两类步各自的次数。[任务范围](../csrc/kernels/attention_official_tasks.cpp#L145) · [合并与写回](../oscar_ascend/integration/impl.py#L324) · [混批分派](../oscar_ascend/integration/mixed_decode_split.py#L31)
 
 <a id="gsm8k-233-source-audit"></a>
