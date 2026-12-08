@@ -314,13 +314,27 @@ void store_aligned_int2_launch(void* stream,void* key,void* value,
 #endif
 '''
 
+def aligned_writer_quantizer():
+    # The optimized writer shares the exact generated clip/quant/pack sequence.
+    source = writer()
+    begin = source.index("class ClipQuantize")
+    end = source.index("\nclass AlignedStore", begin)
+    return ("// SPDX-License-Identifier: Apache-2.0\n"
+            "// Generated from the legacy writer by tools/generate_aligned_codec.py.\n"
+            "#pragma once\n"
+            "#include \"striped_store_pack.h\"\n"
+            "namespace oscar_aligned_store {\nusing namespace oscar_ascend_device;\n"
+            + source[begin:end] + "}  // namespace oscar_aligned_store\n")
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("--check",action="store_true")
     args=parser.parse_args()
     files={"csrc/kernels/attention_cv_aligned_decode.cpp":reader(),
            "csrc/include/oscar_aligned_decode_launch.h":reader_header(),
            "csrc/kernels/attention_aligned_unpack.h":unpack_helper(),
-           "csrc/kernels/store_aligned_int2.cpp":writer()}
+           "csrc/kernels/store_aligned_int2.cpp":writer(),
+           "csrc/kernels/aligned_writer_quantizer.h":aligned_writer_quantizer()}
     for name,text in files.items():
         path=ROOT/name
         if args.check:

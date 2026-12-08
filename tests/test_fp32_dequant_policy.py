@@ -9,7 +9,7 @@ from tools.serving_variants import variant_config, runtime_feature_summary
 from tools.target_cli import serve_argv
 from tools import probe_official_attention as probe
 from test_center_prepare import environment, publish_old, forbid_capture, frozen_files
-from test_probe_official_attention import complete_receipt
+from test_probe_official_attention import candidate_receipt
 
 
 def test_candidate_uses_fp32_reconstruction_without_new_calibration_or_native_arguments(environment):
@@ -36,7 +36,8 @@ def test_candidate_uses_fp32_reconstruction_without_new_calibration_or_native_ar
 
 def test_operator_gate_cannot_use_old_runtime_precision_receipt():
     config=variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()),'candidate')
-    report=complete_receipt()
+    report=candidate_receipt(config)
+    del report['runtime_precision']
     assert 'runtime_precision' in probe.validate_evidence(report,config)
     report['runtime_precision']=probe.runtime_precision(config)
     assert report['runtime_precision']['dequant_modes']==dict(prefill=0,decode=0,mtp=0,capture=0)

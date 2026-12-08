@@ -56,13 +56,15 @@ def request_map(state, metadata, first=0, count=None):
     return value[first:first + count]
 
 
-def store_current(ops, state, key, value, slots, positions, starts, window_map, config, *, rotated_kv=None):
+def store_current(ops, state, key, value, slots, positions, starts, window_map, config, *,
+                  rotated_kv=None, eager_active_tokens=None):
     n = key.shape[0]
     if state.cache_format == "striped_rotated_fp32_v3":
         if not config.get("experimental_official_math", False):
             raise OscarReadinessError("rotated-window writer selected without official math")
         from .official_math import store_rotated
-        return store_rotated(ops,state,key,value,slots,positions,config,rotated_kv=rotated_kv)
+        return store_rotated(ops,state,key,value,slots,positions,config,rotated_kv=rotated_kv,
+                             eager_active_tokens=eager_active_tokens)
     if state.cache_format == "striped_fp32_v2":
         if not config.get("experimental_aligned_math",False):
             raise OscarReadinessError("aligned writer selected without matching math profile")

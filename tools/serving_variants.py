@@ -7,7 +7,11 @@ Historical generated whole32K/64K files are normalized without retaining an
 OSCAR scheduling override. No native default is guessed here.
 """
 
+from oscar_ascend.attention_options import FLAGS as ATTENTION_FLAGS
+
+
 FEATURE_FLAGS = {
+    **{flag.removeprefix("experimental_"): flag for flag in ATTENTION_FLAGS.values()},
     "c4_resident_kv": "experimental_c4_resident_kv",
     "cluster_lazy_acc_init": "experimental_cluster_lazy_acc_init",
     "cluster_resident_stats": "experimental_cluster_resident_stats",
@@ -87,7 +91,12 @@ def _restore_owned_scheduler(selected):
         else:selected["history_token_capacity"]=saved["history_token_capacity"]
 
 
-def variant_config(config: dict, variant: str | None) -> dict:
+def add_attention_options(parser):
+    parser.add_argument("--attention-opts", metavar="2,3,4|none",
+                        help="candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)")
+
+
+def variant_config(config: dict, variant: str | None, *, attention_opts: str | None = None) -> dict:
     if not isinstance(config, dict):
         raise ValueError("target config must be an object")
     if variant not in {None, "baseline", "candidate", "native"}:
@@ -142,6 +151,16 @@ def variant_config(config: dict, variant: str | None) -> dict:
             raise ValueError(f"{flag} must be an explicit boolean")
         if variant in {"baseline", "native"} and flag in selected:
             selected[flag] = False
+    if attention_opts is not None:
+        if variant != "candidate":
+            raise ValueError("--attention-opts requires --variant candidate")
+        tokens = [] if attention_opts == "none" else attention_opts.split(",")
+        if len(tokens) != len(set(tokens)) or any(t not in ("2", "3", "4") for t in tokens):
+            raise ValueError("--attention-opts expects distinct rows from 2,3,4 or none")
+        for row, flag in ATTENTION_FLAGS.items():
+            selected[flag] = str(row) in tokens
+    if any(selected.get(f) for f in ATTENTION_FLAGS.values()) and not selected.get("experimental_official_math"):
+        raise ValueError("attention porting options require official BF16 math")
     # Retire owned scheduler variants; stable keeps an explicit token budget
     # while an explicit native-budget request still omits that argument.
     # The worker only observes the resulting native capacity for allocation.

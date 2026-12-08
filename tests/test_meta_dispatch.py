@@ -30,6 +30,15 @@ def test_cpp_schemas_accept_out_only_abstract_dispatch():
     lse=torch.empty((24,),device="meta")
     merge_status=torch.empty((24,),device="meta",dtype=torch.int32)
     assert torch.ops.oscar_meta_contract.merge_lse_bf16_out(partial,partial_lse,merged,lse,merge_status) is None
+    writer = torch.ops.oscar_meta_contract.store_aligned_int2_runs_out
+    kv = torch.empty((8, 1, 256), device="meta", dtype=torch.bfloat16)
+    indices = torch.empty(8, device="meta", dtype=torch.int64)
+    packed = torch.empty(128*144, device="meta", dtype=torch.uint8)
+    counts = torch.empty((32, 4), device="meta", dtype=torch.int64)
+    for flags in (1, 2, 3):
+        for observed in (None, counts):
+            assert writer(kv, kv, kv, kv, indices, indices, packed, kv, kv, indices,
+                          status, 128, 1, 0, 128*144, 2, 4, .96, .92, flags, observed) is None
     # All tensors remain caller-owned. The new scalar must survive graph
     # abstract dispatch for every bit combination, without a fake computation.
     tensor_args=[q,q,q,q,rot,out,status,q,q,status,status,out,lse,status,status,status]

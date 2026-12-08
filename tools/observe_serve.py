@@ -23,7 +23,7 @@ from .npu_resources import DEFAULT_RELEASE_TOLERANCE, read_npu_resources, wait_f
 from .phase import atomic_json, live_log, run_phase, terminal_line
 from .service_probe import managed_server
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled
-from .serving_variants import variant_config, variant_features, runtime_feature_summary
+from .serving_variants import add_attention_options, variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1191,7 +1191,7 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             selected["enable_prefix_caching"] = enable_prefix_caching
         if diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, variant)
+        config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None))
         timing_disabled = config.get('experimental_bf16_attention',False) and not (diagnose_trap or diagnose_q4 or diagnose_mixed)
         if timing_disabled:
             status.update(measurement='operator_correctness_probe' if probe_only else 'service_correctness_and_passive_counters',
@@ -1427,6 +1427,7 @@ def main(argv=None) -> int:
     parser.add_argument("--diagnose-trap", action="store_true",
                         help="attribute guard site/family/code with host sync and eager service; timings are invalid for performance")
     add_model_arguments(parser)
+    add_attention_options(parser)
     args = parser.parse_args(argv)
     log_dir = (args.log_dir or ROOT / "logs" / ("observe-" + datetime.now(timezone.utc).strftime(
         "%Y%m%dT%H%M%S.%fZ"))).resolve()
@@ -1437,7 +1438,7 @@ def main(argv=None) -> int:
             selected["enable_prefix_caching"] = args.enable_prefix_caching
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
-        config = variant_config(selected, args.variant)
+        config = variant_config(selected, args.variant, attention_opts=args.attention_opts)
         diagnostic = diagnose_guard_enabled(config)
         if diagnostic and (args.variant == "native" or args.probe_only):
             parser.error("--diagnose-trap requires an OSCAR service, not native or probe-only")

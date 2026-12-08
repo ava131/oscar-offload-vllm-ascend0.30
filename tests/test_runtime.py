@@ -598,6 +598,10 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
             assert (args[1].data_ptr()==args[3].data_ptr()) is _official
             calls.append("aligned_store");args[10].zero_()
 
+        def store_aligned_int2_runs_out(self,*args):
+            assert _official and args[-2] == 3 and args[-1] is None
+            self.store_aligned_int2_out(*args[:-2])
+
         def merge_lse_out(self, partial, lse, output, output_lse, status):
             assert output.dtype == torch.float32 and output.data_ptr() == w.output.data_ptr()
             calls.append("merge")

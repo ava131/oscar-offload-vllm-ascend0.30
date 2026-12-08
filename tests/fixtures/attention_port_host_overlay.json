@@ -1,0 +1,70 @@
+{
+  "oscar_ascend/integration/current_only_dispatch.py": [
+    [
+      "from .guard_diag import run_status_guard\nfrom .metadata import slice_window_map\nfrom .official_math import project_inputs\nfrom .runtime_api import OscarReadinessError\nfrom ..timing import phase\n",
+      "from .guard_diag import run_status_guard\nfrom .metadata import slice_window_map\nfrom .runtime_api import OscarReadinessError\nfrom ..timing import phase\n"
+    ],
+    [
+      "            'is_draft':metadata.is_draft,'draft_index':metadata.draft_index}\n    with phase('prepare',**fields):\n        q, k, v = project_inputs(\n            state, metadata, query[cut:actual], key[cut:actual], value[cut:actual], h, hk, d,\n            allow_strided=official_math and impl.provider.config.get(\"experimental_strided_projection\", False))\n        slots=metadata.slot_mapping[cut:actual]\n        if slots.dtype==torch.int32:\n",
+      "            'is_draft':metadata.is_draft,'draft_index':metadata.draft_index}\n    with phase('prepare',**fields):\n        q=workspace.projection(query[cut:actual],workspace.query_input,fresh,h,d)\n        k=workspace.projection(key[cut:actual],workspace.key_input,fresh,hk,d)\n        v=workspace.projection(value[cut:actual],workspace.value_input,fresh,hk,d)\n        slots=metadata.slot_mapping[cut:actual]\n        if slots.dtype==torch.int32:\n"
+    ]
+  ],
+  "oscar_ascend/integration/impl.py": [
+    [
+      "                                write_current_partial)\nfrom .guard_diag import run_status_guard\nfrom .official_math import project_inputs\nfrom .prepare_reuse import (can_reuse_prepare, invalidate_prepare_reuse,\n                            mixed_prepare_eligible, prepare_views, registered_prepare_owner,\n",
+      "                                write_current_partial)\nfrom .guard_diag import run_status_guard\nfrom .prepare_reuse import (can_reuse_prepare, invalidate_prepare_reuse,\n                            mixed_prepare_eligible, prepare_views, registered_prepare_owner,\n"
+    ],
+    [
+      "        with phase(\"prepare\", layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,\n                   source_splits=source_splits, **timing_fields):\n            q, k, v = project_inputs(\n                state, attn_metadata, query, key, value, h, hk, d,\n                allow_strided=(official_math and not native_current\n                               and self.provider.config.get(\"experimental_strided_projection\", False)))\n            slots = attn_metadata.slot_mapping[:n] if cached_slots is None else cached_slots\n            # #157: the metadata builder isolates only explicitly discarded\n",
+      "        with phase(\"prepare\", layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,\n                   source_splits=source_splits, **timing_fields):\n            q = workspace.projection(query, workspace.query_input, n, h, d)\n            k = workspace.projection(key, workspace.key_input, n, hk, d)\n            v = workspace.projection(value, workspace.value_input, n, hk, d)\n            slots = attn_metadata.slot_mapping[:n] if cached_slots is None else cached_slots\n            # #157: the metadata builder isolates only explicitly discarded\n"
+    ],
+    [
+      "        with phase(\"phase1_stores\", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,\n                   requests=attn_metadata.num_reqs, **timing_fields):\n            write_tokens = None\n            if official_math and self.provider.config.get(\"experimental_skip_negative_slots\"):\n                from .official_math import eager_write_extent\n                write_tokens = eager_write_extent(attn_metadata, n, native_prefill_stage)\n            store_current(ops, state, k, v, slots, positions,\n                          attn_metadata.query_start_loc[:attn_metadata.num_reqs + 1],\n                          window_map, self.provider.config,\n                          rotated_kv=(attention_k,attention_v) if official_math else None,\n                          eager_active_tokens=write_tokens)\n        with phase(\"status_guard\", layer=layer.layer_name, tokens=n,\n                   requests=attn_metadata.num_reqs, **timing_fields):\n",
+      "        with phase(\"phase1_stores\", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,\n                   requests=attn_metadata.num_reqs, **timing_fields):\n            store_current(ops, state, k, v, slots, positions,\n                          attn_metadata.query_start_loc[:attn_metadata.num_reqs + 1],\n                          window_map, self.provider.config,\n                          rotated_kv=(attention_k,attention_v) if official_math else None)\n        with phase(\"status_guard\", layer=layer.layer_name, tokens=n,\n                   requests=attn_metadata.num_reqs, **timing_fields):\n"
+    ]
+  ],
+  "oscar_ascend/runtime.py": [
+    [
+      "\nfrom dataclasses import dataclass\nfrom functools import cached_property\nimport hashlib\nimport json\n",
+      "\nfrom dataclasses import dataclass\nimport hashlib\nimport json\n"
+    ],
+    [
+      "                f\"Hq/Hkv/D={(heads, kv_heads, dim)}/{(g.query_heads, g.kv_heads, g.head_dim)}\")\n\n    @cached_property\n    def _workspace_storages(self):\n        import torch\n        # GraphWorkspace owns fixed allocations for its lifetime. A non-contiguous\n        # projection that aliases any of them needs its original snapshot.\n        return {t.untyped_storage().data_ptr() for t in vars(self).values()\n                if torch.is_tensor(t)}\n\n    def _strided_rotation_input(self, view, destination):\n        import torch\n        # Target TP4 split K/V: each physical row contains an aligned D256\n        # slice of a wider QKV allocation. The singleton head has no stride\n        # constraint. Expanded, interleaved and workspace-backed rows use a copy.\n        if (view.shape[1:] != (1, 256) or view.dtype != torch.bfloat16\n                or view.device != destination.device or view.stride(2) != 1\n                or view.stride(0) < 256 or view.stride(0) % 16\n                or view.storage_offset() % 16\n                or view.untyped_storage().data_ptr() in self._workspace_storages):\n            return False\n        if view.device.type == \"npu\":\n            import torch_npu\n            # CANN aclFormat ABI. get_npu_format also works on torch_npu\n            # releases that don't expose the Python Format enum.\n            return int(torch_npu.get_npu_format(view)) == 2  # ACL_FORMAT_ND\n        return True\n\n    def projection(self, tensor, destination, tokens, heads, dim, *, allow_strided=False):\n        view = tensor.view(tokens, heads, dim)\n        if view.is_contiguous() or (allow_strided and self._strided_rotation_input(view, destination)):\n            return view\n        destination[:tokens].copy_(view)\n",
+      "                f\"Hq/Hkv/D={(heads, kv_heads, dim)}/{(g.query_heads, g.kv_heads, g.head_dim)}\")\n\n    def projection(self, tensor, destination, tokens, heads, dim):\n        view = tensor.view(tokens, heads, dim)\n        if view.is_contiguous():\n            return view\n        destination[:tokens].copy_(view)\n"
+    ],
+    [
+      "    key_mean_bf16: Any = None\n    key_clip_ratio: float | None = None\n    attention_counters: Any = None\n\n\n",
+      "    key_mean_bf16: Any = None\n    key_clip_ratio: float | None = None\n\n\n"
+    ],
+    [
+      "        if self.config.get(\"experimental_official_math\", False):\n            from .ops.cv_dispatch import OFFICIAL_CV_OPS\n            from .attention_options import writer_selection\n            require_capabilities({writer_selection(self.config)})\n            require_capabilities(OFFICIAL_CV_OPS | {\"prepare_official_attention_tasks_out\", \"copy_validate_current_out\"})\n        if self.config.get(\"experimental_aligned_math\", False):\n",
+      "        if self.config.get(\"experimental_official_math\", False):\n            from .ops.cv_dispatch import OFFICIAL_CV_OPS\n            require_capabilities(OFFICIAL_CV_OPS | {\"prepare_official_attention_tasks_out\", \"copy_validate_current_out\"})\n        if self.config.get(\"experimental_aligned_math\", False):\n"
+    ],
+    [
+      "        if self._request_windows and full_names != set(self._request_window_layers):\n            raise OscarReadinessError(\"native FULL specs omit or add registered request-window layers\")\n        if (os.environ.get(\"OSCAR_ATTENTION_RUN_ID\")\n                and getattr(runner.parallel_config, \"num_ubatches\", 1) == 1):\n            from .attention_observation import bind_sample_layer\n            target_names = [name for name in full_names if canonical_rotation_name(name) is not None]\n            bind_sample_layer(target_names, runner.device)\n        return converted\n\n",
+      "        if self._request_windows and full_names != set(self._request_window_layers):\n            raise OscarReadinessError(\"native FULL specs omit or add registered request-window layers\")\n        return converted\n\n"
+    ],
+    [
+      "                                          self.bf16_key_means[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]\n                                          if self.config.get(\"experimental_official_math\",False) else None,\n                                          getattr(rotation, \"key_clip_ratio\", None),\n                                          self._attention_counters(name))\n            views[name] = packed\n            from .telemetry import emit_once\n",
+      "                                          self.bf16_key_means[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]\n                                          if self.config.get(\"experimental_official_math\",False) else None,\n                                          getattr(rotation, \"key_clip_ratio\", None))\n            views[name] = packed\n            from .telemetry import emit_once\n"
+    ],
+    [
+      "                      raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape=\"native\")\n        return views\n\n    @staticmethod\n    def _attention_counters(name):\n        if os.environ.get(\"OSCAR_ATTENTION_RUN_ID\"):\n            from .attention_observation import worker_observation\n            if name == worker_observation.layer:\n                return worker_observation.device_counts\n        return None\n\n    def layer_state(self, name):\n",
+      "                      raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape=\"native\")\n        return views\n\n    def layer_state(self, name):\n"
+    ]
+  ],
+  "tools/serving_variants.py": [
+    [
+      "\"\"\"\n\nfrom oscar_ascend.attention_options import FLAGS as ATTENTION_FLAGS\n\n\nFEATURE_FLAGS = {\n    **{flag.removeprefix(\"experimental_\"): flag for flag in ATTENTION_FLAGS.values()},\n    \"c4_resident_kv\": \"experimental_c4_resident_kv\",\n    \"cluster_lazy_acc_init\": \"experimental_cluster_lazy_acc_init\",\n",
+      "\"\"\"\n\nFEATURE_FLAGS = {\n    \"c4_resident_kv\": \"experimental_c4_resident_kv\",\n    \"cluster_lazy_acc_init\": \"experimental_cluster_lazy_acc_init\",\n"
+    ],
+    [
+      "\n\ndef add_attention_options(parser):\n    parser.add_argument(\"--attention-opts\", metavar=\"2,3,4|none\",\n                        help=\"candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)\")\n\n\ndef variant_config(config: dict, variant: str | None, *, attention_opts: str | None = None) -> dict:\n    if not isinstance(config, dict):\n        raise ValueError(\"target config must be an object\")\n",
+      "\n\ndef variant_config(config: dict, variant: str | None) -> dict:\n    if not isinstance(config, dict):\n        raise ValueError(\"target config must be an object\")\n"
+    ],
+    [
+      "        if variant in {\"baseline\", \"native\"} and flag in selected:\n            selected[flag] = False\n    if attention_opts is not None:\n        if variant != \"candidate\":\n            raise ValueError(\"--attention-opts requires --variant candidate\")\n        tokens = [] if attention_opts == \"none\" else attention_opts.split(\",\")\n        if len(tokens) != len(set(tokens)) or any(t not in (\"2\", \"3\", \"4\") for t in tokens):\n            raise ValueError(\"--attention-opts expects distinct rows from 2,3,4 or none\")\n        for row, flag in ATTENTION_FLAGS.items():\n            selected[flag] = str(row) in tokens\n    if any(selected.get(f) for f in ATTENTION_FLAGS.values()) and not selected.get(\"experimental_official_math\"):\n        raise ValueError(\"attention porting options require official BF16 math\")\n    # Retire owned scheduler variants; stable keeps an explicit token budget\n    # while an explicit native-budget request still omits that argument.\n",
+      "        if variant in {\"baseline\", \"native\"} and flag in selected:\n            selected[flag] = False\n    # Retire owned scheduler variants; stable keeps an explicit token budget\n    # while an explicit native-budget request still omits that argument.\n"
+    ]
+  ]
+}

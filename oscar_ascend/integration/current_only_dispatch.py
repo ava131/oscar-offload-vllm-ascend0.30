@@ -18,6 +18,7 @@ import torch
 from .current_attention import guard_current_slots, native_current_partial
 from .guard_diag import run_status_guard
 from .metadata import slice_window_map
+from .official_math import project_inputs
 from .runtime_api import OscarReadinessError
 from ..timing import phase
 
@@ -64,9 +65,9 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
             'current_only':True,'stage':'draft' if first_draft else 'prefill',
             'is_draft':metadata.is_draft,'draft_index':metadata.draft_index}
     with phase('prepare',**fields):
-        q=workspace.projection(query[cut:actual],workspace.query_input,fresh,h,d)
-        k=workspace.projection(key[cut:actual],workspace.key_input,fresh,hk,d)
-        v=workspace.projection(value[cut:actual],workspace.value_input,fresh,hk,d)
+        q, k, v = project_inputs(
+            state, metadata, query[cut:actual], key[cut:actual], value[cut:actual], h, hk, d,
+            allow_strided=official_math and impl.provider.config.get("experimental_strided_projection", False))
         slots=metadata.slot_mapping[cut:actual]
         if slots.dtype==torch.int32:
             workspace.slots[:fresh].copy_(slots)

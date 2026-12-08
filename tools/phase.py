@@ -118,7 +118,8 @@ def _compact_should_mirror(line: str, state: dict[str, int]) -> bool:
         return True
     # #158: one host-only bridge receipt per worker may carry its native
     # Worker_TP prefix. Preserve that exact marker without mirroring INFO spam.
-    if "[oscar] MTP_DISCARD_BRIDGE " in line:
+    if ("[oscar] MTP_DISCARD_BRIDGE " in line or "[oscar] attention_opt=" in line
+            or "[oscar] attention_aisbench " in line):
         return True
     if "[oscar-offload] " in line:
         return True

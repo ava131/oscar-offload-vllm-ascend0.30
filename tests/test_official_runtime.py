@@ -78,6 +78,36 @@ def test_rotated_window_writer_reuses_current_rotations_without_reapplying_them(
     store_rotated(ops,s,k,v,torch.arange(2),torch.arange(2),{},rotated_kv=(kr,vr))
 
 
+@pytest.mark.parametrize("tail_slot,expected_status", [(-1,0),(7,1)])
+def test_eager_writer_bounds_keep_tail_slot_guard(tail_slot, expected_status):
+    w = workspace()
+    s = state(w)
+    k = torch.zeros_like(w.key_input)
+    slots = torch.tensor([0, tail_slot])
+    w.store_status = torch.full((2, 1), 99, dtype=torch.int32)
+    calls = []
+    def store(*args):
+        calls.append(args)
+        args[10].zero_()
+    store_rotated(NS(store_aligned_int2_runs_out=store), s, k, k, slots, torch.arange(2),
+                  {"experimental_skip_negative_slots":True}, rotated_kv=(k,k), eager_active_tokens=1)
+    assert calls[0][0].shape[0] == calls[0][4].numel() == 1
+    assert calls[0][-2:] == (1, None)
+    assert w.store_status[:, 0].tolist() == [0, expected_status]
+
+
+def test_writer_crop_requires_live_prefill_with_complete_host_lengths():
+    from oscar_ascend.integration.official_math import eager_write_extent
+    meta = NS(is_draft=False, capture_origin=False, dummy_origin=False,
+              num_actual_tokens=3, current_cumulative=(1,3))
+    assert eager_write_extent(meta, 4, True) == 3
+    assert eager_write_extent(meta, 4, False) is None
+    for flag in ("capture_origin", "dummy_origin", "is_draft"):
+        assert eager_write_extent(NS(**(vars(meta) | {flag:True})), 4, True) is None
+    meta.current_cumulative = (1,4)
+    assert eager_write_extent(meta, 4, True) is None
+
+
 def test_final_inverse_rounds_only_after_fp32_merge_and_preserves_fixed_buffers():
     w=workspace(n=1);s=state(w);s.rotation_v_bf16=torch.eye(256,dtype=torch.bfloat16)
     # Independent analytical 3+2 split case: FP32 weighted merge rounds to1,

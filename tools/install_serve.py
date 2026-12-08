@@ -12,7 +12,7 @@ import sys
 from .deploy import plan as deploy_plan
 from .phase import atomic_json, run_phase, terminal_line
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled
-from .serving_variants import variant_config, variant_features, runtime_feature_summary
+from .serving_variants import add_attention_options, variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +40,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
     parser.add_argument("--build-jobs", default="auto")
     parser.add_argument("--rotation-workers", default="auto")
     add_model_arguments(parser)
+    add_attention_options(parser)
     args = parser.parse_args(argv)
     from .startup_threads import resolve_workers, serving_env
     build_jobs = resolve_workers(args.build_jobs)
@@ -60,7 +61,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
             config["use_native_token_budget"] = True
         if args.diagnose_trap:
             config["diagnose_guard"] = True
-        config = variant_config(config, "native" if native else args.variant)
+        config = variant_config(config, "native" if native else args.variant, attention_opts=args.attention_opts)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
             # task's environment. Validate the supplied device config first.
@@ -128,6 +129,8 @@ def main(argv=None, *, serve=None, native=False) -> int:
         atomic_json(effective_path, config)
     env["OSCAR_TARGET_CONFIG"] = str(effective_path)
     env["PYTHONUNBUFFERED"] = "1"
+    env.pop("OSCAR_ATTENTION_RUN_DIR", None)
+    env.pop("OSCAR_ATTENTION_RUN_ID", None)
     env["OSCAR_SERVING_STATS_DIR"] = str(log_dir / "statistics")
     print("[oscar] MTP_CONFIG " + json.dumps(config["speculative_config"], sort_keys=True), flush=True)
     print(f"[oscar] statistics_dir={env['OSCAR_SERVING_STATS_DIR']}", flush=True)
@@ -163,6 +166,9 @@ def main(argv=None, *, serve=None, native=False) -> int:
         return rc
     status["status"] = "serving"
     atomic_json(log_dir / "status.json", status)
+    if variant == "candidate":
+        from oscar_ascend.attention_receipt import prepare_run
+        prepare_run(log_dir, env, config)
     terminal_line("[oscar] build complete; starting formal service in the foreground (no probes)")
     if serve is not None:
         try:

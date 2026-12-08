@@ -77,6 +77,7 @@ def test_corrupt_metadata_fails_closed(mode):
 def test_generated_sources_match_and_cast_fix_is_retained():
     assert (ROOT/"csrc/kernels/attention_cv_aligned_decode.cpp").read_text()==generate.reader()
     assert (ROOT/"csrc/kernels/store_aligned_int2.cpp").read_text()==generate.writer()
+    assert (ROOT/"csrc/kernels/aligned_writer_quantizer.h").read_text()==generate.aligned_writer_quantizer()
     helper=(ROOT/"csrc/kernels/attention_aligned_unpack.h").read_text()
     assert helper==generate.unpack_helper()
     assert "oscar_bf16::CastRne(rounded,values,elements)" in helper

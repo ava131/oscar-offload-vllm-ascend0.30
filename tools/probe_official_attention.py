@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from oscar_ascend.attention_options import writer_flags, writer_selection
 from .phase import atomic_json
 from .probe_bf16_attention import WORKSPACE, CLUSTER, allocate as _allocate, require_real_npu
 
@@ -27,6 +28,9 @@ WRITER = 'store_aligned_int2_out'
 QUERY_COPY = 'copy_validate_bf16_query_out'
 PREPARE = 'prepare_official_attention_tasks_out'
 SOURCE_PATHS = (
+ 'csrc/include/oscar_aligned_store_runs_launch.h',
+ 'csrc/kernels/store_aligned_int2_runs.cpp', 'csrc/kernels/aligned_writer_quantizer.h',
+ 'oscar_ascend/attention_options.py', 'tools/probe_strided_projection.py',
  'csrc/kernels/attention_cv_official_pipeline_cluster4.cpp',
  'csrc/kernels/attention_cv_official_pipeline_cluster16.cpp',
  'csrc/kernels/attention_cv_official_resident_cluster4.cpp',
@@ -363,7 +367,7 @@ def run_case(torch, ops, case, device, cores):
             'check': check, 'graph': graph_report, 'timing': None}
 
 
-def writer_rotation_gate(torch, ops, device, cores):
+def writer_rotation_gate(torch, ops, device, cores, config=None):
     """Exact input-driven codec/window checks plus BF16 rotation and Q guard."""
     from .official_reference import pack_kv, rotate_bf16
     from . import probe_history_reuse as reuse
@@ -385,9 +389,13 @@ def writer_rotation_gate(torch, ops, device, cores):
     inputs = [x.to(device).clone() for x in (kr, vr, kr, vr, slots, positions)]
     raw, key, value, tag = [x.to(device).clone() for x in (initial_raw, wk, wv, tags)]
     status = torch.empty(n, h, dtype=torch.int32, device=device)
+    flags = writer_flags(config or {})
+    writer = writer_selection(config or {})
+    counts = torch.zeros(32, 4, dtype=torch.int64, device=device) if flags else None
+    extra = (flags, counts) if flags else ()
     def execute():
-        getattr(ops, WRITER)(*inputs, raw, key, value, tag, status,
-            block, blocks, prefix, stride, 64, 259, .96, .92)
+        getattr(ops, writer)(*inputs, raw, key, value, tag, status,
+            block, blocks, prefix, stride, 64, 259, .96, .92, *extra)
     want = initial_raw.clone(); encoded = pack_kv(kr, vr, .96, .92)
     for token in range(n - 1):
         within = int(positions[token]); row = within if within < 64 else 64 + within % 259
@@ -419,6 +427,23 @@ def writer_rotation_gate(torch, ops, device, cores):
     if addresses != [x.data_ptr() for x in (*inputs, raw, key, value, tag, status)]:
         raise RuntimeError('official writer graph changed addresses')
     protected = [x.clone() for x in (raw, key, value, tag)]
+    if flags:
+        # Same captured writer, different live slot values on each replay.
+        for empty in (True, False):
+            if empty:
+                inputs[4].fill_(-1)
+            else:
+                inputs[4].copy_(slots)
+            counts.zero_()
+            graph.replay()
+            torch.npu.synchronize()
+            skipped, records, commands, visited = counts.cpu().sum(0).tolist()
+            valid = 0 if empty else (n - 1) * h
+            if ((visited, records, skipped) != (n*h, valid, (n*h-valid) if flags & 1 else 0)
+                    or commands != (valid // 8 if flags & 2 else valid)
+                    or bool(status.ne(0).any())
+                    or not all(_store_bits_equal(torch,a,b) for a,b in zip((raw,key,value,tag), protected))):
+                raise RuntimeError("writer graph replay changed cache canaries or counted stale slots")
     inputs[4][0] = block * blocks; inputs[5][1] = -1
     inputs[0][2, 0, 0] = float('nan'); inputs[0][-1].fill_(float('nan'))
     execute(); torch.npu.synchronize()
@@ -445,7 +470,7 @@ def writer_rotation_gate(torch, ops, device, cores):
     torch.npu.synchronize(); want_status = torch.zeros_like(qstatus); want_status[0, 0] = 2
     if not torch.equal(qstatus, want_status) or bool(qr[-1].ne(0).any()):
         raise RuntimeError('Q nonfinite/padding error domain differs')
-    return {'status': 'passed', 'writer': WRITER, 'query_copy': QUERY_COPY,
+    return {'status': 'passed', 'writer': writer, 'writer_flags': flags, 'query_copy': QUERY_COPY,
             'codec_bytes': 'exact', 'rotated_windows': 'exact', 'canaries': 'exact',
             'query_status': 'exact', 'writer_status': 'exact', 'rotation': 'BF16_operands_FP32acc_BF16_output',
             'graph_capture': 'passed', 'graph_replay': 'passed', 'graph_same_addresses': True}
@@ -501,7 +526,14 @@ def validate_evidence(report, config=None):
     if report.get('source_binding') != source_binding(): bad.append('source_binding')
     if report.get('operator_families') != operators: bad.append('operator_families')
     writer = report.get('writer_rotation', {})
-    for key, value in {'status': 'passed', 'writer': WRITER, 'query_copy': QUERY_COPY,
+    if writer_flags(config or {}) and writer.get('writer_flags') != writer_flags(config):
+        bad.append('writer_rotation.writer_flags')
+    if (config or {}).get('experimental_strided_projection'):
+        projection = report.get('strided_projection') or {}
+        if projection.get('status') != 'passed' or not all(projection.get(k) is True for k in (
+                'eager_bitwise', 'changed_input_replay_bitwise', 'kv_bypass', 'stable_addresses')):
+            bad.append('strided_projection')
+    for key, value in {'status': 'passed', 'writer': writer_selection(config or {}), 'query_copy': QUERY_COPY,
                        'codec_bytes': 'exact', 'rotated_windows': 'exact', 'canaries': 'exact',
                        'query_status': 'exact', 'writer_status': 'exact', 'graph_capture': 'passed', 'graph_replay': 'passed',
                        'graph_same_addresses': True}.items():
@@ -550,7 +582,7 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         raise RuntimeError('official target SoC differs from compiled contract')
     from oscar_ascend.ops.loader import validate_build_artifacts, require_capabilities
     manifest = validate_build_artifacts(ROOT / 'build/ascendc/build_manifest.json')
-    require_capabilities(set(operators.values()) | {WRITER, QUERY_COPY, PREPARE,
+    require_capabilities(set(operators.values()) | {writer_selection(config), QUERY_COPY, PREPARE,
         'merge_lse_bf16_out' if merge_bf16 else 'merge_lse_out', 'copy_validate_current_out', 'status_guard'})
     bindings, config_hash = source_binding(), digest(config_path)
     merge_parity = None
@@ -558,7 +590,11 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
         from .probe_merge_bf16 import probe as merge_probe
         merge_parity = merge_probe()
     cores = reuse._core_count(torch, config); device = torch.device('npu:0')
-    writer = writer_rotation_gate(torch, torch.ops.oscar_ascend_ops, device, cores)
+    writer = writer_rotation_gate(torch, torch.ops.oscar_ascend_ops, device, cores, config)
+    projection = None
+    if config.get('experimental_strided_projection'):
+        from .probe_strided_projection import stride_rotation_gate
+        projection = stride_rotation_gate(torch, device)
     rows = []
     for case in case_plan():
         case = {**case, 'operator': operators[case['family']], 'optimization_mask':mask,
@@ -575,7 +611,7 @@ def run_npu(config_path=ROOT / 'configs/target.json'):
                             'inverse_copy_elision':config.get('experimental_inverse_copy_elision',False),
                             'c4_resident_kv':config.get('experimental_c4_resident_kv',False),
                             'lazy_acc_init':config.get('experimental_cluster_lazy_acc_init',False)},
-        'runtime_precision': runtime_precision(config),
+        'runtime_precision': runtime_precision(config), 'strided_projection': projection,
         'source_binding': bindings, 'effective_config_sha256': config_hash, 'operator_families': operators,
         'acceptance_sha256': digest(ACCEPTANCE), 'oracle_sha256': digest(ROOT / 'tools/official_reference.py'),
         'probe_sha256': digest(__file__), 'artifact_signature': manifest['signature'], 'artifact_sha256': manifest['sha256'],

@@ -15,6 +15,7 @@ and fixed workspaces. #28/#77/#78: imported only after native initialization.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 import json
 import os
@@ -252,9 +253,35 @@ class GraphWorkspace:
                 f"OSCAR fixed workspace mismatch: tokens={tokens}/{capacity}, "
                 f"Hq/Hkv/D={(heads, kv_heads, dim)}/{(g.query_heads, g.kv_heads, g.head_dim)}")
 
-    def projection(self, tensor, destination, tokens, heads, dim):
+    @cached_property
+    def _workspace_storages(self):
+        import torch
+        # GraphWorkspace owns fixed allocations for its lifetime. A non-contiguous
+        # projection that aliases any of them needs its original snapshot.
+        return {t.untyped_storage().data_ptr() for t in vars(self).values()
+                if torch.is_tensor(t)}
+
+    def _strided_rotation_input(self, view, destination):
+        import torch
+        # Target TP4 split K/V: each physical row contains an aligned D256
+        # slice of a wider QKV allocation. The singleton head has no stride
+        # constraint. Expanded, interleaved and workspace-backed rows use a copy.
+        if (view.shape[1:] != (1, 256) or view.dtype != torch.bfloat16
+                or view.device != destination.device or view.stride(2) != 1
+                or view.stride(0) < 256 or view.stride(0) % 16
+                or view.storage_offset() % 16
+                or view.untyped_storage().data_ptr() in self._workspace_storages):
+            return False
+        if view.device.type == "npu":
+            import torch_npu
+            # CANN aclFormat ABI. get_npu_format also works on torch_npu
+            # releases that don't expose the Python Format enum.
+            return int(torch_npu.get_npu_format(view)) == 2  # ACL_FORMAT_ND
+        return True
+
+    def projection(self, tensor, destination, tokens, heads, dim, *, allow_strided=False):
         view = tensor.view(tokens, heads, dim)
-        if view.is_contiguous():
+        if view.is_contiguous() or (allow_strided and self._strided_rotation_input(view, destination)):
             return view
         destination[:tokens].copy_(view)
         return destination[:tokens]
@@ -297,6 +324,7 @@ class LayerState:
     rotation_k_bf16: Any = None
     key_mean_bf16: Any = None
     key_clip_ratio: float | None = None
+    attention_counters: Any = None
 
 
 @dataclass(frozen=True)
@@ -467,6 +495,8 @@ class AscendRuntimeProvider:
             require_capabilities(CLUSTER_FINITE_CV_OPS)
         if self.config.get("experimental_official_math", False):
             from .ops.cv_dispatch import OFFICIAL_CV_OPS
+            from .attention_options import writer_selection
+            require_capabilities({writer_selection(self.config)})
             require_capabilities(OFFICIAL_CV_OPS | {"prepare_official_attention_tasks_out", "copy_validate_current_out"})
         if self.config.get("experimental_aligned_math", False):
             from .ops.cv_dispatch import ALIGNED_CV_OPS
@@ -748,6 +778,11 @@ class AscendRuntimeProvider:
                     self._snapshot_layout(spec)
         if self._request_windows and full_names != set(self._request_window_layers):
             raise OscarReadinessError("native FULL specs omit or add registered request-window layers")
+        if (os.environ.get("OSCAR_ATTENTION_RUN_ID")
+                and getattr(runner.parallel_config, "num_ubatches", 1) == 1):
+            from .attention_observation import bind_sample_layer
+            target_names = [name for name in full_names if canonical_rotation_name(name) is not None]
+            bind_sample_layer(target_names, runner.device)
         return converted
 
     def _snapshot_layout(self, spec):
@@ -932,7 +967,8 @@ class AscendRuntimeProvider:
                                           if self.config.get("experimental_aligned_math",False) else None,
                                           self.bf16_key_means[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]
                                           if self.config.get("experimental_official_math",False) else None,
-                                          getattr(rotation, "key_clip_ratio", None))
+                                          getattr(rotation, "key_clip_ratio", None),
+                                          self._attention_counters(name))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,
@@ -943,6 +979,14 @@ class AscendRuntimeProvider:
                       scratch_bytes=workspace.geometry.total_bytes,
                       raw_storage_ptr=byte_raw.data_ptr(), gdn_reshape="native")
         return views
+
+    @staticmethod
+    def _attention_counters(name):
+        if os.environ.get("OSCAR_ATTENTION_RUN_ID"):
+            from .attention_observation import worker_observation
+            if name == worker_observation.layer:
+                return worker_observation.device_counts
+        return None
 
     def layer_state(self, name):
         try:

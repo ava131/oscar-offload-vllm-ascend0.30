@@ -6,7 +6,9 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 
 ## vllm-v0.30-release 与 perf 分支的差异
 
-当前候选使用方案 C 之前的 `checkpoint-v0.30@a8b6485`。在 910B4 的 233 条 GSM8K 请求上，PD 合部服务从 v0.23 升到 v0.30 后，原生整轮输出吞吐提高 33.54%，OSCAR 提高 11.26%。[从前缀命中到 FULL attention 的完整讲解](docs/qwen27b_910b4_attention_32k.md) · [批尾补齐、负 slot 与 K/V 量化](docs/qwen27b_910b4_attention_32k.md#current-suffix-slots) · [OSCAR 可借鉴的原生优化](docs/qwen27b_910b4_attention_32k.md#native-ideas-for-oscar)
+当前候选以方案 C 之前的 `checkpoint-v0.30@a8b6485` 为基础，默认启用可移植表第 2、3、4 项。FULL 层可以直接读取符合条件的跨步输入，写核可以在量化前跳过负槽，并按段写入连续的 INT2 历史记录。[三项实现、开关和单轮 AISBench 命令](docs/qwen27b_910b4_attention_32k.md#attention-port-run) · [给本地 DeepSeek 的增量日志分析提示词](docs/qwen27b_910b4_attention_32k.md#attention-port-prompt)
+
+在移植前的 233 条 GSM8K 请求上，910B4 的 PD 合部服务从 v0.23 升到 v0.30 后，原生整轮输出吞吐提高 33.54%，OSCAR 提高 11.26%。[从前缀命中到 FULL attention 的完整讲解](docs/qwen27b_910b4_attention_32k.md) · [批尾补齐、负 slot 与 K/V 量化](docs/qwen27b_910b4_attention_32k.md#current-suffix-slots)
 
 完整重放 5,000 token、按整页命中时，v0.30 单机路径可复用前 4,608 个已验证的 token。v0.23 的 MTP 路径会回退最后一个匹配块。按各自页大小计算，升级后原生可多复用 768 token，OSCAR 可多复用 2,304 token。[5,000-token 算例推导](docs/qwen27b_v023_v030_aisbench_qa.md#prefix-replay-5000)
 
@@ -22,7 +24,7 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 | 前缀缓存 | 联合 FULL/GDN 边界保留最后可读 prompt checkpoint，立即释放路径归还额外页引用 | 按 Ascend standalone 的 EAGLE 查找规则决定可读边界。在 scheduler 构造时绑定 Ascend 最终安装的方法，每个 chunk 交由原生 splitter 最终裁剪。延迟释放时将引用放进同一原生 fence 队列。精确窗口要求命中物理页边界。|
 | GDN、MTP 与采样 | 外部插件修正短 prefill 误判、later-draft 拒绝长度及旧采样器的边界读取 | 发行版处理真实 prefill 与 decode 图分类、拒绝长度更新及采样边界。插件保留逻辑槽位还原、明确 discard 行的遮罩、固定图缓冲，按 release proposer 的参数传递元数据，避免重复扣减拒绝 token。|
 | MTP 紧凑执行 | 只对满足条件的 eager later draft 去除 padding 行，保留真实请求及原有 CV 分段 | 读取 v0.30 的 AscendConfig、TP 通信配置及实际投影层，沿用相同的行选择与张量切片；保留首步、图捕获和 dummy 路径。|
-| Ascend C 与数值 | q1/q4 decode，C4 resident、C16 pipeline，cluster mask 15；INT2 读写、BF16 QK/PV、FP32 softmax/LSE、合并后一次逆旋转 | 同一套核源码、生成器、算子 schema 和调度策略。候选继续选择 `attention_cv_official_resident_cluster4_out`、`attention_cv_official_pipeline_cluster16_out`、`merge_lse_bf16_out`。校准继续使用 per-head center recipe 3、K=.96/V=.92 与 FP32 metadata；定时器沿用 perf 实现。|
+| Ascend C 与数值 | q1/q4 decode，C4 resident、C16 pipeline，cluster mask 15。INT2 读写、BF16 QK/PV、FP32 softmax/LSE、合并后一次逆旋转。 | 候选使用原读核和合并路径。写端新增 `store_aligned_int2_runs_out`，支持负槽提前跳过和同页连续写入。每条压缩记录仍占 144 B，校准使用 per-head center recipe 3、K=.96/V=.92 与 FP32 metadata。 |
 | 编译复用 | 依赖源码、工具链和运行时版本生成缓存签名 | 主机构建签名增加模块化 CANN 版本文件与编译器 include 环境；图缓存另计 Transformers 和 Ascend Triton 版本。|
 
 ### 物理页与精确窗口

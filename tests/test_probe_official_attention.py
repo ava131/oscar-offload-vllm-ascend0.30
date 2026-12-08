@@ -275,11 +275,11 @@ def test_v3_or_incomplete_success_receipts_cannot_certify_v4(failure):
     assert probe.validate_evidence(report)
 
 
-@pytest.mark.parametrize('fault',('mask','merge_flag','parity_missing','parity_duplicate','case_mask'))
-def test_bundle_receipt_binds_actual_mask_and_complete_merge_gate(fault):
-    from tools.serving_variants import variant_config
-    config=variant_config({},'candidate')
+def candidate_receipt(config):
     report=complete_receipt()
+    report['writer_rotation'].update(writer='store_aligned_int2_runs_out',writer_flags=3)
+    report['strided_projection']=dict(status='passed',eager_bitwise=True,changed_input_replay_bitwise=True,
+                                      kv_bypass=True,stable_addresses=True)
     report['runtime_precision']=probe.runtime_precision(config)
     report['operator_families']=probe.operators_for_config(config)
     report['attention_bundle']={'optimization_mask':15,'merge_bf16_output':True,'inverse_copy_elision':True,
@@ -289,12 +289,22 @@ def test_bundle_receipt_binds_actual_mask_and_complete_merge_gate(fault):
         for dim in (64,128,256) for splits in (1,3,6,128)]}
     for row in report['cases']:
         row.update(operator=report['operator_families'][row['family']],optimization_mask=15,merge_bf16_output=True,lazy_acc_init=True)
+    return report
+
+
+@pytest.mark.parametrize('fault',('mask','merge_flag','parity_missing','parity_duplicate','case_mask','writer_mask','stride_replay'))
+def test_bundle_receipt_binds_actual_mask_and_complete_merge_gate(fault):
+    from tools.serving_variants import variant_config
+    config=variant_config({},'candidate')
+    report=candidate_receipt(config)
     assert probe.validate_evidence(report,config)==[]
     if fault=='mask':report['attention_bundle']['optimization_mask']=0
     elif fault=='merge_flag':report['attention_bundle']['merge_bf16_output']=False
     elif fault=='parity_missing':report.pop('merge_bf16_parity')
     elif fault=='parity_duplicate':report['merge_bf16_parity']['cases'][-1]=report['merge_bf16_parity']['cases'][0]
-    else:report['cases'][0]['optimization_mask']=0
+    elif fault=='case_mask':report['cases'][0]['optimization_mask']=0
+    elif fault=='writer_mask':report['writer_rotation']['writer_flags']=1
+    else:report['strided_projection']['changed_input_replay_bitwise']=False
     assert probe.validate_evidence(report,config)
 
 

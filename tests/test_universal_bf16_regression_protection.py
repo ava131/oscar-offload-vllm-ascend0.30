@@ -54,6 +54,10 @@ def without_finite_candidate(path, source):
     # pins below; any unlisted scheduling/math/ABI edit still fails the hash.
     # This round adds separate resident/lazy kernels and an opt-in diagnostic
     # proxy. Reverse reviewed exact hunks before the older pinned overlays.
+    port = json.loads((ROOT / 'tests/fixtures/attention_port_host_overlay.json').read_text())
+    for new, old in port.get(path, []):
+        assert source.count(new) == 1, path
+        source = source.replace(new, old)
     pipeline = json.loads((ROOT / 'tests/fixtures/attention_pipeline_host_overlay.json').read_text())
     for new, old in pipeline.get(path, []):
         assert source.count(new) == 1, path
@@ -139,8 +143,9 @@ def test_candidate_configuration_matches_accepted_performance_base(prefix):
     expected['enable_prefix_caching'] = prefix
     expected['experimental_compact_all_later_mtp'] = True
     expected['experimental_cluster_finite_fastpath'] = True
-    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS
-    expected.update({flag:True for flag in (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS)})
+    from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS
+    from oscar_ascend.attention_options import FLAGS
+    expected.update({flag:True for flag in (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS,*CLUSTER_PIPELINE_FLAGS,*FLAGS.values())})
     assert candidate_config(prefix) == expected
 
 
@@ -220,6 +225,6 @@ def test_candidate_entrypoints_preserve_16k_budget_and_explicit_apc(entry, prefi
     assert option in argv
     assert ("--no-enable-prefix-caching" if prefix else "--enable-prefix-caching") not in argv
     assert report["runtime_selection"]["prefix_caching"] is prefix
-    assert report["runtime_selection"]["aligned_c16_operator"] == "attention_cv_official_perf_cluster16_out"
+    assert report["runtime_selection"]["aligned_c16_operator"] == "attention_cv_official_pipeline_cluster16_out"
     assert "--scheduler-cls" not in argv
     assert candidate_config(prefix)["max_num_batched_tokens"] == 16384

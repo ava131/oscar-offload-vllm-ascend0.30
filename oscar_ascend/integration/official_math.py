@@ -11,6 +11,26 @@ CACHE_FORMAT = "striped_rotated_fp32_v3"
 CONTRACT = "oscar_bf16_attention_v4"
 
 
+def project_inputs(state, metadata, query, key, value, heads, kv_heads, dim, *, allow_strided):
+    workspace = state.workspace
+    n = query.shape[0]
+    q = workspace.projection(query, workspace.query_input, n, heads, dim, allow_strided=allow_strided)
+    k = workspace.projection(key, workspace.key_input, n, kv_heads, dim, allow_strided=allow_strided)
+    v = workspace.projection(value, workspace.value_input, n, kv_heads, dim, allow_strided=allow_strided)
+    if getattr(state, "attention_counters", None) is not None:
+        from ..attention_observation import record_projection
+        routes = []
+        avoided = 0
+        for source, projected in ((query, q), (key, k), (value, v)):
+            if not projected.is_contiguous():
+                routes.append("bypass")
+                avoided += projected.numel() * projected.element_size()
+            else:
+                routes.append("contiguous" if source.is_contiguous() else "copied")
+        record_projection(state, metadata, *routes, avoided)
+    return q, k, v
+
+
 def _center_key(state, key, torch):
     """Archive G19-24/#86: subtract only this TP head's BF16 mean.
 
@@ -52,7 +72,20 @@ def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
     return qr, kbuf[:n], vbuf[:n]
 
 
-def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_kv=None):
+def eager_write_extent(metadata, padded_tokens, main_prefill):
+    """Use the native CPU length proof only for a live target-model prefill."""
+    if not main_prefill or metadata.is_draft or metadata.capture_origin or metadata.dummy_origin:
+        return None
+    active = metadata.num_actual_tokens
+    ends = metadata.current_cumulative
+    if (type(active) is int and 0 < active < padded_tokens and
+            isinstance(ends, tuple) and ends and ends[-1] == active):
+        return active
+    return None
+
+
+def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_kv=None,
+                  eager_active_tokens=None):
     import torch
     n, _, dim = key.shape
     if state.cache_format != CACHE_FORMAT:
@@ -70,12 +103,26 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
     k_clip = getattr(state, "key_clip_ratio", None)
     if k_clip is None:
         k_clip = float(config.get("k_clip_ratio", .96))
-    ops.store_aligned_int2_out(kr, vr, kr, vr, slots, positions,
+    from ..attention_options import writer_flags, writer_selection
+    flags = writer_flags(config)
+    if flags & 1 and eager_active_tokens is not None and eager_active_tokens < n:
+        # The caller validated the eager main-prefill CPU cumulative lengths.
+        # The regular post-store guard still rejects any live slot in the tail.
+        active = eager_active_tokens
+        if type(active) is not int or active <= 0:
+            raise OscarReadinessError("invalid active length for eager history write")
+        state.workspace.store_status[active:n].copy_((slots[active:n] >= 0)[:, None])
+        from ..attention_observation import record_crop
+        record_crop(state, n - active, key.shape[1])
+        kr, vr, slots, positions = kr[:active], vr[:active], slots[:active], positions[:active]
+        n = active
+    extra = (flags, getattr(state, "attention_counters", None)) if flags else ()
+    getattr(ops, writer_selection(config))(kr, vr, kr, vr, slots, positions,
         state.raw, state.window_key, state.window_value, state.window_tags,
         state.workspace.store_status[:n], state.spec.block_size, state.num_blocks,
         state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
         state.snapshots.sink_tokens, state.snapshots.ring_tokens,
-        k_clip, float(config.get("v_clip_ratio", .92)))
+        k_clip, float(config.get("v_clip_ratio", .92)), *extra)
 
 
 def finalize_rounded_output(ops, state, rounded, lse, output):

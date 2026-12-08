@@ -15,6 +15,7 @@
 #include "include/oscar_rotation_launch.h"
 #include "include/oscar_rotation_vector_init_launch.h"
 #include "include/oscar_aligned_store_launch.h"
+#include "include/oscar_aligned_store_runs_launch.h"
 
 namespace {
 constexpr int64_t kLimit=std::numeric_limits<int64_t>::max();
@@ -83,11 +84,13 @@ void RawView(const at::Tensor& raw,const at::Tensor& owner,int64_t blocks,int64_
       && raw.stride(0)>=Product(rows,row,"raw page elements"),name," invalid page strides");
   TORCH_CHECK(raw.stride(0)%16==0,"raw BF16 page stride must be 32-byte aligned");
 }
-void StoreAligned(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,
+template<bool Runs>
+void StoreAlignedImpl(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,
     const at::Tensor& rv,const at::Tensor& slots,const at::Tensor& positions,
     at::Tensor packed,at::Tensor rawKey,at::Tensor rawValue,at::Tensor tags,
     at::Tensor status,int64_t blockTokens,int64_t blocks,int64_t offset,
-    int64_t pageStride,int64_t sink,int64_t recent,double kClip,double vClip) {
+    int64_t pageStride,int64_t sink,int64_t recent,double kClip,double vClip,
+    int64_t flags,const std::optional<at::Tensor>& counters) {
   const int32_t dtype=Input(key);Tensor(value,key,key.scalar_type(),"value");
   TORCH_CHECK(value.sizes()==key.sizes(),"K/V must share [N,H,D]");
   TORCH_CHECK(dtype==2,"aligned store requires BF16 rotated/original inputs");
@@ -130,14 +133,47 @@ void StoreAligned(const at::Tensor& key,const at::Tensor& value,const at::Tensor
     NoOverlap(Bytes(source),packedActive);NoOverlap(source,status);
     NoOverlap(source,rawKey);NoOverlap(source,rawValue);NoOverlap(source,tags);
   }
+  if constexpr (Runs) {
+    TORCH_CHECK(flags>=0 && flags<=3,"writer flags must be in [0,3]");
+    if (counters.has_value()) {
+      const at::Tensor& counts=*counters;
+      Tensor(counts,key,at::kLong,"counters");
+      TORCH_CHECK(counts.dim()==2 && counts.size(0)==32 && counts.size(1)==4 &&
+          reinterpret_cast<uintptr_t>(counts.data_ptr())%32==0,
+          "counters must be aligned int64[32,4]");
+      for (const auto& arg:{key,value,rk,rv,slots,positions,packed,rawKey,rawValue,tags,status})
+        NoOverlap(counts,arg);
+    }
+  }
   if (n==0) return;
   const c10_npu::OptionalNPUGuard guard(key.device());
+  if constexpr (Runs) {
+    // Unobserved layers receive a valid, unused GM address. A separate private
+    // bit selects counter access so an ACL graph never captures a null pointer.
+    oscar_ascend::store_aligned_int2_runs_launch(c10_npu::getCurrentNPUStream().stream(),
+        key.data_ptr(),value.data_ptr(),rk.data_ptr(),rv.data_ptr(),slots.data_ptr(),
+        positions.data_ptr(),packed.data_ptr(),rawKey.data_ptr(),rawValue.data_ptr(),
+        tags.data_ptr(),status.data_ptr(),n,h,d,blockTokens,blocks,offset,pageStride,
+        rawKey.stride(0),rawValue.stride(0),tags.stride(0),sink,recent,
+        static_cast<float>(kClip),static_cast<float>(vClip),
+        static_cast<int32_t>(flags)|(counters.has_value()?4:0),
+        counters.has_value()?counters->data_ptr():status.data_ptr(),Cores(Product(n,h,"rows")));
+    return;
+  }
   oscar_ascend::store_aligned_int2_launch(c10_npu::getCurrentNPUStream().stream(),
       key.data_ptr(),value.data_ptr(),rk.data_ptr(),rv.data_ptr(),slots.data_ptr(),
       positions.data_ptr(),packed.data_ptr(),rawKey.data_ptr(),rawValue.data_ptr(),
       tags.data_ptr(),status.data_ptr(),n,h,d,blockTokens,blocks,offset,pageStride,
       rawKey.stride(0),rawValue.stride(0),tags.stride(0),sink,recent,
       static_cast<float>(kClip),static_cast<float>(vClip),Cores(Product(n,h,"rows")));
+}
+void StoreAligned(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,
+    const at::Tensor& rv,const at::Tensor& slots,const at::Tensor& positions,
+    at::Tensor packed,at::Tensor rawKey,at::Tensor rawValue,at::Tensor tags,
+    at::Tensor status,int64_t blockTokens,int64_t blocks,int64_t offset,
+    int64_t pageStride,int64_t sink,int64_t recent,double kClip,double vClip) {
+  StoreAlignedImpl<false>(key,value,rk,rv,slots,positions,packed,rawKey,rawValue,tags,
+      status,blockTokens,blocks,offset,pageStride,sink,recent,kClip,vClip,0,std::nullopt);
 }
 void CopyQuery(const at::Tensor& input,const at::Tensor& slots,at::Tensor output,at::Tensor status,int64_t cores) {
   const auto dtype=Input(input);
@@ -160,8 +196,13 @@ TORCH_LIBRARY_FRAGMENT(oscar_ascend_ops,m) {
         "Tensor(e!) status, int block_tokens, int blocks, int ssm_offset, int page_stride, int sink_tokens, "
         "int recent_capacity, float k_clip, float v_clip) -> ()");
   m.def("copy_validate_bf16_query_out(Tensor input, Tensor slots, Tensor(a!) output, Tensor(b!) status, int cube_cores) -> ()");
+  m.def("store_aligned_int2_runs_out(Tensor rotated_key, Tensor rotated_value, Tensor original_key, Tensor original_value, "
+        "Tensor slots, Tensor positions, Tensor(a!) packed, Tensor(b!) raw_key, Tensor(c!) raw_value, Tensor(d!) raw_tags, "
+        "Tensor(e!) status, int block_tokens, int blocks, int ssm_offset, int page_stride, int sink_tokens, "
+        "int recent_capacity, float k_clip, float v_clip, int flags, Tensor(f!)? counters) -> ()");
 }
 TORCH_LIBRARY_IMPL(oscar_ascend_ops,PrivateUse1,m) {
   m.impl("store_aligned_int2_out",&StoreAligned);
+  m.impl("store_aligned_int2_runs_out",&StoreAlignedImpl<true>);
   m.impl("copy_validate_bf16_query_out",&CopyQuery);
 }

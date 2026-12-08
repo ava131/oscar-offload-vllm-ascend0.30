@@ -766,6 +766,21 @@ _callbacks = {
 
 
 def _patch_graph_evidence(module):
+    monitoring = bool(os.environ.get("OSCAR_ATTENTION_RUN_ID"))
+
+    def patch_graph(builder):
+        def build(original):
+            inner = builder(original)
+            if not monitoring:
+                return inner
+            from .attention_observation import worker_observation
+            def observed(wrapper, *args, **kwargs):
+                if worker_observation.layer is None:
+                    return inner(wrapper, *args, **kwargs)
+                return worker_observation.graph_call(inner, wrapper, module.get_forward_context(), args, kwargs)
+            return observed
+        _patch(module.ACLGraphWrapper, "__call__", build)
+
     if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
         def internal_graph(original):
             def wrapped(wrapper, *args, **kwargs):
@@ -775,7 +790,7 @@ def _patch_graph_evidence(module):
                 with observer().graph_scope(active, context.batch_descriptor):
                     return original(wrapper, *args, **kwargs)
             return wrapped
-        _patch(module.ACLGraphWrapper, "__call__", internal_graph)
+        patch_graph(internal_graph)
     if os.environ.get("OSCAR_FLIGHT_LOG_DIR"):
         def flight_graph(original):
             def wrapped(wrapper, *args, **kwargs):
@@ -799,10 +814,12 @@ def _patch_graph_evidence(module):
                 return result
             return wrapped
         if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
-            _patch(module.ACLGraphWrapper, "__call__", flight_graph)
+            patch_graph(flight_graph)
     # Native acl_graph.py:138-257 owns the capture/replay branch. Hook only
     # when explicitly collecting probe evidence, not in performance runs.
     if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
+        if monitoring:
+            patch_graph(lambda original: original)
         return
     def observe(original):
         def wrapped(wrapper,*args,**kwargs):
@@ -850,9 +867,8 @@ def _patch_graph_evidence(module):
                                        device_completion="not_established_by_launch")
             return result
         return wrapped
-    _patch(module.ACLGraphWrapper,"__call__",
-           (lambda original: flight_graph(observe(original)))
-           if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else observe)
+    patch_graph((lambda original: flight_graph(observe(original)))
+                if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else observe)
 
 
 _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
@@ -860,6 +876,15 @@ _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 
 def _patch_internal_profile_rpc(module):
     """Flush on serialized native worker RPC, including when inference is idle."""
+    if os.environ.get("OSCAR_ATTENTION_RUN_ID"):
+        from .attention_observation import worker_control
+        cls = module.NPUWorker
+        name = "oscar_attention_observation"
+        if not hasattr(cls, name):
+            setattr(cls, name, worker_control)
+            _patches.append(_Patch(cls, name, None, worker_control, False))
+        elif getattr(cls, name) is not worker_control:
+            raise OscarHookConflictError(f"native worker already owns {name}")
     if not os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
         return
     cls = getattr(module, "NPUWorker", None) or getattr(module, "Worker", None)
@@ -921,6 +946,35 @@ def _patch_internal_profile_rpc(module):
 
 
 _callbacks["vllm_ascend.worker.worker"] = _patch_internal_profile_rpc
+
+
+def _patch_attention_frontend(module):
+    if not os.environ.get("OSCAR_ATTENTION_RUN_ID"):
+        return
+    from .attention_receipt import start_watcher, stop_watcher
+    def start(original):
+        def wrapped(engine, *args, **kwargs):
+            result = original(engine, *args, **kwargs)
+            start_watcher(engine)
+            return result
+        return wrapped
+    def stop(original):
+        def wrapped(engine, *args, **kwargs):
+            stop_watcher(engine)
+            return original(engine, *args, **kwargs)
+        return wrapped
+    def admit(original):
+        async def wrapped(engine, *args, **kwargs):
+            result = await original(engine, *args, **kwargs)
+            engine._oscar_num_admitted = getattr(engine, "_oscar_num_admitted", 0) + 1
+            return result
+        return wrapped
+    _patch(module.AsyncLLM, "_run_output_handler", start)
+    _patch(module.AsyncLLM, "shutdown", stop)
+    _patch(module.AsyncLLM, "add_request", admit)
+
+
+_callbacks["vllm.v1.engine.async_llm"] = _patch_attention_frontend
 
 
 def _apply_callback(callback, module: ModuleType) -> None:

@@ -22,6 +22,7 @@ from .current_attention import (guard_current_slots, native_current_partial,
                                 suppress_current_source_tasks, use_native_current,
                                 write_current_partial)
 from .guard_diag import run_status_guard
+from .official_math import project_inputs
 from .prepare_reuse import (can_reuse_prepare, invalidate_prepare_reuse,
                             mixed_prepare_eligible, prepare_views, registered_prepare_owner,
                             remember_prepared, reused_slots)
@@ -194,9 +195,10 @@ class OscarAttentionImpl(AttentionImpl):
                                             workspace.positions[:n],workspace.slots[:n])
         with phase("prepare", layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
                    source_splits=source_splits, **timing_fields):
-            q = workspace.projection(query, workspace.query_input, n, h, d)
-            k = workspace.projection(key, workspace.key_input, n, hk, d)
-            v = workspace.projection(value, workspace.value_input, n, hk, d)
+            q, k, v = project_inputs(
+                state, attn_metadata, query, key, value, h, hk, d,
+                allow_strided=(official_math and not native_current
+                               and self.provider.config.get("experimental_strided_projection", False)))
             slots = attn_metadata.slot_mapping[:n] if cached_slots is None else cached_slots
             # #157: the metadata builder isolates only explicitly discarded
             # native rows, once per draft step. Invalid live slots must reach
@@ -349,10 +351,15 @@ class OscarAttentionImpl(AttentionImpl):
         # Current K/V was read directly; only now publish the new physical data.
         with phase("phase1_stores", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,
                    requests=attn_metadata.num_reqs, **timing_fields):
+            write_tokens = None
+            if official_math and self.provider.config.get("experimental_skip_negative_slots"):
+                from .official_math import eager_write_extent
+                write_tokens = eager_write_extent(attn_metadata, n, native_prefill_stage)
             store_current(ops, state, k, v, slots, positions,
                           attn_metadata.query_start_loc[:attn_metadata.num_reqs + 1],
                           window_map, self.provider.config,
-                          rotated_kv=(attention_k,attention_v) if official_math else None)
+                          rotated_kv=(attention_k,attention_v) if official_math else None,
+                          eager_active_tokens=write_tokens)
         with phase("status_guard", layer=layer.layer_name, tokens=n,
                    requests=attn_metadata.num_reqs, **timing_fields):
             run_status_guard(ops, f"forward:{layer.layer_name}",

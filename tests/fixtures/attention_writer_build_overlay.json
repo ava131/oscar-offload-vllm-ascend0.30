@@ -1,0 +1,40 @@
+{
+  "csrc/CMakeLists.txt": [
+    [
+      "  kernels/store_aligned_int2_runs.cpp\n",
+      ""
+    ],
+    [
+      "\\\"store_aligned_int2_runs_out\\\", ",
+      ""
+    ]
+  ],
+  "csrc/torch_bindings.cpp": [
+    [
+      "\"store_aligned_int2_runs_out\", ",
+      ""
+    ]
+  ],
+  "csrc/aligned_store_bindings.cpp": [
+    [
+      "#include \"include/oscar_rotation_vector_init_launch.h\"\n#include \"include/oscar_aligned_store_launch.h\"\n#include \"include/oscar_aligned_store_runs_launch.h\"\n\nnamespace {\n",
+      "#include \"include/oscar_rotation_vector_init_launch.h\"\n#include \"include/oscar_aligned_store_launch.h\"\n\nnamespace {\n"
+    ],
+    [
+      "  TORCH_CHECK(raw.stride(0)%16==0,\"raw BF16 page stride must be 32-byte aligned\");\n}\ntemplate<bool Runs>\nvoid StoreAlignedImpl(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,\n    const at::Tensor& rv,const at::Tensor& slots,const at::Tensor& positions,\n    at::Tensor packed,at::Tensor rawKey,at::Tensor rawValue,at::Tensor tags,\n    at::Tensor status,int64_t blockTokens,int64_t blocks,int64_t offset,\n    int64_t pageStride,int64_t sink,int64_t recent,double kClip,double vClip,\n    int64_t flags,const std::optional<at::Tensor>& counters) {\n  const int32_t dtype=Input(key);Tensor(value,key,key.scalar_type(),\"value\");\n  TORCH_CHECK(value.sizes()==key.sizes(),\"K/V must share [N,H,D]\");\n",
+      "  TORCH_CHECK(raw.stride(0)%16==0,\"raw BF16 page stride must be 32-byte aligned\");\n}\nvoid StoreAligned(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,\n    const at::Tensor& rv,const at::Tensor& slots,const at::Tensor& positions,\n    at::Tensor packed,at::Tensor rawKey,at::Tensor rawValue,at::Tensor tags,\n    at::Tensor status,int64_t blockTokens,int64_t blocks,int64_t offset,\n    int64_t pageStride,int64_t sink,int64_t recent,double kClip,double vClip) {\n  const int32_t dtype=Input(key);Tensor(value,key,key.scalar_type(),\"value\");\n  TORCH_CHECK(value.sizes()==key.sizes(),\"K/V must share [N,H,D]\");\n"
+    ],
+    [
+      "    NoOverlap(source,rawKey);NoOverlap(source,rawValue);NoOverlap(source,tags);\n  }\n  if constexpr (Runs) {\n    TORCH_CHECK(flags>=0 && flags<=3,\"writer flags must be in [0,3]\");\n    if (counters.has_value()) {\n      const at::Tensor& counts=*counters;\n      Tensor(counts,key,at::kLong,\"counters\");\n      TORCH_CHECK(counts.dim()==2 && counts.size(0)==32 && counts.size(1)==4 &&\n          reinterpret_cast<uintptr_t>(counts.data_ptr())%32==0,\n          \"counters must be aligned int64[32,4]\");\n      for (const auto& arg:{key,value,rk,rv,slots,positions,packed,rawKey,rawValue,tags,status})\n        NoOverlap(counts,arg);\n    }\n  }\n  if (n==0) return;\n  const c10_npu::OptionalNPUGuard guard(key.device());\n  if constexpr (Runs) {\n    // Unobserved layers receive a valid, unused GM address. A separate private\n    // bit selects counter access so an ACL graph never captures a null pointer.\n    oscar_ascend::store_aligned_int2_runs_launch(c10_npu::getCurrentNPUStream().stream(),\n        key.data_ptr(),value.data_ptr(),rk.data_ptr(),rv.data_ptr(),slots.data_ptr(),\n        positions.data_ptr(),packed.data_ptr(),rawKey.data_ptr(),rawValue.data_ptr(),\n        tags.data_ptr(),status.data_ptr(),n,h,d,blockTokens,blocks,offset,pageStride,\n        rawKey.stride(0),rawValue.stride(0),tags.stride(0),sink,recent,\n        static_cast<float>(kClip),static_cast<float>(vClip),\n        static_cast<int32_t>(flags)|(counters.has_value()?4:0),\n        counters.has_value()?counters->data_ptr():status.data_ptr(),Cores(Product(n,h,\"rows\")));\n    return;\n  }\n  oscar_ascend::store_aligned_int2_launch(c10_npu::getCurrentNPUStream().stream(),\n      key.data_ptr(),value.data_ptr(),rk.data_ptr(),rv.data_ptr(),slots.data_ptr(),\n",
+      "    NoOverlap(source,rawKey);NoOverlap(source,rawValue);NoOverlap(source,tags);\n  }\n  if (n==0) return;\n  const c10_npu::OptionalNPUGuard guard(key.device());\n  oscar_ascend::store_aligned_int2_launch(c10_npu::getCurrentNPUStream().stream(),\n      key.data_ptr(),value.data_ptr(),rk.data_ptr(),rv.data_ptr(),slots.data_ptr(),\n"
+    ],
+    [
+      "      static_cast<float>(kClip),static_cast<float>(vClip),Cores(Product(n,h,\"rows\")));\n}\nvoid StoreAligned(const at::Tensor& key,const at::Tensor& value,const at::Tensor& rk,\n    const at::Tensor& rv,const at::Tensor& slots,const at::Tensor& positions,\n    at::Tensor packed,at::Tensor rawKey,at::Tensor rawValue,at::Tensor tags,\n    at::Tensor status,int64_t blockTokens,int64_t blocks,int64_t offset,\n    int64_t pageStride,int64_t sink,int64_t recent,double kClip,double vClip) {\n  StoreAlignedImpl<false>(key,value,rk,rv,slots,positions,packed,rawKey,rawValue,tags,\n      status,blockTokens,blocks,offset,pageStride,sink,recent,kClip,vClip,0,std::nullopt);\n}\nvoid CopyQuery(const at::Tensor& input,const at::Tensor& slots,at::Tensor output,at::Tensor status,int64_t cores) {\n  const auto dtype=Input(input);\n",
+      "      static_cast<float>(kClip),static_cast<float>(vClip),Cores(Product(n,h,\"rows\")));\n}\nvoid CopyQuery(const at::Tensor& input,const at::Tensor& slots,at::Tensor output,at::Tensor status,int64_t cores) {\n  const auto dtype=Input(input);\n"
+    ],
+    [
+      "        \"int recent_capacity, float k_clip, float v_clip) -> ()\");\n  m.def(\"copy_validate_bf16_query_out(Tensor input, Tensor slots, Tensor(a!) output, Tensor(b!) status, int cube_cores) -> ()\");\n  m.def(\"store_aligned_int2_runs_out(Tensor rotated_key, Tensor rotated_value, Tensor original_key, Tensor original_value, \"\n        \"Tensor slots, Tensor positions, Tensor(a!) packed, Tensor(b!) raw_key, Tensor(c!) raw_value, Tensor(d!) raw_tags, \"\n        \"Tensor(e!) status, int block_tokens, int blocks, int ssm_offset, int page_stride, int sink_tokens, \"\n        \"int recent_capacity, float k_clip, float v_clip, int flags, Tensor(f!)? counters) -> ()\");\n}\nTORCH_LIBRARY_IMPL(oscar_ascend_ops,PrivateUse1,m) {\n  m.impl(\"store_aligned_int2_out\",&StoreAligned);\n  m.impl(\"store_aligned_int2_runs_out\",&StoreAlignedImpl<true>);\n  m.impl(\"copy_validate_bf16_query_out\",&CopyQuery);\n}\n",
+      "        \"int recent_capacity, float k_clip, float v_clip) -> ()\");\n  m.def(\"copy_validate_bf16_query_out(Tensor input, Tensor slots, Tensor(a!) output, Tensor(b!) status, int cube_cores) -> ()\");\n}\nTORCH_LIBRARY_IMPL(oscar_ascend_ops,PrivateUse1,m) {\n  m.impl(\"store_aligned_int2_out\",&StoreAligned);\n  m.impl(\"copy_validate_bf16_query_out\",&CopyQuery);\n}\n"
+    ]
+  ]
+}
