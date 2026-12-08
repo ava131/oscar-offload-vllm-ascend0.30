@@ -779,7 +779,7 @@ class AscendRuntimeProvider:
         if self._request_windows and full_names != set(self._request_window_layers):
             raise OscarReadinessError("native FULL specs omit or add registered request-window layers")
         if (os.environ.get("OSCAR_ATTENTION_RUN_ID")
-                and getattr(runner.parallel_config, "num_ubatches", 1) == 1):
+                and not getattr(runner.parallel_config, "use_ubatching", False)):
             from .attention_observation import bind_sample_layer
             target_names = [name for name in full_names if canonical_rotation_name(name) is not None]
             bind_sample_layer(target_names, runner.device)

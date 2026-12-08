@@ -48,11 +48,12 @@ def make_summary(receipt, sample, admitted, options):
         errors.add("invalid_or_failed_client_receipt")
     elif failed or success != admitted:
         errors.add("request_coverage_mismatch")
-    if not sample.get("opt2") or sum(sample.get("opt2", {}).get(f"q_{r}", 0)
-                                      for r in ("contiguous", "bypass", "copied")) == 0:
-        errors.add("no_target_projection_observed")
-    if (options["3"] or options["4"]) and not sample.get("visited_writer_records"):
-        errors.add("no_target_writer_observed")
+    if not sample.get("error"):
+        routes = sample.get("opt2") or {}
+        if not any(routes.get(f"q_{r}", 0) for r in ("contiguous", "bypass", "copied")):
+            errors.add("no_target_projection_observed")
+        if (options["3"] or options["4"]) and not sample.get("visited_writer_records"):
+            errors.add("no_target_writer_observed")
     projection_errors = {"no_target_projection_observed", "unobserved_projection_graph"}
     writer_errors = {"invalid_writer_counters", "no_target_writer_observed"}
     common_errors = errors - projection_errors - writer_errors

@@ -17,6 +17,8 @@
 
 # 症状速查表（报错关键字 → 条目编号）
 
+- `sample_layer_unavailable`、`layer=null`、三项 attention 计数均缺失，见 #178。
+
 - native_exact交付后质量单轮38.58/44.19/35.71/38.58、API1173.43秒，用户要求弃用：见 #174；仅记录实测反馈，未将局部反例确认为现场全部根因。
 
 - 32K/64K性能通过，但127条PC质量集十轮top3四项仍落后：见 #173，原无历史精确current路径的额外旋转误差与native_exact政策。
@@ -28902,3 +28904,9 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 源码问题：无session的eager warmup绑定了永久stream身份，控制RPC的发布流也被当作模型提交流检查。修复将start/stop作为串行worker上的控制边界，发布前后device synchronize；start清理旧身份，首个采样模型step绑定stream，采样中仍拒绝第二提交流。停用前排空设备工作再发布disabled并排空，之后读取bank。start发布失败不安装session，native profiler启动后诊断失败则调用原生stop回滚。只改变显式诊断路径，不改生产核、图buffer地址、调度或数学。
 
 验证：50项主机测试通过，包括RPC与模型流不同、采样中换流拒绝、失败发布及两种native profile API回滚。未连接真机，现场start/stop与thread callback警告仍待验证。
+
+## [178] 真机条目（2026-12-08）· v0.30 默认微批配置遗漏 TP0 的 FULL 层采样
+
+用户转述的 910B4 摘要记录 `run_id=feb16c6d9d644747ac34cb9d7dd9ae6b`、`benchmark_id=068e2ef8-e9d6-4aed-b64b-93cec8b9633b`、`layer=null`，三项均为 `enabled=true`、`coverage=unavailable`。错误包含 `sample_layer_unavailable`、`no_target_projection_observed` 和 `no_target_writer_observed`。AISBench 完成 233 条请求，用时 1492.3685 秒。用户另附的服务日志属于 `95c7d51fa1254f978b0a6ff921888351`。
+
+主机复现确认，vLLM 0.30 默认关闭微批时，旧代码的 `num_ubatches == 1` 判断跳过了绑定。修复后按上游 `use_ubatching` 决定是否绑定。客户端在握手时显示 FULL 层名或不可用原因及本轮服务日志路径。本次故障影响工作量计数；现场缺少可用于逐项归因的数据。[实测解读与计数口径](docs/qwen27b_910b4_attention_32k.md#attention-port-run)

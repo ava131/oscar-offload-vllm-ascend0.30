@@ -67,6 +67,7 @@ def wait_for(path, identity, timeout):
 
 
 def run(directory, command, timeout):
+    directory = directory.resolve()
     manifest = json.loads((directory / "attention-observation.json").read_text())
     run_id = manifest["run_id"]
     if manifest.get("schema") != 1 or not isinstance(run_id, str) or not run_id:
@@ -86,6 +87,14 @@ def run(directory, command, timeout):
             ready = wait_for(directory / "attention-ready.json", identity, timeout)
             if ready.get("status") != "ready":
                 raise RuntimeError(f"service could not open observation window: {ready}")
+            layer = ready.get("layer")
+            if layer:
+                detail = f"layer={layer} tp_rank={ready.get('tp_rank')}"
+            else:
+                reason = ready.get("observation_error", "sample_layer_unavailable")
+                detail = f"coverage=unavailable reason={reason}"
+            print(f"[oscar] AISBENCH_OBSERVATION run_id={run_id} benchmark_id={identity['benchmark_id']} "
+                  f"{detail} serve_log={directory / 'serve.log'}", flush=True)
             with client_log.open("x", encoding="utf-8") as log:
                 with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       text=True, encoding="utf-8", errors="replace", start_new_session=True) as child:

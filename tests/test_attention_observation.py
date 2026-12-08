@@ -1,13 +1,62 @@
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from oscar_ascend import attention_observation as ao
 from oscar_ascend import attention_receipt as ar
 from oscar_ascend.integration.dummy_context import native_dummy_run
+from oscar_ascend.runtime import AscendRuntimeProvider
 from tools.phase import atomic_json
+from test_runtime_native import definitions
+
+
+@pytest.mark.parametrize("ubatch_size,enable_dbo,rank,observe", [
+    (0, False, 0, True), (1, False, 0, True), (2, False, 0, False),
+    (0, True, 0, False), (0, False, 1, False),
+])
+def test_release_worker_binds_target_layer_before_control(monkeypatch, ubatch_size, enable_dbo, rank, observe):
+    native = definitions("references/vllm-v0.30.0/vllm/config/parallel.py", "observation_parallel",
+                         set(), {}, monkeypatch, methods=[("ParallelConfig", "num_ubatches"),
+                                                         ("ParallelConfig", "use_ubatching")])
+    class Parallel:
+        num_ubatches = native.num_ubatches
+        use_ubatching = native.use_ubatching
+
+    parallel = Parallel()
+    parallel.ubatch_size, parallel.enable_dbo = ubatch_size, enable_dbo
+    runner = SimpleNamespace(parallel_config=parallel, device="cpu")
+    monkeypatch.setenv("OSCAR_ATTENTION_RUN_ID", "service")
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_tensor_model_parallel_rank=lambda: rank))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=lambda device: None), raising=False)
+    monkeypatch.setattr(ao, "worker_observation", ao.WorkerObservation())
+    # Supply transformed FULL specs at the worker's post-conversion seam.
+    class Full:
+        pass
+    monkeypatch.setitem(sys.modules, "oscar_ascend.integration.specs", SimpleNamespace(
+        transform_native_specs=lambda specs, **kwargs: specs, OscarFullAttentionSpec=Full))
+    provider = AscendRuntimeProvider({})
+    monkeypatch.setattr(provider, "_snapshot_layout", lambda spec: None)
+    first = "language_model.model.layers.3.self_attn.attn"
+    later = "language_model.model.layers.11.self_attn.attn"
+    draft = "mtp.layers.0.self_attn.attn"
+    provider.transform_kv_cache_specs(runner, {later: Full(), draft: Full(), first: Full(), "gdn": object()})
+
+    started = ao.worker_control(None, "begin", "service", "trial")
+    assert provider._attention_counters(draft) is provider._attention_counters(later) is None
+    if observe:
+        assert started == {"layer": first, "tp_rank": 0}
+        sampled = provider._attention_counters(first)
+        assert sampled is ao.worker_observation.device_counts
+        sampled[0] += torch.tensor([1, 4, 2, 5])
+        report = ao.worker_control(None, "end", "service", "trial")
+        assert report["layer"] == first and report["visited_writer_records"] == 5
+    else:
+        assert provider._attention_counters(first) is None
+        assert started == (None if rank else {"error": "sample_layer_unavailable"})
 
 
 def test_capture_and_replay_charge_actual_submissions_and_live_slots(monkeypatch):

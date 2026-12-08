@@ -253,6 +253,12 @@ python -m tools.attention_benchmark --run-dir <共享的本次服务日志目录
 
 三项计数只覆盖日志中标明的 **TP rank 0、目标模型的一个 FULL 层**。同一轮用 `run_id` 和 `benchmark_id` 配对。完整窗口中的 0 表示该层实际省下的对应工作量为零；`unavailable` 表示观测不完整。新旧负载可比时可以计算组合改动的实测整轮差值。单轮全开只提供这一组耗时，逐项 E2E 秒数记为 `unmeasured`。
 
+**12 月 8 日的 233 条 GSM8K 实测。** 用户提供的客户端日志摘要显示，旧 O30 用时 1499.4877 秒，新 O30 用时 1492.3685 秒，两轮均成功生成 119296 个 token。两次测量相差 7.1192 秒（0.475%）。新轮摘要的 `run_id` 以 `feb16c6d` 开头，所附服务日志的 ID 以 `95c7d51f` 开头。后者的命中率、Running、Waiting 和 MTP 接受率只能用于后者。新轮摘要记录了三个开关均已启用、`layer=null`、三项 `coverage=unavailable`。这组数据无法区分优化收益与轮间波动。
+
+**计数缺失的原因和修复。** vLLM 0.30 默认关闭微批，此时 `use_ubatching=False`、`num_ubatches=0`。旧采样代码仅在 `num_ubatches == 1` 时给 TP0 绑定 FULL 层。按上游默认配置可以复现 `sample_layer_unavailable`。修复后的代码按 `use_ubatching` 判断。在客户端从其他目录运行 AISBench 时，同一个包装器会在首个请求前打印 `AISBENCH_OBSERVATION`，给出采样层、TP rank 和对应的 `serve_log` 路径。采样不可用时，该行显示具体原因，客户端继续测量整轮耗时。[上游微批定义](../references/vllm-v0.30.0/vllm/config/parallel.py#L596) · [采样层绑定](../oscar_ascend/runtime.py#L781)
+
+读修复后的结果时，先核对 `coverage`。覆盖完整时，第 2 项查看 `avoided_explicit_copy_bytes`。Qwen 的融合 MRoPE 分支直接生成连续 Q/K/V，该分支原本就无需复制。第 3 项查看 `avoided_kv_quant_calls`，只有本步实际裁掉行或写核收到负槽才会产生节省。第 4 项查看 `avoided_history_dma`，离散写入和跨页写入都会截断可合并段。三个计数分别表示字节、量化次数和搬运次数。已有同条件对照轮次时，例如比较 `2,3` 和 `2,3,4`，整轮时间差可用于估计第 4 项在前两项已开启时的增量收益。[上游 Q/K/V 分配](../references/vllm-ascend-v0.30.0/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_mrope.py#L322)
+
 <a id="attention-port-prompt"></a>
 
 ### 交给本地 DeepSeek 的增量比较提示词
@@ -260,7 +266,7 @@ python -m tools.attention_benchmark --run-dir <共享的本次服务日志目录
 ```text
 请读取本地工作目录中的新旧 OSCAR v0.30 服务日志和 AISBench 客户端日志；如果有 attention-summary.json，也一起读取。只比较本次三项改动前后的同一批 233 条 GSM8K 长请求。先用日志验证身份和工作量；如新数据集不同，单列并只和相同数据集的旧日志配对。排除以前的 228 条实验。有同负载原生 vLLM 日志时另列参考，版本升级收益与本次三项合并收益分别计算。每个关键数字附文件名和行号，JSON 附字段路径。缺失填“未记录”。
 
-1. 列出各次运行的日期、软件/算子版本、开关、PD 合部、TP、前缀缓存、MTP、token 预算、并发、请求/成功/失败数、输入和输出 token、预热及可核实的请求顺序。新服务用 ATTENTION_RUN、attention_opt、attention_aisbench 的 run_id 和 benchmark_id 对齐客户端。标出影响比较的差异。
+1. 列出各次运行的日期、软件/算子版本、开关、PD 合部、TP、前缀缓存、MTP、token 预算、并发、请求/成功/失败数、输入和输出 token、预热及可核实的请求顺序。用客户端 AISBENCH_BEGIN 或 AISBENCH_OBSERVATION 的 run_id 对齐服务 ATTENTION_RUN，用 benchmark_id 对齐本轮摘要。服务 ID 不同时，单列该服务的运行记录，本次负载的前缀命中率、Running、Waiting 和 MTP 只引用匹配目录里的日志。
 2. 用 Common Metric 的 Benchmark Duration 统一换算秒。表列旧/新耗时、旧减新节省秒数、耗时降幅、旧/新加速比和整轮输出 token/s，并用生成 token 总数除以总秒数复算吞吐。历史 OSCAR v0.30 的 233 条结果约为 1499.49 s、119296 个输出 token；只有在旧文件中核对后才用作基线。PD 合部的 TTFT、TPOT 只作背景。
 3. 各用一行解释 attention_opt=2/3/4。第 2 项列 Q/K/V 的 contiguous、bypass、copied 和省去的显式复制字节。第 3 项列调用前裁掉的 token 行、核内跳过的负槽记录和省掉的 K/V 量化次数。第 4 项列历史记录数、实际 DMA 数、两者之差及减少比例。注明层名与 rank，区分 enabled、实测 0、coverage=unavailable。旧日志缺计数时保留空值。不要把次数或字节换算成秒，不要乘以层数或 TP 数。
 4. 对比两轮可取得的前缀复用统计。累计本地命中/查询 token 与每 10 s 的滚动命中率分开列，注明时间或请求覆盖率。必要时附 Running、Waiting 与 MTP 接受率，用于识别负载差异。

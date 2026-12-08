@@ -40,6 +40,8 @@ def test_unsupported_row_layout_uses_existing_contiguous_buffer():
     w, _ = centered_state(n=4)
     fused = torch.arange(4 * 768).reshape(4, 768).bfloat16()
     aliases_query_scratch = w.query_input.view(4, -1)[:, :256]
+    # The workspace uses empty buffers. Give the alias finite, distinct rows.
+    aliases_query_scratch.copy_(fused[:, :256])
     for source in (fused[:, 1:257], fused[:, :512:2], fused[:1, :256].expand(4, -1),
                    fused.as_strided((4, 256), (128, 1)),
                    fused.as_strided((4, 256), (321, 1)), aliases_query_scratch):

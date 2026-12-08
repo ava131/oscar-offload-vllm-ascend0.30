@@ -56,19 +56,41 @@ def test_benchmark_time_and_counts():
             bench.benchmark_metrics(table.splitlines())
 
 
-def test_client_window_with_shared_service(tmp_path):
+@pytest.mark.parametrize("worker_fields,expected", [
+    ({"layer": "model.layers.3.self_attn.attn", "tp_rank": 0}, "layer=model.layers.3.self_attn.attn tp_rank=0"),
+    ({"observation_error": "sample_layer_unavailable"}, "coverage=unavailable reason=sample_layer_unavailable"),
+])
+def test_client_window_with_shared_service(tmp_path, capsys, worker_fields, expected):
     atomic_json(tmp_path / "attention-observation.json", {"run_id":"service-A", "schema":1})
     def service():
         start = bench.wait_for(tmp_path/"attention-begin.json", {"run_id":"service-A"}, 10)
-        atomic_json(tmp_path/"attention-ready.json", {**start, "status":"ready"})
+        atomic_json(tmp_path/"attention-ready.json", {**start, "status":"ready", **worker_fields})
         end = bench.wait_for(tmp_path/"attention-end.json", start, 10)
         assert end["duration_s"] == 2 and end["status"] == "complete"
-        atomic_json(tmp_path/"attention-summary.json", {**start, "status":"complete"})
+        status = "unavailable" if "observation_error" in worker_fields else "complete"
+        atomic_json(tmp_path/"attention-summary.json", {**start, "status":status})
     worker = threading.Thread(target=service, daemon=True)
     worker.start()
     assert bench.main(["--run-dir", str(tmp_path), "--", sys.executable, "-c", f"print({TABLE!r})"]) == 0
     worker.join(10)
     assert not worker.is_alive()
     end = json.loads((tmp_path/"attention-end.json").read_text())
+    output = capsys.readouterr().out
+    handshake = (f"AISBENCH_OBSERVATION run_id=service-A benchmark_id={end['benchmark_id']} "
+                 f"{expected} serve_log={tmp_path / 'serve.log'}")
+    assert output.index(handshake) < output.index(TABLE)
     assert end["output_tok_s"] == 512
     assert (tmp_path/f"aisbench-{end['benchmark_id']}.log").read_text().strip() == TABLE
+
+
+def test_failed_sample_reports_worker_error_without_inventing_route_evidence():
+    from oscar_ascend.attention_receipt import make_summary
+
+    receipt = {**bench.benchmark_metrics(TABLE.splitlines()), "run_id": "A", "benchmark_id": "B",
+               "status": "complete"}
+    summary = make_summary(receipt, {"error": "sample_layer_unavailable"}, 2,
+                           dict.fromkeys(("2", "3", "4"), True))
+    assert summary["coverage_errors"] == ["sample_layer_unavailable"]
+    assert summary["coverage"] == dict.fromkeys(("2", "3", "4"), "unavailable")
+    assert summary["benchmark"]["duration_s"] == 2
+    assert all(summary[f"opt{i}"] is None for i in "234")
