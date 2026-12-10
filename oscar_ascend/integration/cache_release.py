@@ -6,6 +6,50 @@ from math import prod
 from .runtime_api import OscarReadinessError
 
 
+def init_release_zero_meta(runner, original, layers):
+    """#127/#128: OSCAR exposes physical pages, not native kernel subblocks.
+
+    Keep native zeroing for other attention layers. Its ratio expansion must
+    never run on the already-physical packed view or the exact-window slabs.
+    """
+    components = []
+    blocks = runner.kv_cache_config.num_blocks
+    for name, state in layers.items():
+        for tensor, fill in ((state.packed, 0), (state.window_key, 0),
+                             (state.window_value, 0), (state.window_tags, -1)):
+            if tensor.shape[0] != blocks:
+                raise OscarReadinessError(f"{name}: zeroing requires physical-page OSCAR views")
+            components.append((tensor, fill))
+    previous = runner.runner_only_attn_layers
+    runner.runner_only_attn_layers = set(previous) | set(layers)
+    try:
+        result = original(runner)
+    finally:
+        runner.runner_only_attn_layers = previous
+    runner._oscar_zero_components = tuple(components)
+    return result
+
+
+def zero_release_cache_blocks(runner, block_ids, original):
+    """Clear only allocated physical pages, before offload restore/forward.
+
+    #37-49/#127/#128: preserve other pages and GDN slabs; invalidate exact
+    tags on reuse. Tensor addresses stay fixed and work stays on native stream.
+    """
+    components = getattr(runner, "_oscar_zero_components", ())
+    if not components or not block_ids:
+        return original(runner, block_ids)
+    blocks = runner.kv_cache_config.num_blocks
+    if any(type(i) is not int or not 0 <= i < blocks for i in block_ids):
+        raise OscarReadinessError("OSCAR zero page ID exceeds physical pool")
+    import torch
+    indices = torch.tensor(block_ids, dtype=torch.int64, device=runner.device)
+    result = original(runner, block_ids)
+    for tensor, fill in components:
+        tensor.index_fill_(0, indices, fill)
+    return result
+
+
 def align_hybrid_cache(platform_cls, config, backend_cls, original):
     """Budget the OSCAR padding before cache specs and scheduler pools are built."""
     from .backend import OscarAttentionBackend

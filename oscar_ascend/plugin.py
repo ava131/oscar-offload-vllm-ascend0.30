@@ -184,6 +184,23 @@ def _patch_runner(module: ModuleType) -> None:
     _patch(cls, "_allocate_kv_cache_tensors", allocate)
     _patch(cls, "_reshape_kv_cache_tensors", reshape)
     _patch(cls, "_dummy_run", dummy_run)
+    if release_runner and hasattr(cls, "_init_kv_zero_meta") and hasattr(cls, "_zero_block_ids"):
+        # #127/#128: native zeroer expands virtual128 blocks, whereas OSCAR
+        # packed/window tensors already use physical pages. Do not expand twice.
+        def zero_meta(original):
+            def wrapped(runner):
+                from .integration.cache_release import init_release_zero_meta
+                return init_release_zero_meta(runner, original, require_runtime().layers)
+            return wrapped
+
+        def zero_blocks(original):
+            def wrapped(runner, block_ids):
+                from .integration.cache_release import zero_release_cache_blocks
+                return zero_release_cache_blocks(runner, block_ids, original)
+            return wrapped
+
+        _patch(cls, "_init_kv_zero_meta", zero_meta)
+        _patch(cls, "_zero_block_ids", zero_blocks)
 
     def classified_dispatch(original):
         signature = inspect.signature(original)
