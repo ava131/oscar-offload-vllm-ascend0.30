@@ -9,6 +9,8 @@ Evidence: native scheduler.py:_mamba_block_aligned_split used CacheConfig's
 768 after OSCAR changed FULL to 2304; AscendMambaManager queries the LCM.
 Archive #37-49/#171: retain the existing prompt checkpoint with native pool
 references until its request is freed. Never copy or manufacture GDN states.
+Archive #179: a private offload restore can start inside a native state block.
+Materialize its next boundary before the running page can receive that hash.
 """
 
 from dataclasses import dataclass
@@ -158,13 +160,22 @@ def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
                 + num_external_computed_tokens)
     if num_new_tokens <= 0 or computed >= max(request.num_prompt_tokens, request.num_tokens - 1):
         return None  # Preserve the original normal-decode exclusion.
-    # Local hybrid hits and normal preemption start on native state blocks.
-    # Streaming/external partial states need their original state protocol:
-    # rounding 2300 up to 2304 would create a new warm q4 speculative fold.
     # Encoder scheduling has already constrained indivisible input spans;
     # do not apply a second, different splitter to those spans here.
-    if computed % policy.state_block_tokens or getattr(request, "has_encoder_inputs", False):
+    if getattr(request, "has_encoder_inputs", False):
         return None
+    if computed % policy.state_block_tokens:
+        # A private swap can restore any committed position, e.g. 25278.
+        # The kv_both consumer splitter returns early for a computed prefix.
+        # Crossing 25344 without stopping leaves the old running page holding
+        # state(25278), while MambaManager can hash it as state(25344).
+        # Finish that state block before moving to a later running page.
+        # A single real tail token may have native 1+K verifier padding; keep
+        # that complete window, whose speculative rows are not prompt work.
+        if request.num_tokens - computed <= 1:
+            return None
+        boundary = (computed // policy.state_block_tokens + 1) * policy.state_block_tokens
+        return min(num_new_tokens, boundary - computed)
     terminal = policy.terminal_position(request.num_tokens)
     if computed >= terminal:
         return None  # Keep native tail/state alignment after the joint checkpoint.

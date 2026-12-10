@@ -10,6 +10,8 @@ Archive #157-160: greedy sampling hooks keep masked rows outside the writer
 without changing random probabilities or the frozen device kernels.
 Archive #26/#127/#128: prefix checkpoints follow actual FULL/GDN alignment,
 without changing state layouts, scheduler class, token budget or native files.
+Archive #171/#179: custom offload fences the previous GDN writer before page
+copies, zeroing, block-table commit and asynchronous restore can reuse bytes.
 """
 
 import functools
@@ -263,6 +265,9 @@ def _patch_runner(module: ModuleType) -> None:
     def updated(original):
         def wrapped(runner, scheduler_output):
             provider = require_runtime()
+            if getattr(provider, "_offload_runner", None) is runner:
+                from .offload.state import fence_cache_reuse
+                fence_cache_reuse(runner)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)

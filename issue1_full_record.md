@@ -28918,3 +28918,16 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 本地确认一个相关的源码时序缺口：原生后处理先记录 num_accepted_tokens_event，自写 tracker 随后在 global_stream 克隆 num_computed_tokens 和 accepted counters。下一轮输入准备只等原生事件即可覆盖源缓冲；tracker 私有 ready_event 只能约束副本读取，未约束原始计数复用。对暂未继续执行、仍保留记录的请求，可能保存错误游标及 GDN accepted-state 列。
 
 修复在计数克隆后重录同一原生事件，把已有消费者等待延伸到外部读取完成；不加新的 host 同步，不改 MTP、图模式、异步 offload 策略或 CANN 源。延迟队列反例运行真实 tracker/resolve：删除事件延伸时应为102的游标变106、GDN列2变4；修复保留102/列2。此为 CPU 队列契约证据，不冒充 NPU 调度复现或该次 Trap 唯一根因。详见 docs/issue1_compatibility_audit.md。
+
+## [180] 真机回传（2026-12-10）· KV近满后多次换出恢复，再次同签名Trap
+
+原文：[issue #1 新评论](https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1#issuecomment-7585707840)。日志目录为 `20261210T115849.447040Z`：Running从4增加至27、KV占用从12.1%升至99.2%；12:12:53首次记录25278-token私有换出，之后多次swap及prefix恢复；12:13:55四rank再次vector trap，PC相对偏移0x254，随后Matmul/后处理计数及MTP路径暴露507011。配置dump为target max_seq_len262144、MTP3、FULL_DECODE_ONLY、enforce_eager=False。没有guard族/码、实际draft上限或加载SHA；没有OOM证据，不据KV pool占用认定泄漏。
+
+**本地确认并修复两项相关缺陷，非现场唯一根因证明**：
+
+1. v0.30原生前一轮GDN后处理在global_stream读持久GPU页表并写共享物理池；下一轮 `_update_states` 可先零页/拷页，`_prepare_inputs` 也先上传新页表，1493行才等待accepted事件。#179的计数副本屏障不能保护这些更早的写入。外部offload wrapper现于所有更新前在模型流wait同一事件，后续异步restore producer事件继承该依赖，无新增host同步。真实native后处理决策＋native temporal copy-spec的双CPU队列负控复现旧页表5→3被错改为11→9，正控正确；未执行NPU Triton/SDK DMA。
+2. 私有swap恢复位置可不对齐，例如25278。原自写splitter委托后，kv_both consumer直接返回3339-token chunk，真实native manager/pool随后可把state(25278)登记为25344-token checkpoint。现先完成66-token到下一GDN边界，再延用原生其它限制；真实native hash负控/正控分别为(25278,25344)/(25344,25344)。单真实尾token的完整1+K verifier、正常decode、encoder约束和token预算保持。用户日志不能判定该请求实际是否仍在prefill。
+
+**另外确认但未修改的一般边界**：任一行接近独立draft上限时，原生整批skip不维护其它行draft KV；下一次首pass只处理新输入，可能留下历史空洞。真实native gate/skip/firstpass与生产causal-window回归确认此缺口。当前实际draft上限未知；只放宽gate又会在负mRoPE逻辑越界时破坏现有保护，需要完整逐行草稿维护协议，不把未经验证的更大改动塞入本次修复。
+
+源码/CPU证据、回归和归因限制见 `docs/issue1_compatibility_audit.md`。507011/507035本身不能区分首次错误的graph/eager来源；guard每个block扫描各状态数组的分片，不能只凭blk编号唯一认定attention/merge。冻结guard、全部CANN算子、PT、MTP3及graph/offload配置未变；本轮未连接真机，不宣布故障已消失。

@@ -3,7 +3,8 @@
 Archive #37-49: scheduled counts and stored/accepted state have different
 owners. Archive #127/#128: index native physical groups, never metadata128.
 Archive #157/#163: true warm prefill uses state column zero; MTP uses only
-its accepted column. Archive #171: copy before native physical-page reuse.
+its accepted column. Archive #171/#179: finish the previous GDN writer before
+physical-page or persistent block-table reuse, including restore destinations.
 Evidence: pinned model_runner_v1._prepare_inputs/_update_states_after_model_execute,
 mamba_utils.preprocess_mamba/postprocess_mamba_align_gpu and copy functions.
 All copies are offload-only; existing model arithmetic/CANN sources are unchanged.
@@ -179,6 +180,26 @@ def reset_restored_cursor(runner, request_id: str) -> None:
     request = runner.requests[request_id]
     request.prev_num_draft_len = 0
     runner.mamba_state_idx.pop(request_id, None)
+
+
+def fence_cache_reuse(runner) -> None:
+    """Order the model stream after the previous async state postprocessor.
+
+    MRV1's existing host wait in _prepare_inputs comes AFTER block-table H2D
+    commit, and _update_states can zero/copy recycled cache pages even earlier.
+    The GDN postprocessor on global_stream still reads that persistent table
+    and writes the shared physical pool. A counter-ready wait placed later
+    cannot protect these bytes. Queue a device-side dependency before the first
+    mutation; a subsequent async-load producer event inherits it too.
+
+    The existing native host wait remains responsible for accepted CPU counts.
+    No graph tensor is replaced and no extra host synchronization is added.
+    """
+    ready = getattr(runner, "num_accepted_tokens_event", None)
+    if ready is not None:
+        import torch
+        device = getattr(torch, runner.device.type)
+        device.current_stream(runner.device).wait_event(ready)
 
 
 class WorkerCheckpointTracker:
