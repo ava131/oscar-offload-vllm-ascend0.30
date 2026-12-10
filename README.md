@@ -29,6 +29,18 @@ OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确�
 | Ascend C 与数值 | q1/q4 decode，C4 resident、C16 pipeline，cluster mask 15。INT2 读写、BF16 QK/PV、FP32 softmax/LSE、合并后一次逆旋转。 | 候选使用原读核和合并路径。写端新增 `store_aligned_int2_runs_out`，支持负槽提前跳过和同页连续写入。每条压缩记录仍占 144 B，校准使用 per-head center recipe 3、K=.96/V=.92 与 FP32 metadata。 |
 | 编译复用 | 依赖源码、工具链和运行时版本生成缓存签名 | 主机构建签名增加模块化 CANN 版本文件与编译器 include 环境；图缓存另计 Transformers 和 Ascend Triton 版本。|
 
+### v0.30 混合缓存卸载
+
+当前分支的 `candidate` 默认启用 MemCache 卸载。在已加载 CANN、MemFabric 和 MemCache SDK 并配置好存储服务的环境中启动：
+
+```bash
+bash scripts/install_serve.sh --variant candidate
+```
+
+原生调度器抢占请求时，插件保存该请求已提交的 OSCAR INT2 KV、BF16 精确窗口、位置标签及 GDN conv/SSM 状态。恢复时可使用新分配的物理页。开启前缀缓存时，兼容请求还可从 MemCache 恢复已发布的联合前缀。这里的卸载以请求和检查点为单位；持续 decode 的活跃请求仍在 NPU 上读取本地 KV。
+
+要与同一 OSCAR 配置做对照，使用 `bash scripts/install_serve.sh --variant candidate --no-kv-offload`。完整探针入口为 `bash scripts/install_probe_serve.sh --variant candidate`。[存储配置、工作方式及验证范围](docs/kv_offload_v030.md)
+
 ### 物理页与精确窗口
 
 perf 与 v0.30.0 的对照配置均为 **D256、每个 rank 一个 KV head、BF16 GDN、MTP3**。conv 形状为 `(6,2560)`，SSM 形状为 `(12,128,128)`。部署时按模型实际加载的状态形状计算页预算。
@@ -336,7 +348,9 @@ or run `python3 -m tools.analyze_conversations --help`.
 ## Standalone performance and profiling branch
 
 Prefix caching reads `configs/target.json` (`enable_prefix_caching: true`).
-No memcache installation, offload connector or host/file cache configuration is required.
+The managed profiling and kernel breakdown launchers use the local KV cache.
+For the HTTP-controlled profiling comparison, select the same cache mode with
+`--no-kv-offload`.
 
 ### Method 1: repository-managed profiling (OSCAR and native)
 
@@ -405,14 +419,14 @@ paths use the service working directory; absolute paths avoid ambiguity.
 Launch OSCAR:
 
 ```bash
-bash scripts/install_serve.sh --variant candidate --config configs/target.json
+bash scripts/install_serve.sh --variant candidate --config configs/target.json --no-kv-offload
 ```
 
 The launcher forwards the JSON field; it does **not** accept `--profiler-config`
 directly as a shell argument. Inspect the generated argv without starting NPU work:
 
 ```bash
-python3 -m tools.target_cli --config configs/target.json --print-command
+python3 -m tools.target_cli --config configs/target.json --no-kv-offload --print-command
 ```
 
 For native vLLM, stop OSCAR and make a separate copy of the same config with

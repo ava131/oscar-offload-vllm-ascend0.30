@@ -1,0 +1,26 @@
+{
+  "tools/serving_variants.py": [
+    [
+      "\nfrom argparse import BooleanOptionalAction\n\nfrom oscar_ascend.attention_options import FLAGS as ATTENTION_FLAGS\nfrom oscar_ascend.offload.config import offload_options\n\n",
+      "\nfrom oscar_ascend.attention_options import FLAGS as ATTENTION_FLAGS\n\n"
+    ],
+    [
+      "\ndef add_offload_option(parser):\n    parser.add_argument(\"--kv-offload\", action=BooleanOptionalAction, default=None,\n                        help=\"enable or disable the OSCAR MemCache connector\")\n\n\ndef select_offload(config, enabled):\n    if enabled is None:\n        return dict(config)\n    options = config.get(\"kv_offload\", {})\n    if not isinstance(options, dict):\n        raise ValueError(\"kv_offload must be an object\")\n    return dict(config, kv_offload=dict(options, enabled=enabled))\n\n\ndef add_attention_options(parser):\n",
+      "\ndef add_attention_options(parser):\n"
+    ],
+    [
+      "    selected = dict(config)\n    if variant in {\"baseline\", \"native\"}:\n        selected.pop(\"kv_offload\", None)\n    offload_options(selected)\n    # User withdrew the unsuccessful exact-current delivery. A reused\n",
+      "    selected = dict(config)\n    # User withdrew the unsuccessful exact-current delivery. A reused\n"
+    ],
+    [
+      "    return {\"variant\":variant,\"optimizations\":variant_features(config),\n            \"kv_offload\": offload_options(config),\n            \"cluster_optimization_mask\": cluster_mask,\n",
+      "    return {\"variant\":variant,\"optimizations\":variant_features(config),\n            \"cluster_optimization_mask\": cluster_mask,\n"
+    ]
+  ],
+  "oscar_ascend/runtime.py": [
+    [
+      "                                       model_fingerprint=fingerprint, device=device)\n        from .offload.config import offload_options\n        if offload_options(self.config) is not None:\n            from .offload.identity import rotation_artifact_identity\n            self._offload_rotation_identity = rotation_artifact_identity(artifact)\n        if artifact.get(\"format_version\") == 2:\n",
+      "                                       model_fingerprint=fingerprint, device=device)\n        if artifact.get(\"format_version\") == 2:\n"
+    ]
+  ]
+}

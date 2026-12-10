@@ -434,6 +434,9 @@ def install(module, patch):
             stats.context = stats.batches.get(id(output))
             try:
                 result = original(scheduler, output, *args, **kwargs)
+                connector = getattr(scheduler, "connector", None)
+                if getattr(connector, "_oscar_offload", False):
+                    connector.scheduler_state.after_output(output)
                 stats.completed(output, result, now)
                 return result
             finally:

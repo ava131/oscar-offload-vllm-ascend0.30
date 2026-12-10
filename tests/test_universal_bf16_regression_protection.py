@@ -54,18 +54,12 @@ def without_finite_candidate(path, source):
     # pins below; any unlisted scheduling/math/ABI edit still fails the hash.
     # This round adds separate resident/lazy kernels and an opt-in diagnostic
     # proxy. Reverse reviewed exact hunks before the older pinned overlays.
-    port = json.loads((ROOT / 'tests/fixtures/attention_port_host_overlay.json').read_text())
-    for new, old in port.get(path, []):
-        assert source.count(new) == 1, path
-        source = source.replace(new, old)
-    pipeline = json.loads((ROOT / 'tests/fixtures/attention_pipeline_host_overlay.json').read_text())
-    for new, old in pipeline.get(path, []):
-        assert source.count(new) == 1, path
-        source = source.replace(new, old)
-    bundle = json.loads((ROOT / 'tests/fixtures/attention_bundle_host_overlay.json').read_text())
-    for new, old in bundle.get(path, []):
-        assert source.count(new) == 1, path
-        source = source.replace(new, old)
+    for fixture in ("offload_host_overlay", "attention_port_host_overlay",
+                    "attention_pipeline_host_overlay", "attention_bundle_host_overlay"):
+        changes = json.loads((ROOT / f"tests/fixtures/{fixture}.json").read_text())
+        for new, old in changes.get(path, []):
+            assert source.count(new) == 1, path
+            source = source.replace(new, old)
     replacements = {
         'oscar_ascend/ops/cv_dispatch.py': [
             ('CLUSTER_FINITE_CV_MAP = {f"attention_cv_official_cluster{size}_out":\n'
@@ -141,6 +135,8 @@ def test_variant_source_only_adds_retired_policy_cleanup_to_accepted_source():
 def test_candidate_configuration_matches_accepted_performance_base(prefix):
     expected = json.loads((ROOT / 'reports/precision_stability_20261028/accepted_candidate_config.json').read_text())
     expected['enable_prefix_caching'] = prefix
+    expected['kv_offload'] = {"enabled": True, "backend": "memcache", "load_async": True,
+                              "max_batch_objects": 256, "timeout_seconds": 60}
     expected['experimental_compact_all_later_mtp'] = True
     expected['experimental_cluster_finite_fastpath'] = True
     from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS

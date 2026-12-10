@@ -259,6 +259,9 @@ def managed_server(config, config_path, *, log_dir, lifecycle=None, command=None
     lifecycle = {} if lifecycle is None else lifecycle
     trace_dir = log_dir / f"trace-{uuid.uuid4().hex}"
     trace_dir.mkdir()
+    if native:
+        config = dict(config)
+        config.pop("kv_offload", None)
     environment = target_env(config)
     environment["OSCAR_TRACE_DIR"] = str(trace_dir)
     environment["OSCAR_TARGET_CONFIG"] = str(Path(config_path).resolve())

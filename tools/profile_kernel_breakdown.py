@@ -159,6 +159,7 @@ def supervise(root, args, run, config, path, environment, log_dir):
 
 
 def main(argv=None):
+    from tools.serving_variants import add_offload_option, select_offload
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode',choices=('normal','detailed'),default='normal')
     parser.add_argument('--run-id',default='diagnostic')
@@ -172,6 +173,7 @@ def main(argv=None):
     parser.add_argument('--drain-timeout',type=float,default=120)
     parser.add_argument('--rpc-timeout',type=float,default=1800)
     parser.add_argument('--plan',action='store_true')
+    add_offload_option(parser)
     args,rest=parser.parse_known_args(argv)
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',args.run_id):
         parser.error('--run-id must be a safe 1..64 character label')
@@ -187,17 +189,20 @@ def main(argv=None):
         parser.error('samples1..8, max-mib1..64 and positive finite deadlines required')
     if '--diagnose-trap' in rest:
         parser.error('trap synchronization cannot be combined with profiling')
+    if args.kv_offload:
+        parser.error('kernel breakdown requires --no-kv-offload for its local-cache comparison')
     if any(os.environ.get(k) for k in ('OSCAR_PROFILE_CONTROL','OSCAR_TIMER_CONTROL',
             'OSCAR_PASSIVE_TIMING_CONTROL','OSCAR_C16_BREAKDOWN_DIR','OSCAR_INTERNAL_BREAKDOWN_DIR')):
         parser.error('another profiling/timing controller is active')
     original=args.config.read_bytes();config=json.loads(original)
     if config.get('kv_transfer_config') or config.get('oscar_kv_offload',{}).get('enabled'):
-        parser.error('kernel profiling requires the no-offload branch configuration')
+        parser.error('kernel breakdown requires the local KV cache')
+    config = select_offload(config, False)
     supported=None if args.plan else installed_profiler_fields()
     config['profiler_config']=profiler_config(config,root/'profiles',supported)
     if args.plan:
         print(json.dumps({'mode':args.mode,'run_id':args.run_id,'output':str(root),
-            'profiler_config':config['profiler_config'],'install_args':rest,
+            'profiler_config':config['profiler_config'],'kv_offload':config['kv_offload'],'install_args':rest,
             'config_unchanged':True,'native_internal_phases':'unavailable' if args.native else 'bounded detailed pass'},indent=2))
         return 0
     root.mkdir(parents=True,exist_ok=False)

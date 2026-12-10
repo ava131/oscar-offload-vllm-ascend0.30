@@ -119,6 +119,7 @@ def supervise(root, settings, args, config, path, environment, log_dir):
 
 def main(argv=None):
     from tools.install_serve import ROOT, main as install
+    from tools.serving_variants import add_offload_option, select_offload
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
     parser.add_argument('--scene', choices=['accuracy'], default='accuracy')
     parser.add_argument('--native', action='store_true')
@@ -133,6 +134,7 @@ def main(argv=None):
     parser.add_argument('--drain-timeout', type=float, default=120)
     parser.add_argument('--config', type=Path, default=ROOT / 'configs/target.json')
     parser.add_argument('--log-dir', type=Path)
+    add_offload_option(parser)
     args, rest = parser.parse_known_args(argv)
     if args.finish:
         from oscar_ascend.serving_profile import atomic
@@ -143,12 +145,14 @@ def main(argv=None):
         return 0
     if args.native and args.scene != 'accuracy':
         parser.error('--native requires --scene accuracy')
+    if args.kv_offload:
+        parser.error('managed profiling requires --no-kv-offload to send profiler commands to workers')
     import math
     if args.expected_requests < 1 or any(not math.isfinite(v) or v <= 0 for v in
             (args.idle_timeout, args.workload_timeout, args.drain_timeout)):
         parser.error('request count and timeouts must be positive and finite')
     if '--plan' in rest or '--help' in rest:
-        return install(['--config', str(args.config), *rest], native=args.native)
+        return install(['--config', str(args.config), *rest, '--no-kv-offload'], native=args.native)
     if not 1 <= args.decode_steps <= 120:
         parser.error('--decode-steps must be in 1..120')
     if '--diagnose-trap' in rest:
@@ -156,7 +160,9 @@ def main(argv=None):
     root = (args.log_dir or ROOT / 'logs' / ('profile-' + uuid.uuid4().hex[:12])).resolve()
     config = json.loads(args.config.read_text())
     if config.get('kv_transfer_config') or config.get('oscar_kv_offload', {}).get('enabled'):
-        parser.error('this branch uses local prefix caching without KV offloading')
+        parser.error('managed profiling requires the local KV cache')
+    # The profiling controller uses SchedulerOutput.kv_connector_metadata.
+    config = select_offload(config, False)
     if args.workload_timeout == 3600:
         args.workload_timeout = 14400
     root.mkdir(parents=True, exist_ok=False)

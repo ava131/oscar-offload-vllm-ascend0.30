@@ -828,6 +828,10 @@ class AscendRuntimeProvider:
             raise OscarReadinessError("runtime rotation dimension differs from model config")
         artifact = load_active_artifact(self.config, layer_names=target, head_dim=dim,
                                        model_fingerprint=fingerprint, device=device)
+        from .offload.config import offload_options
+        if offload_options(self.config) is not None:
+            from .offload.identity import rotation_artifact_identity
+            self._offload_rotation_identity = rotation_artifact_identity(artifact)
         if artifact.get("format_version") == 2:
             if not self.config.get("experimental_official_math", False):
                 raise OscarReadinessError("perhead-center artifacts require the official candidate math path")

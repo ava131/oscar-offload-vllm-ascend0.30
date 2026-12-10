@@ -57,10 +57,14 @@ def test_release_native_graph_and_cache_hooks(monkeypatch, mode):
         calls.append(("copy", step))
         return NS(kv_cache_block_copies=[])
     monkeypatch.setattr(cache_release, "prepare_cache_block_copies", prepare_copies)
-    monkeypatch.setattr(cache_release, "allocate_release_cache", lambda _, config: ("release", config))
+    def allocate(runner, config, owner):
+        assert owner is provider
+        return "release", config
+    monkeypatch.setattr(cache_release, "allocate_release_cache", allocate)
     monkeypatch.setattr(plugin, "require_runtime", lambda: provider)
     plugin._patch_runner(module)
     runner, _ = _runner(cls, prefix=mode == "align", mode=mode)
+    runner.vllm_config.kv_transfer_config = None
     runner.use_dcp = False
     runner.hybrid_with_attn_and_mamba = True
     assert cls._determine_batch_execution_and_padding is native._determine_batch_execution_and_padding

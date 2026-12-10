@@ -89,5 +89,5 @@ def test_frozen_fe0_kernels_and_acceptance_are_unchanged():
     from tools.target_cli import serve_argv
     from tools.serving_variants import variant_config
     config=variant_config(json.loads((ROOT/'configs/target.json').read_text()),'candidate')
-    assert serve_argv(config)==authorized_model_arguments(frozen['cases']['direct_prefix_false']['argv'])
+    assert serve_argv(config)==authorized_model_arguments(frozen['cases']['direct_prefix_true']['argv'])
     assert hashlib.sha256((ROOT/'configs/acceptance.json').read_bytes()).hexdigest() == frozen['acceptance_sha256']

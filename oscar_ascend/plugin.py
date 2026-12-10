@@ -139,9 +139,21 @@ def _patch_runner(module: ModuleType) -> None:
             provider = require_runtime()
             if release_runner:
                 from .integration.cache_release import allocate_release_cache
-                return allocate_release_cache(runner, kv_cache_config)
-            return provider.allocate_kv_cache_tensors(
-                runner, kv_cache_config, lambda config: original(runner, config))
+                result = allocate_release_cache(runner, kv_cache_config, provider)
+            else:
+                result = provider.allocate_kv_cache_tensors(
+                    runner, kv_cache_config, lambda config: original(runner, config))
+            if getattr(provider, "_offload_runner", None) is runner:
+                _patch(cls, "_update_states_after_model_execute", completed)
+            return result
+        return wrapped
+
+    def completed(original):
+        def wrapped(runner, output_token_ids, scheduler_output):
+            result = original(runner, output_token_ids, scheduler_output)
+            from .offload.hooks import worker_step_completed
+            worker_step_completed(runner, output_token_ids, scheduler_output)
+            return result
         return wrapped
 
     def reshape(original):
@@ -244,6 +256,9 @@ def _patch_runner(module: ModuleType) -> None:
                 result = original(runner, scheduler_output)
             if getattr(provider, "request_windows_enabled", False):
                 provider.publish_request_window_map(runner, scheduler_output)
+            if getattr(provider, "_offload_runner", None) is runner:
+                from vllm.distributed.kv_transfer import get_kv_transfer_group
+                get_kv_transfer_group().after_native_update_states(runner, scheduler_output)
             return result  # native deferred MTP corrections must survive
         return wrapped
 
@@ -313,6 +328,11 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
             result = original(scheduler, *args, **kwargs)
             if not prefix:
                 return result
+            connector = getattr(scheduler, "connector", None)
+            if getattr(connector, "_oscar_offload", False):
+                with _atomic_hook_install():
+                    _patch_offload_scheduler(module)
+                connector.bind_scheduler(scheduler)
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -341,7 +361,10 @@ def _patch_prefix_checkpoint_split(module):
             if scheduler._oscar_prefix_checkpoint_policy is not None:
                 from .integration.prefix_checkpoint import split_prefix_checkpoint
                 transfer = getattr(getattr(scheduler, "vllm_config", None), "kv_transfer_config", None)
-                if transfer is None or not transfer.is_kv_consumer:
+                # A co-located store also performs cold/chunked prefills. Make
+                # its terminal joint checkpoint reachable even for kv_both.
+                local_store = getattr(getattr(scheduler, "connector", None), "_oscar_offload", False)
+                if transfer is None or not transfer.is_kv_consumer or local_store:
                     planned = split_prefix_checkpoint(scheduler, request, num_new_tokens,
                                                       num_new_local_computed_tokens,
                                                       num_external_computed_tokens)
@@ -407,6 +430,34 @@ def _patch_scheduler(module):
     else:
         _patch_prefix_checkpoint_scheduler(module)
         _patch_stats_scheduler(module)
+
+
+def _patch_offload_scheduler(module):
+    from .offload.hooks import before_preempt, resetting_cache, request_branched
+
+    def preempt(original):
+        def wrapped(scheduler, request, *args, **kwargs):
+            before_preempt(scheduler, request)
+            return original(scheduler, request, *args, **kwargs)
+        return wrapped
+
+    def reset(original):
+        def wrapped(scheduler, reset_running_requests=False, reset_connector=False):
+            with resetting_cache(scheduler, reset_running_requests=reset_running_requests) as complete:
+                result = original(scheduler, reset_running_requests, reset_connector)
+                complete(result)
+                return result
+        return wrapped
+
+    def branch(original):
+        def wrapped(scheduler, session, update):
+            request_branched(scheduler, session)
+            return original(scheduler, session, update)
+        return wrapped
+
+    _patch(module.Scheduler, "_preempt_request", preempt)
+    _patch(module.Scheduler, "reset_prefix_cache", reset)
+    _patch(module.Scheduler, "_update_request_as_session", branch)
 
 
 def _patch_stats_scheduler(module):

@@ -76,6 +76,21 @@ def serve_argv(config: dict) -> list[str]:
         args += ["--scheduler-cls", scheduler]
     if config.get("profiler_config") is not None:
         args += ["--profiler-config",json.dumps(config["profiler_config"],separators=(",",":"))]
+    from oscar_ascend.offload.config import transfer_config
+    transfer = transfer_config(config)
+    if transfer is not None:
+        args += ["--kv-transfer-config", json.dumps(transfer, separators=(",", ":"))]
+    if "enable_chunked_prefill" in config:
+        chunked = config["enable_chunked_prefill"]
+        if type(chunked) is not bool:
+            raise ValueError("enable_chunked_prefill must be an explicit boolean")
+        args += ["--enable-chunked-prefill" if chunked else "--no-enable-chunked-prefill"]
+    if "offload_probe_num_gpu_blocks" in config:
+        capacity = config["offload_probe_num_gpu_blocks"]
+        if (os.environ.get("OSCAR_OFFLOAD_SERVICE_PROBE") != "1"
+                or type(capacity) is not int or capacity <= 0):
+            raise ValueError("offload cache capacity override is restricted to the explicit service probe")
+        args += ["--num-gpu-blocks-override", str(capacity)]
     if diagnose_guard_enabled(config):
         # Main-model graph guards are otherwise fused at capture and can
         # only surface as prior_work in a later eager diagnostic guard.
@@ -95,6 +110,10 @@ def target_env(config: dict, base: dict[str, str] | None = None) -> dict[str, st
     if not isinstance(devices, list) or len(devices) != 4 or len(set(devices)) != 4 or any(type(x) is not int or x < 0 for x in devices):
         raise ValueError("configs/target.json devices must contain the four physical NPU IDs selected for this task")
     env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
+    from oscar_ascend.offload.config import offload_options
+    if offload_options(config) is not None:
+        env.setdefault("PYTHONHASHSEED", "0")
+        env["CUDA_VISIBLE_DEVICES"] = env["ASCEND_RT_VISIBLE_DEVICES"]
     env["OSCAR_ENABLED"] = "1"
     plugins = [p.strip() for p in env.get("VLLM_PLUGINS", "").split(",") if p.strip()]
     # With no allowlist vLLM loads every registered plugin. Do not accidentally exclude Ascend.
@@ -114,10 +133,15 @@ def main(argv=None) -> int:
     parser.add_argument("--config", type=Path, default=ROOT / "configs/target.json")
     parser.add_argument("--print-command", action="store_true")
     parser.add_argument("--native",action="store_true",help="explicit unmodified native baseline, never selected after an OSCAR failure")
+    from .serving_variants import add_offload_option, select_offload
+    add_offload_option(parser)
     add_model_arguments(parser)
     args = parser.parse_args(argv)
     original = json.loads(args.config.read_text())
     config = apply_model_options(original, args, require_model=not args.print_command)
+    config = select_offload(config, args.kv_offload)
+    if args.native:
+        config.pop("kv_offload", None)
     command = serve_argv(config)
     if args.print_command:
         import shlex
@@ -134,6 +158,8 @@ def main(argv=None) -> int:
 
 
 def _run_service(config: dict, config_path: Path, command: list[str], *, native: bool) -> int:
+    if os.environ.get("OSCAR_PROFILE_CONTROL") and "--kv-transfer-config" in command:
+        raise ValueError("the managed profiling controller requires --no-kv-offload")
     from .startup_threads import serving_env, THREAD_ENV
     env = serving_env(target_env(config))
     for key in THREAD_ENV:

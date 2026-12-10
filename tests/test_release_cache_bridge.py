@@ -18,6 +18,8 @@ from oscar_ascend.integration.cache_release import (
 )
 from oscar_ascend.integration.runtime_api import OscarReadinessError
 from oscar_ascend.lifecycle import SnapshotLayout
+from oscar_ascend.offload.config import ALIGNMENT, transfer_config
+from oscar_ascend.offload.layout import export_kv_caches, registration_regions
 from test_runtime_native import definitions, load_our_module
 
 
@@ -26,7 +28,8 @@ ASCEND = "references/vllm-ascend-v0.30.0/vllm_ascend/worker/"
 
 
 @pytest.mark.parametrize("cache_mode", ["none", "align"])
-def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mode):
+@pytest.mark.parametrize("offload", [False, True])
+def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mode, offload):
     def put_module(name, **members):
         module = ModuleType(name)
         module.__dict__.update(members)
@@ -94,6 +97,8 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     put_module("vllm.model_executor.models.deepseek_v2", DeepseekV32IndexerCache=type("Indexer", (), {}))
     cache.use_kda_recoverssm = False
     layers = {"f0": Attention(), "f1": Attention(), "g": GDN()}
+    if offload:
+        layers["g1"] = GDN()
     runner_api = definitions(ASCEND + "model_runner_v1.py", "oscar_release_spec_runner", set(),
         dict(get_layers_from_vllm_config=lambda *_: layers, AttentionLayerBase=object, Attention=Attention,
              v41_cache_layer_type=(), MLAAttention=type("MLA", (), {}), has_ec_transfer=lambda: False,
@@ -112,7 +117,7 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     strides = api.compute_layout_strides(full, blocks, 2, NS(stride_order=(0, 1, 3, 2, 4)))
     assert strides[:2] == (blocks * page, page)
     groups = [NS(layer_names=["f0", "f1"], kv_cache_spec=full),
-              NS(layer_names=["g"], kv_cache_spec=native_gdn)]
+              NS(layer_names=["g", "g1"] if offload else ["g"], kv_cache_spec=native_gdn)]
     planner = definitions(VLLM + "core/kv_cache_utils.py", "oscar_release_cache_planner",
         {"get_kv_cache_config_from_groups", "_get_per_layer_spec", "_get_kv_cache_bytes_per_block",
          "validate_kv_cache_layout", "may_override_num_blocks"},
@@ -166,7 +171,7 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     assert table.slot_mapping.np[:len(positions)].tolist() == [
         2 * full.block_size + 127, 2 * full.block_size + 128, 3 * full.block_size - 1,
         full.block_size, full.block_size + 129]
-    runner = NS(device="cpu", vllm_config=NS(kv_transfer_config=None),
+    runner = NS(device="cpu", vllm_config=NS(kv_transfer_config=None, num_speculative_tokens=3),
                 _get_layer_kv_cache_specs=lambda _: specs, kv_cache_config=config)
     with pytest.raises(OscarReadinessError, match="requires NPU"):
         allocate_release_cache(runner, config)
@@ -182,11 +187,23 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
         runner.vllm_config.kv_transfer_config = object()
         with pytest.raises(OscarReadinessError, match="KV transfer"):
             allocate_release_cache(runner, config)
-        runner.vllm_config.kv_transfer_config = None
-        raw = allocate_release_cache(runner, config)
-    assert requested == [(2 * blocks * page, torch.int8, "npu")]
+        target = {"kv_offload": {"enabled": offload}}
+        provider = NS(config=target)
+        runner.vllm_config.kv_transfer_config = NS(**transfer_config(target)) if offload else None
+        if offload:
+            conv_layout = put_module("vllm.model_executor.layers.mamba.mamba_utils",
+                                     is_conv_state_dim_first=lambda: True)
+            with pytest.raises(OscarReadinessError, match="SD convolution"):
+                allocate_release_cache(runner, config, provider)
+            conv_layout.is_conv_state_dim_first = lambda: False
+        raw = allocate_release_cache(runner, config, provider)
+    assert requested == [(2 * blocks * page + (ALIGNMENT if offload else 0), torch.int8, "npu")]
+    if offload:
+        assert provider._offload_runner is runner
+        assert raw["f0"].data_ptr() % ALIGNMENT == 0
+        assert raw["g1"] is raw["f1"]
     assert raw["f0"] is raw["g"]
-    assert raw["f1"].storage_offset() == blocks * page
+    assert raw["f1"].storage_offset() - raw["g"].storage_offset() == blocks * page
     assert raw["f1"].untyped_storage().data_ptr() == raw["g"].untyped_storage().data_ptr()
     with pytest.raises(OscarReadinessError, match="compact"):
         broken = NS(kv_cache_tensors=[api.KVCacheTensor(page * blocks * 2, ["g"], page, page * 2)],
@@ -195,7 +212,7 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
 
     # Run the native GDN reshape on an OSCAR-shared region.
     attn_groups = [NS(kv_cache_group_id=0, backend=None, layer_names=["f0", "f1"], kv_cache_spec=full),
-                   NS(kv_cache_group_id=1, backend=None, layer_names=["g"], kv_cache_spec=native_gdn)]
+                   NS(kv_cache_group_id=1, backend=None, layer_names=groups[1].layer_names, kv_cache_spec=native_gdn)]
     native = definitions(ASCEND + "model_runner_v1.py", "oscar_release_reshape_contract", set(),
         dict(torch=torch, math=math, get_dtype_size=dtype_size, MambaSpec=api.MambaSpec,
              AttentionSpec=api.AttentionSpec, requires_padded_page_layout=lambda _: False,
@@ -205,8 +222,9 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     runner.runner_only_attn_layers = {"f0", "f1"}
     runner._kv_cache_spec_attn_group_iterator = lambda: iter(attn_groups)
     runner._is_c8_mxfp_kv_cache = runner._uses_page_strided_kv_layout = lambda _: False
-    gdn = reshape_release_states(runner, native._reshape_kv_cache_tensors, config, raw,
-                                 [128, native_gdn.block_size])["g"]
+    gdn_layers = reshape_release_states(runner, native._reshape_kv_cache_tensors, config, raw,
+                                        [128, native_gdn.block_size])
+    gdn = gdn_layers["g"]
     assert runner.hybrid_with_attn_and_mamba
     assert [t.data_ptr() - raw["g"].data_ptr() for t in gdn] == [0, blocks * full.conv_bytes]
     assert all(t.is_contiguous() for t in gdn)
@@ -214,6 +232,31 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     # A fork must preserve the packed payload, exact K/V, and logical tags,
     # including for a layer at a non-zero offset into the shared allocation.
     snapshots = SnapshotLayout(full.layout, 64, 256, 3)
+    if offload:
+        registered = dict(gdn_layers)
+        full_states = {}
+        for name in ("f0", "f1"):
+            byte_raw = raw[name].view(torch.uint8)
+            registered[name] = bridge.packed_view(byte_raw, blocks, full.layout)
+            wk, wv, tags = snapshots.views(byte_raw, blocks)
+            full_states[name] = NS(raw=byte_raw, spec=specs[name], packed=registered[name],
+                window_key=wk, window_value=wv, window_tags=tags, snapshots=snapshots,
+                num_blocks=blocks, cache_format="striped_rotated_fp32_v3")
+        exports = export_kv_caches(registered, full_states, specs)
+        region, = registration_regions(exports)
+        assert region.address == raw["f0"].data_ptr()
+        for name, export in exports.items():
+            spans = export.page_spans([blocks - 1], valid_tokens=[1])
+            assert len(spans) == (2 if name.startswith("g") else 4)
+            for span, component in zip(spans, export.components):
+                assert span.address == component.tensor[-1].data_ptr()
+                assert raw[name].data_ptr() <= span.address < span.address + span.length <= raw[name].data_ptr() + blocks * page
+                assert region.address <= span.address < span.address + span.length <= region.address + region.length
+        for missing in ("f1", "g1"):
+            with pytest.raises(ValueError, match="registered layers"):
+                export_kv_caches({k: v for k, v in registered.items() if k != missing}, full_states, specs)
+        with pytest.raises(OscarReadinessError, match="physical slab"):
+            reshape_release_states(runner, lambda *args: {"g1": gdn}, config, raw)
     packed = bridge.packed_view(raw["f1"], blocks, full.layout)
     views = (packed, *snapshots.views(raw["f1"], blocks), *gdn)
     for tensor in views:

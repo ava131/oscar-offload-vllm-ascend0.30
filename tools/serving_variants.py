@@ -7,7 +7,10 @@ Historical generated whole32K/64K files are normalized without retaining an
 OSCAR scheduling override. No native default is guessed here.
 """
 
+from argparse import BooleanOptionalAction
+
 from oscar_ascend.attention_options import FLAGS as ATTENTION_FLAGS
+from oscar_ascend.offload.config import offload_options
 
 
 FEATURE_FLAGS = {
@@ -91,6 +94,20 @@ def _restore_owned_scheduler(selected):
         else:selected["history_token_capacity"]=saved["history_token_capacity"]
 
 
+def add_offload_option(parser):
+    parser.add_argument("--kv-offload", action=BooleanOptionalAction, default=None,
+                        help="enable or disable the OSCAR MemCache connector")
+
+
+def select_offload(config, enabled):
+    if enabled is None:
+        return dict(config)
+    options = config.get("kv_offload", {})
+    if not isinstance(options, dict):
+        raise ValueError("kv_offload must be an object")
+    return dict(config, kv_offload=dict(options, enabled=enabled))
+
+
 def add_attention_options(parser):
     parser.add_argument("--attention-opts", metavar="2,3,4|none",
                         help="candidate attention optimizations, e.g. 2,4 or none (default: 2,3,4)")
@@ -102,6 +119,9 @@ def variant_config(config: dict, variant: str | None, *, attention_opts: str | N
     if variant not in {None, "baseline", "candidate", "native"}:
         raise ValueError(f"unknown serving variant: {variant}")
     selected = dict(config)
+    if variant in {"baseline", "native"}:
+        selected.pop("kv_offload", None)
+    offload_options(selected)
     # User withdrew the unsuccessful exact-current delivery. A reused
     # generated config must not carry its retired policy into any variant.
     selected.pop('oscar_current_only_policy', None)
@@ -260,6 +280,7 @@ def runtime_feature_summary(config: dict, variant: str | None) -> dict:
     from oscar_ascend.ops.cv_dispatch import cluster_optimization_mask, official_cv_operator
     cluster_mask = cluster_optimization_mask(config)
     return {"variant":variant,"optimizations":variant_features(config),
+            "kv_offload": offload_options(config),
             "cluster_optimization_mask": cluster_mask,
             **({"cluster_operators": [official_cv_operator(f"attention_cv_official_cluster{size}_out", config)
                                       for size in (4, 16)]}

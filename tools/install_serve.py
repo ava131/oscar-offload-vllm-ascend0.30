@@ -12,7 +12,7 @@ import sys
 from .deploy import plan as deploy_plan
 from .phase import atomic_json, run_phase, terminal_line
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled
-from .serving_variants import add_attention_options, variant_config, variant_features, runtime_feature_summary
+from .serving_variants import add_offload_option, select_offload, add_attention_options, variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +39,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
                         help="attribute guard site/family/code with host sync and eager service; timings are invalid for performance")
     parser.add_argument("--build-jobs", default="auto")
     parser.add_argument("--rotation-workers", default="auto")
+    add_offload_option(parser)
     add_model_arguments(parser)
     add_attention_options(parser)
     args = parser.parse_args(argv)
@@ -61,6 +62,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
             config["use_native_token_budget"] = True
         if args.diagnose_trap:
             config["diagnose_guard"] = True
+        config = select_offload(config, args.kv_offload)
         config = variant_config(config, "native" if native else args.variant, attention_opts=args.attention_opts)
         if args.rear_cards:
             # Explicit user-selected placement, never inherited from a prior
@@ -83,13 +85,9 @@ def main(argv=None, *, serve=None, native=False) -> int:
     effective_path = (log_dir / "effective-target.json" if write_effective
                       else args.config.resolve())
     stages = []
-    for name, command in deploy_plan(args.config, log_dir):
+    for name, command in deploy_plan(effective_path, log_dir, config):
         if name not in BUILD_PHASES:
             continue
-        # Plan mode remains read-only: derive commands from the original
-        # config and bind config-taking phases to the future effective file.
-        if "--config" in command:
-            command[command.index("--config") + 1] = str(effective_path)
         if name == "build-ops":
             command += ["--jobs", str(build_jobs)]
         if name == "prepare-rotations":

@@ -23,7 +23,7 @@ from .npu_resources import DEFAULT_RELEASE_TOLERANCE, read_npu_resources, wait_f
 from .phase import atomic_json, live_log, run_phase, terminal_line
 from .service_probe import managed_server
 from .target_cli import target_env, serve_argv, diagnose_guard_enabled
-from .serving_variants import add_attention_options, variant_config, variant_features, runtime_feature_summary
+from .serving_variants import add_offload_option, select_offload, add_attention_options, variant_config, variant_features, runtime_feature_summary
 from .model_config import add_model_arguments, apply_model_options
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -231,10 +231,11 @@ def _phase(name: str, command: list[str], *, config: dict, env: dict,
 
 def _preflight(config_path: Path, config: dict, env: dict, log_dir: Path,
                status: dict, variant: str) -> None:
+    from .offload_dependencies import offload_install_dependencies
     python = sys.executable
     for name, command in (
         ("install-dependencies", [python, "-m", "pip", "install", "setuptools>=69", "wheel",
-                                   "pybind11>=3", "cmake>=3.26", "ninja", "pytest"]),
+                                   "pybind11>=3", "cmake>=3.26", "ninja", "pytest", *offload_install_dependencies(config, env)]),
         ("install-plugin", [python, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
                             "-e", str(ROOT)]),
     ):
@@ -1191,6 +1192,7 @@ def run(config_path: Path, log_dir: Path, variant: str, *, probe_only: bool = Fa
             selected["enable_prefix_caching"] = enable_prefix_caching
         if diagnose_trap:
             selected["diagnose_guard"] = True
+        selected = select_offload(selected, getattr(model_options, "kv_offload", None))
         config = variant_config(selected, variant, attention_opts=getattr(model_options, "attention_opts", None))
         timing_disabled = config.get('experimental_bf16_attention',False) and not (diagnose_trap or diagnose_q4 or diagnose_mixed)
         if timing_disabled:
@@ -1426,6 +1428,7 @@ def main(argv=None) -> int:
                         help="mixed shapes are included in the candidate optimization gate; retains the legacy diagnostic for older presets")
     parser.add_argument("--diagnose-trap", action="store_true",
                         help="attribute guard site/family/code with host sync and eager service; timings are invalid for performance")
+    add_offload_option(parser)
     add_model_arguments(parser)
     add_attention_options(parser)
     args = parser.parse_args(argv)
@@ -1438,6 +1441,7 @@ def main(argv=None) -> int:
             selected["enable_prefix_caching"] = args.enable_prefix_caching
         if args.diagnose_trap:
             selected["diagnose_guard"] = True
+        selected = select_offload(selected, args.kv_offload)
         config = variant_config(selected, args.variant, attention_opts=args.attention_opts)
         diagnostic = diagnose_guard_enabled(config)
         if diagnostic and (args.variant == "native" or args.probe_only):
