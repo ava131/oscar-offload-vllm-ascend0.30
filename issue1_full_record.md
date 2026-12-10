@@ -28910,3 +28910,11 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 用户转述的 910B4 摘要记录 `run_id=feb16c6d9d644747ac34cb9d7dd9ae6b`、`benchmark_id=068e2ef8-e9d6-4aed-b64b-93cec8b9633b`、`layer=null`，三项均为 `enabled=true`、`coverage=unavailable`。错误包含 `sample_layer_unavailable`、`no_target_projection_observed` 和 `no_target_writer_observed`。AISBench 完成 233 条请求，用时 1492.3685 秒。用户另附的服务日志属于 `95c7d51fa1254f978b0a6ff921888351`。
 
 主机复现确认，vLLM 0.30 默认关闭微批时，旧代码的 `num_ubatches == 1` 判断跳过了绑定。修复后按上游 `use_ubatching` 决定是否绑定。客户端在握手时显示 FULL 层名或不可用原因及本轮服务日志路径。本次故障影响工作量计数；现场缺少可用于逐项归因的数据。[实测解读与计数口径](docs/qwen27b_910b4_attention_32k.md#attention-port-run)
+
+## [179] 真机回传（2026-12-10）· 自写 offload 前缀恢复、换出后再次 Trap
+
+原文：[ava131/oscar-offload-vllm-ascend0.30 issue #1](https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1)。25344-token 前缀恢复后，同请求四 rank 记录 28395-token 私有换出；11:44:42 四 rank 在 Copy/IndexCopy/Matmul 与输出 event 上暴露 507035，设备 PC 相对偏移 0x254/0x264。配置仍为 MTP3、FULL_DECODE_ONLY、enforce_eager=False。没有 site/family/code，不将异步暴露点认定为根因。
+
+本地确认一个相关的源码时序缺口：原生后处理先记录 num_accepted_tokens_event，自写 tracker 随后在 global_stream 克隆 num_computed_tokens 和 accepted counters。下一轮输入准备只等原生事件即可覆盖源缓冲；tracker 私有 ready_event 只能约束副本读取，未约束原始计数复用。对暂未继续执行、仍保留记录的请求，可能保存错误游标及 GDN accepted-state 列。
+
+修复在计数克隆后重录同一原生事件，把已有消费者等待延伸到外部读取完成；不加新的 host 同步，不改 MTP、图模式、异步 offload 策略或 CANN 源。延迟队列反例运行真实 tracker/resolve：删除事件延伸时应为102的游标变106、GDN列2变4；修复保留102/列2。此为 CPU 队列契约证据，不冒充 NPU 调度复现或该次 Trap 唯一根因。详见 docs/issue1_compatibility_audit.md。

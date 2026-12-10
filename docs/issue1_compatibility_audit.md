@@ -58,3 +58,31 @@ not prove the original graph issue fixed.
 No CANN source or numerical contract was changed. Keep an existing checkout's
 build directory when moving to the new remote; the Python adapter repair does
 not itself change AscendC compilation sources.
+
+## 2026-12-10: custom offload checkpoint source-reuse fence
+
+New evidence: https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1
+records an asynchronous prefix restore at 25344 tokens followed by a private
+swap save at 28395 tokens, then the same 0x254/0x264 device Trap signature.
+It reports enforce_eager=False and no guard family/code. Copy/Transpose/Matmul
+and output-event synchronization remain failure observation points.
+
+The native MRV1 postprocessor records `num_accepted_tokens_event` before the
+external connector clones its checkpoint counters on global_stream. Next
+`_prepare_inputs` waits only for that native event before overwriting both
+`num_computed_tokens` and accepted counters on the model stream. The tracker's
+private ready event protects when its clone results can be read, but previously
+did not protect the SOURCE counters from reuse. This matters for retained
+records of requests not executed in the following batch.
+
+The connector now re-records the native event after its counter clones. The
+existing native wait thus covers those extra reads without a new host sync or
+changes to model arithmetic, MTP3, graph settings, or async offload policy.
+
+The delayed-queue regression uses the actual tracker and resolve function.
+Old boundary: a committed cursor of 102 is saved as 106 and the wrong GDN
+accepted-state column is selected. Extended boundary: cursor 102 and column 2
+survive subsequent source-buffer reuse. A negative control drops the event
+extension and reproduces corruption. This proves a source-ordering defect;
+real NPU timing and the exact status family of the reported crash remain
+unverified. It is not evidence that every possible Trap is eliminated.

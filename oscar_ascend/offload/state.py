@@ -231,6 +231,15 @@ class WorkerCheckpointTracker:
                 len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ())),
                 int(running), mode, event,
             )
+        # #37-49/#157/#163: native records this event BEFORE our asynchronous
+        # clones. Its next _prepare_inputs waits for that event, then overwrites
+        # num_computed_tokens and num_accepted_tokens.gpu on another stream.
+        # Extend the same fence through our reads; a private ready_event alone
+        # protects the destination but cannot prevent source reuse. Host calls
+        # are serial and we are still in native global_stream here.
+        native_ready = getattr(runner, "num_accepted_tokens_event", None)
+        if native_ready is not None:
+            native_ready.record()
 
     def resolve(self, runner, snapshot: RequestSnapshot, *, clone: bool = True) -> ResolvedCheckpoint:
         record = self._records.get(snapshot.request_id)
