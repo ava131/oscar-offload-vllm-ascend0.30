@@ -143,16 +143,18 @@ def _patch_runner(module: ModuleType) -> None:
             else:
                 result = provider.allocate_kv_cache_tensors(
                     runner, kv_cache_config, lambda config: original(runner, config))
-            if getattr(provider, "_offload_runner", None) is runner:
-                _patch(cls, "_update_states_after_model_execute", completed)
             return result
         return wrapped
 
     def completed(original):
         def wrapped(runner, output_token_ids, scheduler_output):
             result = original(runner, output_token_ids, scheduler_output)
-            from .offload.hooks import worker_step_completed
-            worker_step_completed(runner, output_token_ids, scheduler_output)
+            provider = require_runtime()
+            if getattr(provider, "_offload_runner", None) is runner:
+                from .offload.hooks import worker_step_completed
+                worker_step_completed(runner, output_token_ids, scheduler_output)
+            from .integration.async_state_fence import record_postprocess_done_event
+            record_postprocess_done_event(runner)
             return result
         return wrapped
 
@@ -263,6 +265,12 @@ def _patch_runner(module: ModuleType) -> None:
     def updated(original):
         def wrapped(runner, scheduler_output):
             provider = require_runtime()
+            from .integration.async_state_fence import (
+                note_unscheduled_before_update_states,
+                wait_postprocess_done_on_current_stream,
+            )
+            wait_postprocess_done_on_current_stream(runner)
+            note_unscheduled_before_update_states(runner, scheduler_output)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
@@ -279,8 +287,27 @@ def _patch_runner(module: ModuleType) -> None:
             return result  # native deferred MTP corrections must survive
         return wrapped
 
+    def synced_accepted(original):
+        def wrapped(runner, num_reqs, has_prev_mapping):
+            from .integration.async_state_fence import sync_unscheduled_accepted_tokens
+            return sync_unscheduled_accepted_tokens(runner, original, num_reqs, has_prev_mapping)
+        return wrapped
+
+    def sampled(original):
+        def fenced(runner, *args, **kwargs):
+            result = original(runner, *args, **kwargs)
+            from .integration.async_state_fence import fence_async_output_on_postprocess
+            fence_async_output_on_postprocess(runner, result)
+            return result
+        if _observer_requested():
+            return _wrap_observer_sample(fenced)
+        return fenced
+
     for name, wrapper in (("load_model", loaded), ("synchronize_input_prep", prepared),
-                          ("_update_states", updated)):
+                          ("_update_states", updated),
+                          ("_update_states_after_model_execute", completed),
+                          ("_sync_num_accepted_tokens", synced_accepted),
+                          ("sample_tokens", sampled)):
         if hasattr(cls, name):
             _patch(cls, name, wrapper)
     _patch_passive_runner(module)
@@ -502,6 +529,30 @@ def _patch_attention_registration(module: ModuleType) -> None:
     _patch(module.Attention, "__init__", registered)
 
 
+def _wrap_observer_sample(original):
+    def wrapped(runner, *args, **kwargs):
+        timer = _observer_timer()
+        try:
+            with timer.phase("sample_tokens"):
+                result = original(runner, *args, **kwargs)
+        except BaseException as error:
+            timer.end_step(error)
+            raise
+        timer.end_step()
+        return result
+    return wrapped
+
+
+def _zero_meta_hook_present(runner) -> bool:
+    cls = type(runner)
+    return any(
+        patch.name == "_init_kv_zero_meta"
+        and patch.owner in cls.__mro__
+        and getattr(cls, "_init_kv_zero_meta", None) is patch.replacement
+        for patch in _patches
+    )
+
+
 def _patch_passive_runner(module: ModuleType) -> None:
     """Observe native runner boundaries without touching their arguments."""
     if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
@@ -561,19 +612,6 @@ def _patch_passive_runner(module: ModuleType) -> None:
             return result
         return wrapped
 
-    def sample(original):
-        def wrapped(runner, *args, **kwargs):
-            timer = _observer_timer()
-            try:
-                with timer.phase("sample_tokens"):
-                    result = original(runner, *args, **kwargs)
-            except BaseException as error:
-                timer.end_step(error)
-                raise
-            timer.end_step()
-            return result
-        return wrapped
-
     def forward(original):
         def wrapped(runner, *args, **kwargs):
             with _observer_timer().phase("target_forward"):
@@ -588,7 +626,7 @@ def _patch_passive_runner(module: ModuleType) -> None:
 
     _patch(cls, "execute_model", (lambda original: flight_execute(execute(original)))
            if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else execute)
-    _patch(cls, "sample_tokens", sample)
+    _patch(cls, "sample_tokens", _wrap_observer_sample)
     _patch(cls, "_model_forward", forward)
     _patch(cls, "propose_draft_token_ids", draft)
     # These CPU preparation seams exist in the pinned native runner. Observe
@@ -944,6 +982,30 @@ _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 
 def _patch_internal_profile_rpc(module):
     """Flush on serialized native worker RPC, including when inference is idle."""
+    worker_cls = getattr(module, "NPUWorker", None)
+    if (not _passive_only and not _stats_only
+            and worker_cls is not None and hasattr(worker_cls, "initialize_from_config")):
+        # Native MRV1 worker.py only initializes the KV zeroer for Eagle3/Mamba,
+        # skipping method=mtp even though the scheduler still emits
+        # new_block_ids_to_zero for every recycled FULL page. Initialize the
+        # OSCAR physical-page zeroer (only when our _init_kv_zero_meta hook is
+        # installed) so recycled pages always clear packed/window/tag state.
+        def init_from_config(original):
+            def wrapped(worker, kv_cache_config, *args, **kwargs):
+                result = original(worker, kv_cache_config, *args, **kwargs)
+                runner = getattr(worker, "model_runner", None)
+                if (runner is not None
+                        and getattr(kv_cache_config, "needs_kv_cache_zeroing", False)
+                        and hasattr(runner, "_init_kv_zero_meta")
+                        and _zero_meta_hook_present(runner)
+                        and not hasattr(runner, "_oscar_zero_components")):
+                    provider = require_runtime()
+                    if (getattr(provider, "layers", None)
+                            and not getattr(provider, "request_windows_enabled", False)):
+                        runner._init_kv_zero_meta()
+                return result
+            return wrapped
+        _patch(worker_cls, "initialize_from_config", init_from_config)
     if os.environ.get("OSCAR_ATTENTION_RUN_ID"):
         from .attention_observation import worker_control
         cls = module.NPUWorker

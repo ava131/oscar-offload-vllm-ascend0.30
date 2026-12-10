@@ -639,9 +639,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self.namespace, metadata.session, self.world_size, self.geometry,
                     max_tokens=self.config.model_config.max_model_len)
             self._transfer_session = metadata.session
+        from ..integration.async_state_fence import (
+            clear_unscheduled_accepted,
+            wait_postprocess_done_on_current_stream,
+        )
+        wait_postprocess_done_on_current_stream(self.runner)
         self.tracker.apply_branches(self.runner, metadata.branches)
         # Native executes this before _update_states zeros any recycled page.
         for snapshot in metadata.preemptions:
+            clear_unscheduled_accepted(self.runner, snapshot.request_id)
             resolved = self.tracker.resolve(self.runner, snapshot, clone=False)
             count = resolved.committed_tokens
             key = snapshot_key(metadata.session, snapshot, count)
@@ -710,6 +716,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def start_load_kv(self, forward_context, **kwargs):
         metadata = self._get_connector_metadata()
+        if metadata.restores:
+            from ..integration.async_state_fence import wait_postprocess_done_on_current_stream
+            wait_postprocess_done_on_current_stream(self.runner)
         if metadata.restores and not self.load_async:
             # SDK copy streams must not race the native new-page zeroing.
             self._synchronize()

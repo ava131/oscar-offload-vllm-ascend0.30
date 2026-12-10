@@ -170,12 +170,19 @@ def reset_restored_cursor(runner, request_id: str) -> None:
     if index is None:
         raise OffloadLifecycleError("restored request was not added to the native input batch")
     runner.input_batch.num_accepted_tokens_cpu[index] = 1
-    runner.num_accepted_tokens.np[index] = 1
-    # _prepare_inputs copies these CPU values; async remapping must treat the
-    # resumed request as new, exactly as native remove_request/add_request do.
+    if not getattr(runner, "use_async_scheduling", False):
+        runner.num_accepted_tokens.np[index] = 1
+    # In async scheduling mode, runner.num_accepted_tokens.np still holds the
+    # previous iteration's row order (and may be receiving an in-flight D2H
+    # copy from global_stream) until _sync_num_accepted_tokens remaps it.
+    # Popping request_id from prev_req_id_to_index and clearing any saved
+    # unscheduled count guarantees _sync_num_accepted_tokens writes 1 for this
+    # row without clobbering whichever active request previously occupied `index`.
     previous = runner.input_batch.prev_req_id_to_index
     if previous is not None:
         previous.pop(request_id, None)
+    from ..integration.async_state_fence import clear_unscheduled_accepted
+    clear_unscheduled_accepted(runner, request_id)
     request = runner.requests[request_id]
     request.prev_num_draft_len = 0
     runner.mamba_state_idx.pop(request_id, None)

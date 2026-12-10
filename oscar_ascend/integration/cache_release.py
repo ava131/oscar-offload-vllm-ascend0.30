@@ -42,11 +42,18 @@ def zero_release_cache_blocks(runner, block_ids, original):
     blocks = runner.kv_cache_config.num_blocks
     if any(type(i) is not int or not 0 <= i < blocks for i in block_ids):
         raise OscarReadinessError("OSCAR zero page ID exceeds physical pool")
-    import torch
-    indices = torch.tensor(block_ids, dtype=torch.int64, device=runner.device)
+    unique_ids = tuple(dict.fromkeys(block_ids))
     result = original(runner, block_ids)
+    # Clear each physical page via its contiguous slice instead of index_fill_
+    # on a strided multi-page KV pool view (avoids temporary device allocations
+    # and non-contiguous index_fill_ overhead/restrictions on NPU).
     for tensor, fill in components:
-        tensor.index_fill_(0, indices, fill)
+        for page_id in unique_ids:
+            page = tensor[page_id]
+            if fill == 0:
+                page.zero_()
+            else:
+                page.fill_(fill)
     return result
 
 
