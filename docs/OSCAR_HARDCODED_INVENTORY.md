@@ -12,8 +12,8 @@
 
 | # | 位置 | 当前写死内容 | 触发影响 | 后续改造建议 |
 |---|---|---|---|---|
-| A1 | `csrc/CMakeLists.txt:23-25` | `if(NOT SOC_VERSION STREQUAL "ascend910b4") message(FATAL_ERROR ...)` | 非 `ascend910b4`（包含 `ascend910b1/b2/b3` 及 `930`/A3 系列）在 CMake 阶段直接编译失败 | 改为仅校验非空且不为泛称 `ascend910b`，具体型号透传给 `ascendc.cmake` |
-| A2 | `tools/build_ops.py:34-38` | `normalize_soc()` 正则写死 `r"ascend910b(?:[1-4]\|2c\|4-1)"` | 传入 `ascend910_93xx`（930/A3）等其他芯片名会直接抛 `ValueError` | 放开具体型号校验（仅拒绝空值与泛称 `ascend910b`） |
+| ~~A1~~ | `csrc/CMakeLists.txt:23-25` | *(已解除)* 原写死 `SOC_VERSION == "ascend910b4"`，现已放开支持任意具体 Ascend SoC（仅拦截空值与泛称 `ascend910b`） | 已支持 `ascend910b1/b2/b3/b4`、`ascend910_93xx` 等具体型号透传至 `ascendc.cmake` | — |
+| ~~A2~~ | `tools/build_ops.py:34-38` | *(已解除)* 原正则仅允许 `ascend910b(?:[1-4]\|2c\|4-1)`，现已放开为任意合法 `ascend[a-z0-9_-]+`（仅拦截泛称 `ascend910b`） | 已支持非 910B4 型号自动探测与编译 | — |
 | A3 | `tools/build_ops.py:93-100` | `soc is None` 时强制要求环境变量 `ASCEND_RT_VISIBLE_DEVICES` 已设置才允许自动探测卡 0 | 直接调用 `python -m tools.build_ops` 且未导出 `ASCEND_RT_VISIBLE_DEVICES` 会报错（注：`setup.py` 在 `pip install` 阶段已通过自行探测/回退绕开此限制） | 改为未设置 `ASCEND_RT_VISIBLE_DEVICES` 时默认探测 `device 0` |
 | A4 | `oscar_ascend/internal_breakdown.py:42`、`oscar_ascend/c16_timer_schema.py:5` | 诊断/计时收据校验硬编码 `receipt.get('soc') != 'ascend910b4'` 与 `TIME_CYCLE=50 ticks/us`（910B4 时钟） | 仅在开启内部 profiling 诊断且非 910B4 时触发 | 按实际构建清单中的 `soc` 与芯片时钟频率动态读取 |
 | A5 | `tools/target_cli.py:109-112` | `target_env()` 硬编码 `len(devices) != 4` | `tools/calibrate_model_rotations.py:118` 与 `tools/prepare_rotations.py:230` 会调用 `target_env(config)`，因此 **非 4 卡（如 TP=1/2/8）执行自动校准或离线准备旋转矩阵时会直接报错** | 将 `len(devices) != 4` 改为 `len(devices) != config["tensor_parallel_size"] * config.get("data_parallel_size", 1)`（且至少 1 卡） |

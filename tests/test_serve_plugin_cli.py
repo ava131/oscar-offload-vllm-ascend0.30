@@ -624,6 +624,20 @@ class OscarServePluginCLITests(unittest.TestCase):
             with self.assertRaises(loader.OperatorUnavailable):
                 loader.validate_build_artifacts(packaged_manifest)
 
+    def test_soc_normalization_and_cmake_accept_concrete_ascend_socs(self):
+        from tools.build_ops import normalize_soc
+
+        self.assertEqual(normalize_soc("Ascend910B1"), "ascend910b1")
+        self.assertEqual(normalize_soc("Ascend910B4"), "ascend910b4")
+        self.assertEqual(normalize_soc("Ascend910_9391"), "ascend910_9391")
+        with self.assertRaises(ValueError):
+            normalize_soc("ascend910b")
+        with self.assertRaises(ValueError):
+            normalize_soc("invalid_gpu")
+        cmake_text = (REPO_ROOT / "csrc" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertNotIn('NOT SOC_VERSION STREQUAL "ascend910b4"', cmake_text)
+        self.assertIn('SOC_VERSION STREQUAL "ascend910b"', cmake_text)
+
 
 if __name__ == "__main__":
     unittest.main()
