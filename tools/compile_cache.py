@@ -54,7 +54,12 @@ def _sources(package: Path) -> dict:
 
 def _build_identity(package: Path, env: dict) -> dict:
     explicit = env.get("OSCAR_BUILD_MANIFEST")
-    path = Path(explicit).expanduser() if explicit else package.parent / "build/ascendc/build_manifest.json"
+    if explicit:
+        path = Path(explicit).expanduser()
+    else:
+        checkout = package.parent / "build/ascendc/build_manifest.json"
+        packaged = package / "_ops_artifacts/build_manifest.json"
+        path = checkout if checkout.is_file() else packaged
     if not path.is_file():
         if explicit:
             raise ValueError(f"explicit OSCAR_BUILD_MANIFEST is unavailable: {path}")

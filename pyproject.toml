@@ -8,11 +8,14 @@ name = "oscar-ascend-external"
 version = "0.1.0"
 description = "External OSCAR INT2 research integration for vLLM Ascend"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["cmake>=3.26", "pybind11>=3", "ninja", "threadpoolctl>=3"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "torch>=2.10"]
 build = ["cmake>=3.26", "pybind11>=3", "ninja", "threadpoolctl>=3"]
+
+[project.scripts]
+oscar-prepare-rotations = "oscar_ascend.cli:prepare_rotations_main"
 
 [project.entry-points."vllm.general_plugins"]
 oscar_ascend = "oscar_ascend.plugin:register"
@@ -21,6 +24,7 @@ oscar_ascend = "oscar_ascend.plugin:register"
 include = ["oscar_ascend*", "tools*", "benchmarks*"]
 
 [tool.setuptools.package-data]
+oscar_ascend = ["_ops_artifacts/*.so", "_ops_artifacts/*.json", "_ops_artifacts/lib/*.so"]
 tools = ["data/*.csv.gz", "data/*.md"]
 
 [tool.pytest.ini_options]

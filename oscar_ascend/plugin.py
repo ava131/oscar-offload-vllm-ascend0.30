@@ -42,6 +42,7 @@ class _Patch:
 
 
 _patches: list[_Patch] = []
+_cli_patches: list[_Patch] = []
 _finder = None
 _enabled = False
 _passive_only = False
@@ -61,8 +62,8 @@ def _clear_loaded_selector_cache() -> None:
         clear()
 
 
-def _patch(owner: type, name: str, builder) -> None:
-    for existing in _patches:
+def _patch_into(registry: list[_Patch], owner: type, name: str, builder) -> None:
+    for existing in registry:
         if existing.owner is owner and existing.name == name:
             if owner.__dict__.get(name) is not existing.replacement:
                 raise OscarHookConflictError(f"{owner.__name__}.{name} changed after OSCAR installation")
@@ -81,7 +82,11 @@ def _patch(owner: type, name: str, builder) -> None:
         function = descriptor
         replacement = functools.wraps(function)(builder(function))
     setattr(owner, name, replacement)
-    _patches.append(_Patch(owner, name, descriptor, replacement, had_own))
+    registry.append(_Patch(owner, name, descriptor, replacement, had_own))
+
+
+def _patch(owner: type, name: str, builder) -> None:
+    _patch_into(_patches, owner, name, builder)
 
 
 def _patch_platform(module: ModuleType) -> None:
@@ -1187,33 +1192,62 @@ class _NativeSeamFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-def register() -> None:
-    """Install deferred hooks only when explicitly enabled by deployment.
+def _install_cli_hooks() -> None:
+    """Attach lightweight stdlib-only CLI hooks if vLLM CLI modules are loaded.
 
-    This function imports no torch, torch_npu, vllm, or vllm_ascend module.
-    It also performs no operator loading or device initialization.
+    Never imports vllm, torch, torch_npu, or vllm_ascend. Leaves OSCAR
+    disabled by default until ``--enable-oscar`` is passed to ``vllm serve``.
     """
-    global _enabled, _finder, _stats_only
-    if os.environ.get("OSCAR_ENABLED") != "1":
-        # Spawned native TP workers invoke this general-plugin entry point.
-        # They must install only observation, never the OSCAR runtime factory.
-        if os.environ.get("OSCAR_PROFILE_CONTROL"):
-            register_passive_observer()
-        elif os.environ.get("OSCAR_SERVING_STATS") == "1" and not _enabled:
-            _stats_only = True
-            _enabled = True
-            _finder = _NativeSeamFinder()
-            sys.meta_path.insert(0, _finder)
-            try:
-                for name, callback in _callbacks.items():
-                    if name in sys.modules:
-                        _apply_callback(callback, sys.modules[name])
-            except BaseException:
-                unregister()
-                raise
-        elif _diagnostic_requested():
-            register_passive_observer()
-        return
+    arg_utils = sys.modules.get("vllm.engine.arg_utils")
+    engine_args_cls = getattr(arg_utils, "EngineArgs", None) if arg_utils is not None else None
+    if engine_args_cls is not None:
+        if hasattr(engine_args_cls, "add_cli_args"):
+            def add_args(original):
+                def wrapped(parser, *args, **kwargs):
+                    parser = original(parser, *args, **kwargs)
+                    from .cli_bootstrap import add_oscar_cli_args
+                    return add_oscar_cli_args(parser)
+                return wrapped
+            _patch_into(_cli_patches, engine_args_cls, "add_cli_args", add_args)
+
+        if hasattr(engine_args_cls, "from_cli_args"):
+            def from_args(original):
+                def wrapped(cls, args, *rest, **kwargs):
+                    if getattr(args, "enable_oscar", False) or getattr(args, "kv_transfer_config", None) is not None:
+                        from .cli_bootstrap import bootstrap_from_cli_args
+                        bootstrap_from_cli_args(args)
+                    return original(cls, args, *rest, **kwargs)
+                return wrapped
+            _patch_into(_cli_patches, engine_args_cls, "from_cli_args", from_args)
+
+    serve_mod = sys.modules.get("vllm.entrypoints.cli.serve")
+    serve_cls = getattr(serve_mod, "ServeSubcommand", None) if serve_mod is not None else None
+    if serve_cls is not None:
+        if hasattr(serve_cls, "validate"):
+            def validate_serve(original):
+                def wrapped(self, args, *rest, **kwargs):
+                    result = original(self, args, *rest, **kwargs)
+                    from .cli_bootstrap import validate_oscar_cli_args
+                    validate_oscar_cli_args(args)
+                    return result
+                return wrapped
+            _patch_into(_cli_patches, serve_cls, "validate", validate_serve)
+
+        if hasattr(serve_cls, "cmd"):
+            def run_serve(original):
+                def wrapped(args, *rest, **kwargs):
+                    if hasattr(args, "model_tag") and getattr(args, "model_tag", None) is not None:
+                        args.model = args.model_tag
+                    from .cli_bootstrap import bootstrap_from_cli_args
+                    bootstrap_from_cli_args(args)
+                    return original(args, *rest, **kwargs)
+                return wrapped
+            _patch_into(_cli_patches, serve_cls, "cmd", run_serve)
+
+
+def activate_oscar() -> None:
+    """Activate OSCAR native hooks and default runtime factory in this process."""
+    global _enabled, _finder
     if _enabled:
         return
     from .integration.runtime_api import ensure_default_runtime_factory
@@ -1234,6 +1268,37 @@ def register() -> None:
     except BaseException:
         unregister()
         raise
+
+
+def register() -> None:
+    """Install CLI argument hooks and, when enabled, deferred runtime hooks.
+
+    This function imports no torch, torch_npu, vllm, or vllm_ascend module.
+    It also performs no operator loading or device initialization.
+    """
+    global _enabled, _finder, _stats_only
+    _install_cli_hooks()
+    if os.environ.get("OSCAR_ENABLED") != "1":
+        # Spawned native TP workers invoke this general-plugin entry point.
+        # They must install only observation, never the OSCAR runtime factory.
+        if os.environ.get("OSCAR_PROFILE_CONTROL"):
+            register_passive_observer()
+        elif os.environ.get("OSCAR_SERVING_STATS") == "1" and not _enabled:
+            _stats_only = True
+            _enabled = True
+            _finder = _NativeSeamFinder()
+            sys.meta_path.insert(0, _finder)
+            try:
+                for name, callback in _callbacks.items():
+                    if name in sys.modules:
+                        _apply_callback(callback, sys.modules[name])
+            except BaseException:
+                unregister()
+                raise
+        elif _diagnostic_requested():
+            register_passive_observer()
+        return
+    activate_oscar()
 
 
 def register_passive_observer() -> None:
@@ -1258,7 +1323,7 @@ def register_passive_observer() -> None:
 def unregister() -> None:
     """Restore exact original descriptors; refuse to erase another plugin."""
     global _enabled, _finder, _passive_only, _stats_only
-    for patch in _patches:
+    for patch in (*_patches, *_cli_patches):
         if patch.owner.__dict__.get(patch.name) is not patch.replacement:
             raise OscarHookConflictError(f"cannot restore externally changed {patch.owner.__name__}.{patch.name}")
     for leases in _prefix_checkpoint_leases:
@@ -1270,6 +1335,12 @@ def unregister() -> None:
         else:
             delattr(patch.owner, patch.name)
     _patches.clear()
+    for patch in reversed(_cli_patches):
+        if patch.had_own_attribute:
+            setattr(patch.owner, patch.name, patch.original)
+        else:
+            delattr(patch.owner, patch.name)
+    _cli_patches.clear()
     if _finder in sys.meta_path:
         sys.meta_path.remove(_finder)
     _finder = None
