@@ -164,7 +164,7 @@ def restore_canonical_mamba(runner, tensors, blocks, committed_tokens: int,
         raise OffloadLifecycleError("canonical snapshot is missing native GDN tensors")
 
 
-def reset_restored_cursor(runner, request_id: str) -> None:
+def reset_restored_cursor(runner, request_id: str, *, scheduled_spec_tokens=None) -> None:
     """Run after native _update_states has added a resumed request row."""
     index = runner.input_batch.req_id_to_index.get(request_id)
     if index is None:
@@ -184,7 +184,23 @@ def reset_restored_cursor(runner, request_id: str) -> None:
     from ..integration.async_state_fence import clear_unscheduled_accepted
     clear_unscheduled_accepted(runner, request_id)
     request = runner.requests[request_id]
-    request.prev_num_draft_len = 0
+    # Native _update_states has already cleared any stale pre-preemption
+    # prev_num_draft_len (gpu_model_runner.py:1397) and called
+    # input_batch.update_req_spec_token_ids for the CURRENT admission step.
+    # In v0.30, resumed decode (or full-prompt prefix-hit) requests admitted
+    # into a decode batch use pad_spec_decode=True ([-1] * num_spec_tokens),
+    # and AsyncScheduler optimistically advances num_computed_tokens by
+    # 1 + num_spec_tokens. Overwriting prev_num_draft_len with 0 here disables
+    # Step T+1's async rejection correction and introduces a permanent
+    # +num_spec_tokens GPU position drift. Keep the current step's draft count.
+    if scheduled_spec_tokens is not None:
+        request.prev_num_draft_len = len(scheduled_spec_tokens.get(request_id, ()))
+    else:
+        batch_spec = getattr(runner.input_batch, "spec_token_ids", None)
+        if batch_spec is not None and index < len(batch_spec):
+            request.prev_num_draft_len = len(batch_spec[index])
+        else:
+            request.prev_num_draft_len = 0
     runner.mamba_state_idx.pop(request_id, None)
 
 

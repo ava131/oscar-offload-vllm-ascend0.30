@@ -799,6 +799,211 @@ class AsyncMambaPreemptionFixTests(unittest.TestCase):
             for name, original in orig_runner_methods.items():
                 self.assertIs(runner_mod.NPUModelRunner.__dict__[name], original)
 
+    def test_reset_restored_cursor_preserves_current_step_pad_spec_decode_draft_len(self):
+        dev = _FakeDeviceRuntime()
+        mod = _make_runner_module(dev)
+        runner = mod.NPUModelRunner(use_async=True)
+        runner.requests["R"] = NS(num_computed_tokens=33810, prev_num_draft_len=3)
+        runner.mamba_state_idx["R"] = 14
+        runner.input_batch.req_ids = ["R"]
+        runner.input_batch.req_id_to_index = {"R": 0}
+        runner.input_batch.prev_req_id_to_index = {"R": 0}
+
+        # Explicit scheduled_spec_tokens with pad_spec_decode placeholders keeps K=3.
+        reset_restored_cursor(runner, "R", scheduled_spec_tokens={"R": [-1, -1, -1]})
+        self.assertEqual(runner.requests["R"].prev_num_draft_len, 3)
+        self.assertNotIn("R", runner.mamba_state_idx)
+        self.assertNotIn("R", runner.input_batch.prev_req_id_to_index)
+
+        # Prefill / non-padded restore with no scheduled spec tokens resets stale count to 0.
+        runner.requests["R"].prev_num_draft_len = 3
+        reset_restored_cursor(runner, "R", scheduled_spec_tokens={})
+        self.assertEqual(runner.requests["R"].prev_num_draft_len, 0)
+
+        # Without scheduled_spec_tokens arg, fall back to input_batch.spec_token_ids[index].
+        runner.input_batch.spec_token_ids = [[-1, -1, -1]]
+        runner.requests["R"].prev_num_draft_len = 0
+        reset_restored_cursor(runner, "R")
+        self.assertEqual(runner.requests["R"].prev_num_draft_len, 3)
+
+        runner.input_batch.spec_token_ids = [[]]
+        reset_restored_cursor(runner, "R")
+        self.assertEqual(runner.requests["R"].prev_num_draft_len, 0)
+
+        # Verify connector.after_native_update_states forwards scheduled_spec_decode_tokens
+        # in both sync (load_async=False) and async (load_async=True) modes.
+        with _connector_module() as connector_mod:
+            for load_async in (False, True):
+                for spec_tokens, expected_len in (({"R": [-1, -1, -1]}, 3), ({}, 0)):
+                    with self.subTest(load_async=load_async, expected_len=expected_len):
+                        runner.requests["R"].prev_num_draft_len = 3
+                        runner.mamba_state_idx["R"] = 14
+                        connector = object.__new__(connector_mod.OscarAscendStoreConnector)
+                        connector.load_async = load_async
+                        connector._loading_request_ids = set()
+                        plan = NS(request_id="R", generation=94)
+                        connector._restored_cursors = {"R": plan} if load_async else {}
+                        meta = NS(
+                            restores=() if load_async else (plan,),
+                            generations={"R": 94},
+                        )
+                        so = NS(
+                            kv_connector_metadata=meta,
+                            num_scheduled_tokens={"R": 1 + expected_len},
+                            scheduled_spec_decode_tokens=spec_tokens,
+                            finished_req_ids=set(),
+                        )
+                        connector.after_native_update_states(runner, so)
+                        self.assertEqual(runner.requests["R"].prev_num_draft_len, expected_len)
+                        self.assertNotIn("R", runner.mamba_state_idx)
+
+    def test_pad_spec_decode_swap_restore_avoids_permanent_gpu_drift_with_negative_control(self):
+        """Reproduce Issue #1 Comment 1/3/4: zeroing prev_num_draft_len after
+        _update_states on a pad_spec_decode=True swap restore causes permanent
+        +3 GPU drift and an out-of-allocation null-block access at the next
+        2304-token physical page boundary.
+        """
+        from oscar_ascend.offload.state import committed_position
+
+        block_size = 2304
+        num_spec = 3
+        restore_pos = 29926  # 13 * 2304 - 26 (exact Issue #1 Comment 1 restore position)
+        # Step T rejects all 3 placeholder drafts (valid=1); later decode steps accept 1..4 tokens.
+        step_valid_counts = [1, 2, 3, 2, 1, 3, 2, 4, 2, 3, 2, 3, 2, 2]
+
+        def simulate(*, clobber_prev_draft_len: bool):
+            with _connector_module() as connector_mod:
+                dev = _FakeDeviceRuntime()
+                mod = _make_runner_module(dev)
+                runner = mod.NPUModelRunner(use_async=True)
+                connector = object.__new__(connector_mod.OscarAscendStoreConnector)
+                connector.load_async = True
+                connector._loading_request_ids = set()
+                connector._restored_cursors = {"R": NS(request_id="R", generation=39)}
+
+                # Scheduler state right after WAITING_FOR_REMOTE_KVS completes.
+                sched_real_computed = restore_pos
+                sched_optimistic_computed = restore_pos
+                sched_pending_rejected = 0  # async 1-step pipeline lag
+
+                # Worker state prior to Step T: R was preempted earlier and is not in input_batch.
+                runner.requests["R"] = NS(num_computed_tokens=0, prev_num_draft_len=3)
+                runner.input_batch.req_ids = []
+                runner.input_batch.req_id_to_index = {}
+                runner.input_batch.prev_req_id_to_index = {}
+                gpu_num_computed = 0
+                prev_valid_count = None
+                prev_num_draft_tokens = 0
+                gpu_drifts: list[int] = []
+                unallocated_block_overflows: list[tuple[int, int, int]] = []
+                swap_committed_drifts: list[int] = []
+
+                for step, valid_count in enumerate(step_valid_counts):
+                    # 1) Scheduler allocates blocks for sched_optimistic_computed + 4 tokens.
+                    if step == 0:
+                        req_in_batch = False
+                        scheduled_num_computed = restore_pos
+                        scheduled_spec = {"R": [-1] * num_spec}  # pad_spec_decode=True
+                        sched_optimistic_computed = restore_pos + 1 + num_spec
+                        alloc_blocks = (restore_pos + 1 + num_spec + block_size - 1) // block_size
+                    else:
+                        req_in_batch = True
+                        scheduled_num_computed = sched_optimistic_computed
+                        scheduled_spec = {"R": [-1] * num_spec}
+                        alloc_blocks = (scheduled_num_computed + 1 + num_spec + block_size - 1) // block_size
+                        sched_optimistic_computed += 1 + num_spec
+
+                    # 2) Worker _update_states (mirrors gpu_model_runner.py:1371-1584).
+                    prev_num_draft_tokens = 0
+                    deferred_correction_opt = None
+                    req_state = runner.requests["R"]
+                    if req_state.prev_num_draft_len and runner.use_async_scheduling:
+                        if not req_in_batch:
+                            req_state.prev_num_draft_len = 0
+                        else:
+                            deferred_correction_opt = req_state.prev_num_draft_len
+                            if "R" in runner.input_batch.prev_req_id_to_index:
+                                prev_num_draft_tokens = req_state.prev_num_draft_len
+                    req_state.num_computed_tokens = scheduled_num_computed
+                    if not req_in_batch:
+                        runner.input_batch.req_ids = ["R"]
+                        runner.input_batch.req_id_to_index = {"R": 0}
+                    # input_batch.update_req_spec_token_ids sets prev_num_draft_len = len(spec).
+                    req_state.prev_num_draft_len = len(scheduled_spec.get("R", ()))
+
+                    # 3) Connector after_native_update_states -> reset_restored_cursor.
+                    if step == 0:
+                        if clobber_prev_draft_len:
+                            # Old bug: unconditional request.prev_num_draft_len = 0.
+                            req_state.prev_num_draft_len = 0
+                        else:
+                            so = NS(
+                                kv_connector_metadata=NS(restores=(), generations={"R": 39}),
+                                num_scheduled_tokens={"R": 1 + num_spec},
+                                scheduled_spec_decode_tokens=scheduled_spec,
+                                finished_req_ids=set(),
+                            )
+                            connector.after_native_update_states(runner, so)
+
+                    # 4) _prepare_inputs: mirrors update_num_computed_tokens_for_batch_change
+                    #    and correct_optimistic_seq_lens_cpu (vllm_ascend/spec_decode/utils.py).
+                    prev_pos = runner.input_batch.prev_req_id_to_index.get("R", -1)
+                    participating = (prev_pos >= 0) and (prev_num_draft_tokens > 0)
+                    if participating and prev_valid_count is not None:
+                        gpu_num_computed = gpu_num_computed + prev_valid_count
+                        cpu_seq_len = (scheduled_num_computed + 1 + num_spec) - (
+                            prev_num_draft_tokens + 1 - prev_valid_count
+                        )
+                    else:
+                        gpu_num_computed = scheduled_num_computed
+                        cpu_seq_len = scheduled_num_computed + 1 + num_spec
+
+                    # Deferred CPU correction runs before preprocess_mamba (model_runner_v1.py:2421).
+                    if deferred_correction_opt is not None and prev_valid_count is not None:
+                        req_state.num_computed_tokens -= deferred_correction_opt - (prev_valid_count - 1)
+
+                    gpu_drifts.append(gpu_num_computed - sched_real_computed)
+                    max_gpu_pos = gpu_num_computed + num_spec
+                    if max_gpu_pos // block_size >= alloc_blocks:
+                        unallocated_block_overflows.append((step, max_gpu_pos, alloc_blocks * block_size))
+
+                    # Verify WorkerCheckpointTracker committed_position if swapped right after this step.
+                    worker_committed = committed_position(gpu_num_computed, 1 + num_spec, num_spec, valid_count)
+                    real_after_step = sched_real_computed + valid_count
+                    swap_committed_drifts.append(worker_committed - real_after_step)
+
+                    # If fixed, CPU optimistic_seq_lens_cpu and req_state.num_computed_tokens match GPU.
+                    if not clobber_prev_draft_len:
+                        self.assertEqual(cpu_seq_len, gpu_num_computed + 1 + num_spec)
+                        self.assertEqual(req_state.num_computed_tokens, sched_real_computed)
+
+                    # 5) End of step: publish prev_req_id_to_index and previous async output to scheduler.
+                    runner.input_batch.prev_req_id_to_index = {"R": 0}
+                    if step >= 1:
+                        # Scheduler now receives step-1's output and subtracts rejected placeholders.
+                        sched_optimistic_computed -= sched_pending_rejected
+                    sched_pending_rejected = (1 + num_spec) - valid_count
+                    sched_real_computed = real_after_step
+                    prev_valid_count = valid_count
+
+                return gpu_drifts, unallocated_block_overflows, swap_committed_drifts
+
+        # Negative control: clobbering prev_num_draft_len=0 causes permanent +3 GPU drift
+        # from Step T+1 onward, overflows into unallocated block 13 (>= 29952) before the
+        # scheduler allocates block 13, and inflates swap committed_tokens by +3.
+        bad_drifts, bad_overflows, bad_swap_drifts = simulate(clobber_prev_draft_len=True)
+        self.assertEqual(bad_drifts[0], 0)
+        self.assertTrue(all(d == 3 for d in bad_drifts[1:]), f"expected permanent +3 drift, got {bad_drifts}")
+        self.assertTrue(len(bad_overflows) > 0, "negative control must overflow unallocated block 13")
+        self.assertTrue(all(d == 3 for d in bad_swap_drifts[1:]))
+
+        # Fixed path: zero GPU drift on every step, zero unallocated block overflows across
+        # the 29952 physical page boundary, and exact swap committed_tokens on every step.
+        good_drifts, good_overflows, good_swap_drifts = simulate(clobber_prev_draft_len=False)
+        self.assertEqual(good_drifts, [0] * len(step_valid_counts))
+        self.assertEqual(good_overflows, [])
+        self.assertEqual(good_swap_drifts, [0] * len(step_valid_counts))
+
 
 if __name__ == "__main__":
     unittest.main()

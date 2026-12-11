@@ -663,9 +663,12 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def after_native_update_states(self, runner, scheduler_output):
         metadata = scheduler_output.kv_connector_metadata
+        scheduled_spec_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         if not self.load_async:
             for plan in metadata.restores:
-                reset_restored_cursor(runner, plan.request_id)
+                reset_restored_cursor(
+                    runner, plan.request_id, scheduled_spec_tokens=scheduled_spec_tokens
+                )
             return
         scheduled = scheduler_output.num_scheduled_tokens
         if (self._loading_request_ids.intersection(scheduled)
@@ -681,7 +684,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if plan is not None:
                 if metadata.generations.get(rid) != plan.generation:
                     raise OffloadLifecycleError("async restore admission generation changed")
-                reset_restored_cursor(runner, rid)
+                reset_restored_cursor(
+                    runner, rid, scheduled_spec_tokens=scheduled_spec_tokens
+                )
 
     def _load_payload(self, plan, producer_event=None):
         # The plan and registered export geometry contain only immutable page
