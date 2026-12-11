@@ -28931,3 +28931,19 @@ FAILED tests/test_cv_contracts.py::test_npu_cv_matches_independent_dense_pr_orac
 **另外确认但未修改的一般边界**：任一行接近独立draft上限时，原生整批skip不维护其它行draft KV；下一次首pass只处理新输入，可能留下历史空洞。真实native gate/skip/firstpass与生产causal-window回归确认此缺口。当前实际draft上限未知；只放宽gate又会在负mRoPE逻辑越界时破坏现有保护，需要完整逐行草稿维护协议，不把未经验证的更大改动塞入本次修复。
 
 源码/CPU证据、回归和归因限制见 `docs/issue1_compatibility_audit.md`。507011/507035本身不能区分首次错误的graph/eager来源；guard每个block扫描各状态数组的分片，不能只凭blk编号唯一认定attention/merge。冻结guard、全部CANN算子、PT、MTP3及graph/offload配置未变；本轮未连接真机，不宣布故障已消失。
+
+## [181] 真机回传（2026-12-11）· 9243276运行更久仍Trap，External hit为0但实际swap已恢复
+
+原始证据：[01:35:46错误栈](https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1#issuecomment-7606736410)、[同轮前置运行日志](https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1#issuecomment-7606887568)。用户明确测的是9243276。TP0 pid62245在PC start ...026fc340 -> current ...026fc594/...026fc5a4（+0x254/+0x264）再次Trap，507011在MTP compact→OSCAR prepare→aclnnAdds暴露；无首错guard族/码，不从异步Python栈认定具体算子或唯一根因。
+
+**新增运行事实**：01:34:23--01:35:43本地prefix hit约37.3%→43.3%，External prefix hit持续0.0%，Running最高31，KV约94.4%--99.7%。四rank实际完成37334、37002、39936-token checkpoint的私有swap保存/恢复，分别generation81/86/90。故不能把External0解释为offload没被使用。这些数值是checkpoint位置，若有local hit不等于本次网络传输token数；不按四rank相加。HTTP200头和oscar-stats total不冒充完成请求数量。
+
+**确认并修复的遗漏，非该次唯一硬件归因**：恢复reset在native batch重排之后、D2H accepted旧行快照重排之前，按current index写runner.num_accepted_tokens.np=1，可覆盖别的存活请求。原样执行真实native reorder：旧[完成A,C]，恢复prefill R填空为[R,C]，按decode/prefill重排为[C,R]；R当前row1覆盖C旧row1，C accepted4被改1，GDN读第0列而非第3列。修复移除旧快照早写，保留current InputBatch=1、只移除恢复ID的旧映射，由原生同步/异步remapper正确初始化。GPU computed correction可能独立保持正确，不能把该反例直接写成slot损坏；模型流屏障也无法修CPU行身份错误。
+
+**旧缓存隔离**：此前namespace没有绑定checkpoint生命周期修复协议。相同模型/PT/数值/布局下，SDK若保留旧对象，新代码可能继续命中旧错误checkpoint。现增加checkpoint_protocol=oscar-vllm-v0.30-checkpoint-v2到identity manifest，自动隔离旧key且不删除共享池；同新版本跨TP/重启仍可复用。实际旧payload命中→新协议miss→新协议发布后跨session hit的CPU回归证明隔离；本轮未证明现场读过旧对象。
+
+**完成记录**：原生external prefix百分比只计普通新请求，preempted swap hit独立记账；保留原生含义，在scheduler收到最后唯一TP receipt后增印一条KV_OFFLOAD_SWAP_COMPLETE action=save/restore、tokens、ranks及discarded。它证明全TP同步SDK操作已完成，不宣称模型已admit、网络bytes或新请求prefix命中；重复ACK不重复，零token不假报搬运。
+
+本地验证执行真实native行序/accepted重排、GPU correction、GDN copy/pre/postprocess和CPU字节存储；覆盖MTP接受1--4、D2H前后、重复恢复/迁页/复用、共享页/NULL页/预留页、取消/TP迟到。详见docs/issue1_compatibility_audit.md。没有连接NPU、没有硬件服务或性能验收；MTP3、target graph、async offload、PT和CANN源保持。官方Qwen3.8-27B未修改配置下target/draft均262144，不能用32768默认草稿上限解释本次25K--40K日志。
+
+本轮最终组合回归408项CPU通过，git diff --check通过；两棵pinned原生参考树保持未修改。该结果不升级真机Trap、完整服务或性能验收状态。

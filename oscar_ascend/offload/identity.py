@@ -2,6 +2,8 @@
 
 Archive #86/#97/#127/#128/#157/#163/#171: PT/model/math/physical geometry and
 MTP/GDN protocols cannot share remote objects by model path or token hash alone.
+Archive #179/#180/#181: lifecycle repairs must not consume checkpoints produced by
+the old counter, page-reuse or restored-row protocol, even at identical geometry.
 The existing rotation pair publication lock and SHA manifest are reused. This
 module reads host metadata once at registration, never on an attention step.
 """
@@ -18,6 +20,9 @@ from typing import Any, Mapping
 from .layout import LayerCacheExport
 
 NAMESPACE_SCHEMA = "oscar-vllm-v0.30-physical-cache-v1"
+# Byte layout is unchanged. This version fences the committed-state producer
+# contract so immutable prefixes from the faulty lifecycle cannot be selected.
+CHECKPOINT_PROTOCOL = "oscar-vllm-v0.30-checkpoint-v2"
 
 
 def _digest_file(path: Path) -> str:
@@ -168,7 +173,8 @@ def build_namespace_identity(config: Mapping[str, Any], layouts: Mapping[str, La
             "oscar_current_only_policy", "cache_format"}
     keys.update(key for key in config if key.startswith("experimental_"))
     semantics = {key: config[key] for key in sorted(keys) if key in config}
-    manifest = {"schema": NAMESPACE_SCHEMA, "model_fingerprint": fingerprint,
+    manifest = {"schema": NAMESPACE_SCHEMA, "checkpoint_protocol": CHECKPOINT_PROTOCOL,
+                "model_fingerprint": fingerprint,
                 "model_config": json.loads((model / "config.json").read_text()),
                 "rotation": rotation, "semantics": semantics, "tp_size": tp_size,
                 "codec": "INT2-packed-codes-with-exact-physical-window",

@@ -3,8 +3,9 @@
 Archive #37-49: scheduled counts and stored/accepted state have different
 owners. Archive #127/#128: index native physical groups, never metadata128.
 Archive #157/#163: true warm prefill uses state column zero; MTP uses only
-its accepted column. Archive #171/#179: finish the previous GDN writer before
+its accepted column. Archive #171/#179/#180/#181: finish the previous GDN writer before
 physical-page or persistent block-table reuse, including restore destinations.
+Keep previous-row accepted snapshots intact until native remapping on resume.
 Evidence: pinned model_runner_v1._prepare_inputs/_update_states_after_model_execute,
 mamba_utils.preprocess_mamba/postprocess_mamba_align_gpu and copy functions.
 All copies are offload-only; existing model arithmetic/CANN sources are unchanged.
@@ -166,14 +167,21 @@ def restore_canonical_mamba(runner, tensors, blocks, committed_tokens: int,
 
 
 def reset_restored_cursor(runner, request_id: str) -> None:
-    """Run after native _update_states has added a resumed request row."""
+    """Reset the resumed row without modifying the previous batch snapshot.
+
+    In async MRV1, num_accepted_tokens.np still holds the preceding iteration's
+    row order until _prepare_inputs waits for D2H and remaps it. Writing the
+    restored request's CURRENT index there can overwrite a different request's
+    accepted count. Removing the restored identity from the previous mapping
+    lets the native remapper initialize its new count to one at the right seam.
+    """
     index = runner.input_batch.req_id_to_index.get(request_id)
     if index is None:
         raise OffloadLifecycleError("restored request was not added to the native input batch")
     runner.input_batch.num_accepted_tokens_cpu[index] = 1
-    runner.num_accepted_tokens.np[index] = 1
-    # _prepare_inputs copies these CPU values; async remapping must treat the
-    # resumed request as new, exactly as native remove_request/add_request do.
+    # Sync mode copies the current CPU counts. Async mode must treat the
+    # resumed request as new when remapping the completed previous snapshot,
+    # exactly as native remove_request/add_request do.
     previous = runner.input_batch.prev_req_id_to_index
     if previous is not None:
         previous.pop(request_id, None)

@@ -588,6 +588,8 @@ M_runtime_extra_peak = 旋转常量 + 算子 workspace + MTP 必要暂存
 
 ### 8.2 将历史错误转化为回归检查
 
+2026-12-11档案#181：9243276在实际swap恢复后仍Trap。修复reset按current行号覆盖prev accepted快照，真实native reorder/同步/GPU correction/SSM选择链负控；同场回归连续恢复迁页、共享/NULL/lookahead字节保护。checkpoint protocol v2隔离旧错误remote prefix且保持新版本跨重启复用；allTP完成日志单条去重，不改原生external hit百分比。官方未修改Qwen3.8-27B配置target/draft均262144，32K上限推断不用于本轮归因。证据见[兼容审计](docs/issue1_compatibility_audit.md)，未连接NPU，不声明硬件故障已排尽。
+
 2026-12-10档案#179/#180：自写offload在KV近满、换出恢复后Trap。新增真实native页表后处理双队列错页反例、partial restore的manager/pool错误hash反例及预算/verifier边界回归；模型流在任何页复用前等待旧GDN writer，非对齐prefill先物化下一状态边界。另保留MTP整batch skip导致历史空洞的未修边界回归，不能只放宽fit gate。详见 [兼容审计](docs/issue1_compatibility_audit.md)，CPU通过不升级NPU/图/服务状态。
 
 2026-11-12档案#175（同族#153）：finite C4/C16 已写入manifest却漏登扩展自报capabilities，启动被拒绝。补齐绑定能力表，必须执行完整C++/CMake/Python能力集合对拍与loader差集诊断测试；保持严格加载校验，重新编译后真机启动仍待用户确认。
@@ -604,6 +606,7 @@ M_runtime_extra_peak = 旋转常量 + 算子 workspace + MTP 必要暂存
 
 | 历史现象 | 必须落实的检查与处理 |
 | --- | --- |
+| #181 恢复后accepted行身份错配、external0误判卸载无效 | 保持prev-row D2H快照直到native remap，只重置恢复行current状态并移除该旧ID；真实完成+恢复+重排链负控验证。checkpoint协议隔离旧payload并验证新版本重启hit。swap完成须allTP/唯一receipt，取消标discarded，不能改原生百分比假造命中。 |
 | #179/#180 自写offload反复换出恢复后Trap | 计数副本事件不能替代页表/物理池reuse屏障；覆盖旧global后处理与新zero/copy/table上传及async restore的次序。partial state不得冒充完整GDN hash；执行真实native splitter/manager/pool负控，保留单token完整verifier。MTP整批skip空洞另列未修，错误码/blk编号不能替代首错族/码。 |
 | #163续审：PC align的warm spec-width prefill读错GDN状态 | 保留真实prefill分类与第0列最终提交，阻止误入decode图；normal decode/dummy/capture保持。末尾预算、prefix命中、跨块预处理、conv/SSM与下一decode成链验证，不用总输入长度分界。 |
 | #173/#174 四指标精度不合格；native_exact方案无有效模型交付 | 默认撤下该policy并清除旧配置残留，保留失败证据；局部旋转误差改善不能替代四项质量与两性能场景共同验收。 |

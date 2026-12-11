@@ -8,6 +8,8 @@ Saves retain synchronous ownership barriers. Optional background reads use
 native WAITING_FOR_REMOTE_KVS and all-TP receive completion before admission.
 Archive #182/#183: batch cold prefix-index probes while retaining descending
 complete-checkpoint selection, explicit errors and native salted identities.
+Archive #179/#180/#181: report logical swap completion only after every TP receipt;
+native external-prefix percentages exclude these preempted-request transfers.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 from .config import validate_transfer_config, allocate_aligned_bytes
 from .layout import export_kv_caches, registration_regions, StorageRegion
-from .identity import build_namespace_identity
+from .identity import CHECKPOINT_PROTOCOL, build_namespace_identity
 from .plans import PayloadPlan, object_key, expected_keys, snapshot_key, prefix_plan, prefix_identity
 from .scheduler import (OffloadSchedulerState, RequestSnapshot, SnapshotAck,
                         OffloadLifecycleError, freeze_block_ids, token_digest)
@@ -252,6 +254,10 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         record.saves[ack.rank] = ack
         if not self.scheduler_state.acknowledge(ack) and not (record.restore_queued or record.restore_dispatched):
             record.discarded = True
+        if previous is None and len(record.saves) == self.world_size and ack.committed_tokens:
+            print(f"[oscar] KV_OFFLOAD_SWAP_COMPLETE action=save request={ack.request_id} "
+                  f"tokens={ack.committed_tokens} ranks={self.world_size}/{self.world_size} "
+                  f"discarded={str(record.discarded).lower()}", flush=True)
         self._collect_swap(ack.identity)
 
     def _record_load(self, receipt):
@@ -267,6 +273,12 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if previous is not None and previous != receipt:
             raise OffloadLifecycleError("conflicting private swap load receipt")
         record.loads[receipt.rank] = receipt
+        if previous is None and len(record.loads) == self.world_size and receipt.committed_tokens:
+            # SDK reads have completed on every rank. Native admission/cancel
+            # handling follows separately; this is not a new-prefix hit.
+            print(f"[oscar] KV_OFFLOAD_SWAP_COMPLETE action=restore request={receipt.request_id} "
+                  f"tokens={receipt.committed_tokens} ranks={self.world_size}/{self.world_size} "
+                  f"discarded={str(record.discarded).lower()}", flush=True)
         self._collect_swap(receipt.identity)
 
     def get_handshake_metadata(self):
@@ -312,7 +324,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         print(f"[oscar] KV_OFFLOAD_READY backend=memcache namespace={self.namespace} "
               f"rank={self.rank} groups={len(self.cache_config.kv_cache_groups)} "
               "layout=packed+windows+tags+gdn graph_addresses=fixed "
-              f"load_async={str(self.load_async).lower()}", flush=True)
+              f"load_async={str(self.load_async).lower()} "
+              f"checkpoint_protocol={CHECKPOINT_PROTOCOL}", flush=True)
         groups = []
         for gid, group in enumerate(self.cache_config.kv_cache_groups):
             name = group.layer_names[0]

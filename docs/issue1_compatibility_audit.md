@@ -36,8 +36,9 @@ nonzero layer offsets, save-before-reuse, TP receipts, asynchronous restore
 admission, metadata RPC and prefix checkpoints. This does not establish real
 NPU/SDK DMA or graph completion.
 
-The issue lacks the first failing guard's site/family/code and preceding
-save/restore records. Index/Sub/Slice expose an asynchronous stream failure.
+The initial issue fragment lacked the first failing guard's site/family/code
+and preceding save/restore records. Later comments supply transfer records,
+but still no first failing status family/code. Index/Sub/Slice expose an asynchronous stream failure.
 That stack cannot distinguish an earlier target graph error from an MTP guard.
 Neither disabling MTP nor fixing the zeroer proves the reported crash resolved.
 
@@ -157,6 +158,15 @@ executes those actual methods and checks the missing position against the
 production causal-window rule, for limits 32768 and 262144. A draft limit can
 remain smaller than the target limit; the issue dump alone does not reveal it.
 
+The official [Qwen3.8-27B config](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
+has `text_config.max_position_embeddings=262144`; its
+[tokenizer config](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/tokenizer_config.json)
+also declares 262144. The pinned Qwen MTP conversion preserves that text length,
+and unspecified draft length resolves to `min(draft, target)`. With those
+unmodified files and the current target length, both limits are 262144. There
+is no implicit 32768 MTP limit: the reported 25K--40K checkpoints do not support
+that explanation. The general boundary regression remains separate.
+
 Simply relaxing the fit test is unsafe: a separate real-native negative-mRoPE
 case has logical KV position beyond the limit while the RoPE coordinate still
 appears in range. The current plugin correctly rejects that live row. A general
@@ -181,3 +191,96 @@ contract regressions. The last group used local Unix IPC with isolated pyzmq;
 no NPU service or performance test ran. `git diff --check` passed. All tests
 demonstrating the unmodified MTP skip gap are explicitly negative controls,
 not assertions that that gap has been repaired.
+
+## 2026-12-11: restored request row ownership and producer protocol
+
+Hardware evidence: the [01:35:46 error](https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1#issuecomment-7606736410)
+again reports PC offsets 0x254/0x264 and 507011. The Python observation point is
+MTP compact forward -> OSCAR prepare -> aclnnAdds. It is the same guard-Trap
+signature, not proof of the same first failing family or cause.
+
+The [additional preceding log](https://github.com/ava131/oscar-offload-vllm-ascend0.30/issues/1#issuecomment-7606887568)
+identifies the same worker PIDs and shows complete four-rank swap save/restore
+pairs for checkpoints 37334, 37002 and 39936 (generations 81, 86 and 90).
+Meanwhile External prefix hit remains 0.0%, local hit rises from 37.3% to
+43.3%, and Running reaches 31. These are checkpoint cursors, not measured
+network traffic; local-prefix pages may already be resident. HTTP 200 and
+the `oscar-stats total` counter are not completed-request evidence.
+
+### Fixed: resume reset overwrote a different request's previous-row count
+
+`reset_restored_cursor` runs after native batch update/reordering but before
+native accepted-count synchronization. Its old write
+`runner.num_accepted_tokens.np[current_index] = 1` therefore addressed a buffer
+that still belonged to the **previous** batch order. A restored row can occupy
+the old position of a live request whose accepted count is still needed.
+
+The real native reorder supplies a concrete example: old batch `[finished A,C]`,
+restored prefill R filling the hole -> `[R,C]`, followed by decode/prefill
+reorder -> `[C,R]`. R's current row 1 overwrites C's previous row 1. With C's
+accepted count 4 and an already-completed D2H, the old code publishes `[1,1]`
+instead of `[4,1]`. GDN then selects temporal column 0 instead of column 3,
+or the wrong conv history slice. A GPU stream dependency cannot repair this
+CPU row-identity error.
+
+The repair leaves the previous-row buffer untouched, resets only the current
+InputBatch row, and removes only the restored identity from the previous map.
+The existing native remapper initializes that new row to one after D2H while
+preserving every still-running request. Native GPU computed-token correction
+and deferred CPU correction continue to use their own valid-count/mapping
+contracts. The regression verifies them too: the old CPU accepted bug does
+**not** by itself prove a computed-token or slot error.
+
+`test_offload_restore_row_order.py` executes native reorder, previous-row
+mapping, remapping, GPU correction and temporal copy specifications, with a
+negative control restoring the old write. It covers accepted 1--4, D2H before
+and after reset, simultaneous restores and sync/async empty mappings.
+`test_offload_canonical_cycles.py` adds repeated restore/execute/preempt cycles,
+native GDN pre/postprocessing, physical-page reuse and poisoned unused state.
+`test_offload_dma_ownership.py` checks actual CPU byte transfers preserve local
+shared FULL windows/tags, GDN null pages and unconsumed lookahead allocations.
+
+### Fixed: repaired producers no longer select old-protocol prefixes
+
+The byte layout has not changed, but old lifecycle bugs could have produced
+incorrect complete checkpoints under the same model/PT/geometry namespace.
+Restarting Python alone does not invalidate surviving shared remote objects.
+Namespace manifests now include
+`checkpoint_protocol=oscar-vllm-v0.30-checkpoint-v2`. All index/payload keys
+automatically derive a new namespace; old objects are left intact. New-version
+processes/ranks still share a stable identity, so caching across subsequent
+restarts remains supported. The readiness log prints the protocol identifier.
+
+`test_offload_checkpoint_protocol.py` publishes actual CPU payloads with the old
+identity and proves the old connector hits them. The repaired identity misses
+those objects without deleting them, can publish/select a new checkpoint,
+and a fresh connector session can reuse the new checkpoint. This is protection
+against a reachable stale-data risk, not evidence this run read an old prefix.
+
+### External hit and swap completion are different evidence
+
+Native `PrefixCacheStats.record(preempted=True)` records swap resume matches
+in `preempted_hits/queries`. Terminal `CachingMetrics` and the external-prefix
+Prometheus counters consume ordinary new-request `hits/queries` only. Thus a
+real swap restore can coexist with a displayed 0.0%; the new log confirms it
+does here. A local hit that already covers the reusable checkpoint also needs
+no remote prefix GET. The native external metric keeps its existing meaning.
+
+The scheduler now prints `KV_OFFLOAD_SWAP_COMPLETE action=save|restore` once
+after the final unique TP receipt, with request, checkpoint tokens, rank count
+and `discarded` status. Duplicate/late receipts do not print twice, and a zero
+token snapshot does not claim a data transfer. Restore completion means every
+SDK read finished; native admission/cancellation follows independently. These
+lines do not measure bytes or count TP shards as separate requests and add no
+device synchronization. `test_offload_swap_completion_logs.py` covers the
+receipt joins, duplicates, cancellation and zero-token case.
+
+This change repairs confirmed source defects and improves completion evidence.
+It does not identify the first nonzero device status in the user's run or
+guarantee that every possible NPU Trap has been eliminated. MTP3, target graph,
+async offload, default launch settings, PT and all CANN sources are unchanged.
+
+Validation: the combined lifecycle, row-remapping, protocol-isolation, receipt,
+connector, transport, prefix, plugin and metadata IPC suite passed **408 CPU
+tests** in one run. `git diff --check` passed and both pinned reference trees
+remain unmodified. No NPU service, SDK DMA or performance validation ran.
