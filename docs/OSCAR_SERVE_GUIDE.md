@@ -43,7 +43,7 @@ pip install --no-build-isolation -e .
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `SOC_VERSION` / `OSCAR_SOC_VERSION` | 自动探测卡 0，探测不到回退 `ascend910b4` | 纯编译机（无挂载 NPU）时显式指定目标 SoC |
+| `OSCAR_SOC_VERSION` / `SOC_VERSION` | 优先按本机 NPU 探测，无卡时回退 `SOC_VERSION` 再回退 `ascend910b4` | 显式覆盖目标 SoC（`OSCAR_SOC_VERSION` 优先级最高，可避开基础镜像里预置的 `SOC_VERSION`） |
 | `OSCAR_BUILD_JOBS` | 自动按容器 CPU 配额 | 内存吃紧的构建机可限制 CMake 并行编译核数，例如 `OSCAR_BUILD_JOBS=8` |
 | `OSCAR_NO_AUTO_INSTALL_BUILD_DEPS` | 未设置（允许自动补装） | 设为 `1` 时禁止 `setup.py` 自动调用 pip，离线环境请先手动装好 `cmake`/`ninja`/`pybind11`/`threadpoolctl` |
 | `OSCAR_SKIP_BUILD_OPS` | 未设置（默认编译） | 仅在无 CANN/NPU 的纯主机单测环境设为 `1` 以跳过算子编译 |

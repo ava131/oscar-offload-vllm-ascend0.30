@@ -638,6 +638,46 @@ class OscarServePluginCLITests(unittest.TestCase):
         self.assertNotIn('NOT SOC_VERSION STREQUAL "ascend910b4"', cmake_text)
         self.assertIn('SOC_VERSION STREQUAL "ascend910b"', cmake_text)
 
+    def test_setup_detect_soc_prefers_live_npu_over_container_soc_version(self):
+        fake_setuptools = types.ModuleType("setuptools")
+        fake_setuptools.Distribution = type("Distribution", (), {})
+        fake_setuptools.setup = lambda **kwargs: None
+        fake_cmd = types.ModuleType("setuptools.command")
+        fake_build_py = types.ModuleType("setuptools.command.build_py")
+        fake_build_py.build_py = type("build_py", (), {})
+        fake_develop = types.ModuleType("setuptools.command.develop")
+        fake_develop.develop = type("develop", (), {})
+        fake_editable = types.ModuleType("setuptools.command.editable_wheel")
+        fake_editable.editable_wheel = type("editable_wheel", (), {})
+        source = (REPO_ROOT / "setup.py").read_text(encoding="utf-8")
+        ns: dict = {"__file__": str(REPO_ROOT / "setup.py"), "__name__": "_oscar_setup_soc"}
+        with patch.dict(
+            sys.modules,
+            {
+                "setuptools": fake_setuptools,
+                "setuptools.command": fake_cmd,
+                "setuptools.command.build_py": fake_build_py,
+                "setuptools.command.develop": fake_develop,
+                "setuptools.command.editable_wheel": fake_editable,
+            },
+        ):
+            exec(compile(source, str(REPO_ROOT / "setup.py"), "exec"), ns)
+        detect_soc = ns["_detect_soc"]
+
+        # Container-baked SOC_VERSION=ascend910b1 should not override live 910B4 hardware.
+        ok_probe = types.SimpleNamespace(returncode=0, stdout="Ascend910B4\n")
+        fail_probe = types.SimpleNamespace(returncode=1, stdout="")
+        with patch.dict(os.environ, {"SOC_VERSION": "ascend910b1"}, clear=False):
+            os.environ.pop("OSCAR_SOC_VERSION", None)
+            with patch("subprocess.run", return_value=ok_probe):
+                self.assertEqual(detect_soc(), "Ascend910B4")
+            with patch("subprocess.run", return_value=fail_probe):
+                self.assertEqual(detect_soc(), "ascend910b1")
+        # Explicit OSCAR_SOC_VERSION overrides everything.
+        with patch.dict(os.environ, {"OSCAR_SOC_VERSION": "ascend910b2", "SOC_VERSION": "ascend910b1"}, clear=False):
+            with patch("subprocess.run", return_value=ok_probe):
+                self.assertEqual(detect_soc(), "ascend910b2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,9 +79,13 @@ def _ensure_build_dependencies() -> None:
 
 
 def _detect_soc() -> str:
-    explicit = os.environ.get("OSCAR_SOC_VERSION") or os.environ.get("SOC_VERSION")
-    if explicit:
+    # 1. Explicit OSCAR override always wins.
+    explicit = os.environ.get("OSCAR_SOC_VERSION")
+    if explicit and explicit.strip():
         return explicit.strip()
+    # 2. Prefer actual mounted NPU hardware over a container-baked SOC_VERSION
+    #    (official vllm-ascend A2 images often export SOC_VERSION=ascend910b1
+    #    even when running on 910B4 hosts).
     probe = subprocess.run(
         [sys.executable, "-c", "import torch, torch_npu; print(torch.npu.get_device_name(0))"],
         text=True,
@@ -90,6 +94,10 @@ def _detect_soc() -> str:
     )
     if probe.returncode == 0 and probe.stdout.strip():
         return probe.stdout.strip().splitlines()[-1].strip()
+    # 3. Fallback to container SOC_VERSION on headless/compiler-only hosts.
+    env_soc = os.environ.get("SOC_VERSION")
+    if env_soc and env_soc.strip():
+        return env_soc.strip()
     return "ascend910b4"
 
 
