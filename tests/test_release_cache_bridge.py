@@ -29,7 +29,8 @@ ASCEND = "references/vllm-ascend-v0.30.0/vllm_ascend/worker/"
 
 @pytest.mark.parametrize("cache_mode", ["none", "align"])
 @pytest.mark.parametrize("offload", [False, True])
-def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mode, offload):
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mode, offload, tp):
     def put_module(name, **members):
         module = ModuleType(name)
         module.__dict__.update(members)
@@ -40,7 +41,8 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
         return torch.empty((), dtype=dtype).element_size()
 
     dtypes = (torch.bfloat16, torch.bfloat16)
-    shapes = ((6, 2560), (12, 128, 128))
+    shapes = ((6, 10240 // tp), (48 // tp, 128, 128))
+    kv_heads = max(1, 4 // tp)
     put_module("vllm.utils.torch_utils", get_dtype_size=dtype_size)
     put_module("vllm.v1.core.single_type_kv_cache_manager", FullAttentionManager=object)
     put_module("vllm.v1.kv_cache_spec_registry", KVCacheSpecRegistry=object)
@@ -53,12 +55,12 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     cache = NS(cache_dtype="auto", block_size=128, mamba_cache_mode=cache_mode,
                mamba_block_size=262144, prefix_match_unit=None)
     model = NS(architecture="Qwen3_5", use_mla=False, dtype=torch.bfloat16,
-               get_num_kv_heads=lambda _: 1, get_head_size=lambda: 256)
+               get_num_kv_heads=lambda _: kv_heads, get_head_size=lambda: 256)
     align_hybrid_cache(None, NS(model_config=model, cache_config=cache, parallel_config=None),
                        backend, None)
     page = cache.mamba_page_size_padded
-    assert (cache.block_size, page) == (768, 817152)
-    assert cache.mamba_block_size == (768 if cache_mode == "align" else 262144)
+    assert (cache.block_size, page) == ((384, 545312) if tp == 8 else (768, 817152 * kv_heads))
+    assert cache.mamba_block_size == (cache.block_size if cache_mode == "align" else 262144)
 
     api = definitions(
         VLLM + "kv_cache_interface.py", "vllm.v1.kv_cache_interface",
@@ -74,7 +76,7 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
         kv_sharing_target_layer_name = None
         attn_type = "decoder"
         sliding_window = None
-        num_kv_heads = 1
+        num_kv_heads = kv_heads
         head_size = head_size_v = 256
         kv_cache_dtype = "auto"
         kv_cache_torch_dtype = torch.bfloat16
@@ -110,8 +112,10 @@ def test_release_shared_descriptor_preserves_physical_abi(monkeypatch, cache_mod
     assert native_specs["f0"].page_size_bytes == native_gdn.page_size_bytes == page
     specs = bridge.transform_native_specs(native_specs, metadata_bytes=4)
     full = specs["f1"]
-    assert full.block_size == (2304 if cache_mode == "align" else 2688)
-    assert full.state_content_size_bytes == 144 and full.unpadded_page_size_bytes == full.block_size * 144
+    align_block, none_block = (1152, 1280) if tp == 8 else (2304, 2688)
+    assert full.block_size == (align_block if cache_mode == "align" else none_block)
+    assert full.state_content_size_bytes == 144
+    assert full.unpadded_page_size_bytes == full.block_size * kv_heads * 144
     assert specs["g"] is native_gdn
     blocks = 3
     strides = api.compute_layout_strides(full, blocks, 2, NS(stride_order=(0, 1, 3, 2, 4)))

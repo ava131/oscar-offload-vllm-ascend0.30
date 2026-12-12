@@ -78,9 +78,10 @@ def _initial_forward(torch,impl,state,tensors,metadata,cut):
     return output,lse,records
 
 
-def run_case(torch,target,acceptance,device,cores,case):
+def run_case(torch,target,acceptance,device,cores,case,*,query_heads,kv_heads):
     mode='identity' if case.draft else 'hadamard'
-    fixture=shared.make_fixture(torch,reuse.Shape(case.name,case.lengths,case.contexts,256,1,1,False),target,
+    fixture=shared.make_fixture(torch,reuse.Shape(case.name,case.lengths,case.contexts,256,kv_heads,1,False,
+                                gqa_ratio=query_heads // kv_heads),target,
                                rotation_mode=mode)
     bf16=target.get('experimental_bf16_attention',False)
     expected_oracle=shared._expected(fixture,target,native_current=not shared.official_enabled(target))
@@ -217,9 +218,8 @@ def probe(config_path,acceptance_path):
     torch.set_num_threads(min(4,torch.get_num_threads()))
     if not torch.npu.is_available():raise RuntimeError('partition gate requires a real NPU')
     torch.npu.set_device(0)
-    from .probe_native_current_fia import _target_geometry
     from .build_ops import normalize_soc
-    if _target_geometry(target)!=(6,1,256):raise RuntimeError('partition gate requires target Hq6/Hkv1/D256')
+    query_heads, kv_heads, dim = shared.target_probe_geometry(target)
     if normalize_soc(torch.npu.get_device_name(0))!=target['soc_version']:
         raise RuntimeError('selected NPU does not match explicit target SoC')
     import vllm_ascend.ops  # noqa: F401
@@ -230,11 +230,12 @@ def probe(config_path,acceptance_path):
                          (set(shared.selected_operators(target).values()) if target.get('experimental_bf16_attention',False) else set()))
     rows=[];device=torch.device('npu:0');cores=reuse._core_count(torch,target)
     for case in case_plan():
-        rows.append(run_case(torch,target,acceptance,device,cores,case));gc.collect();torch.npu.empty_cache()
+        rows.append(run_case(torch,target,acceptance,device,cores,case,query_heads=query_heads,kv_heads=kv_heads));gc.collect();torch.npu.empty_cache()
         if rows[-1]['status']!='passed':raise RuntimeError('partition regression: '+case.name)
     report={'status':'passed','precision':'passed','performance':'not_run_user_requested' if target.get('experimental_bf16_attention',False) else 'passed','store_bitwise':'passed',
             'device_completion':'passed','cases':rows,'artifact_signature':manifest['signature'],
             'artifact_sha256':manifest['sha256'],'graph':'not_run_eager_scope','full_model_performance':'not_established'}
+    report["head_geometry"] = {"query": query_heads, "kv": kv_heads, "dim": dim}
     if target.get('experimental_bf16_attention',False):report.update(shared.precision_fields(target))
     shared.bind_aligned_evidence(report,target,bindings)
     validate_case_evidence(report,acceptance);return report

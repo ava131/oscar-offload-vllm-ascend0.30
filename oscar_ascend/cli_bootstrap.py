@@ -351,19 +351,20 @@ def canonicalize_kv_transfer_config(kv_transfer_config: Any, *, enable_oscar: bo
 
 def resolve_visible_devices(tp_size: int, dp_size: int, env: Mapping[str, str]) -> list[int]:
     """Derive visible physical NPU device IDs from env or TP/DP topology."""
+    from tools.device_config import required_devices, validate_placement
+
     visible = env.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
-    if visible:
-        devices: list[int] = []
-        for token in visible.split(","):
-            item = token.strip()
-            if not item.isdigit():
-                raise ValueError(f"ASCEND_RT_VISIBLE_DEVICES must list non-negative device IDs, got {visible!r}")
-            devices.append(int(item))
-        if not devices or len(set(devices)) != len(devices):
-            raise ValueError(f"ASCEND_RT_VISIBLE_DEVICES must contain distinct device IDs, got {visible!r}")
-        return devices
-    count = max(1, int(tp_size) * int(dp_size))
-    return list(range(count))
+    if not visible:
+        return list(range(required_devices(tp_size, dp_size)))
+    devices: list[int] = []
+    for token in visible.split(","):
+        item = token.strip()
+        if not item.isdigit():
+            raise ValueError(f"ASCEND_RT_VISIBLE_DEVICES must list non-negative device IDs, got {visible!r}")
+        devices.append(int(item))
+    # A cached rotation skips prepare_rotations and its target_env validation.
+    return validate_placement({"devices": devices, "tensor_parallel_size": tp_size,
+                               "data_parallel_size": dp_size})
 
 
 def _resolve_model_path(args: argparse.Namespace) -> str:
@@ -512,8 +513,10 @@ def synthesize_oscar_config(
     model_json = _inspect_model_json(model_path)
     dtype = _resolve_dtype(getattr(args, "dtype", "auto"), model_json)
 
-    tp_size = int(getattr(args, "tensor_parallel_size", 1) or 1)
-    dp_size = int(getattr(args, "data_parallel_size", 1) or 1)
+    tp_size = getattr(args, "tensor_parallel_size", 1)
+    dp_size = getattr(args, "data_parallel_size", 1)
+    tp_size = 1 if tp_size is None else tp_size
+    dp_size = 1 if dp_size is None else dp_size
     devices = resolve_visible_devices(tp_size, dp_size, env)
 
     raw_max_model_len = getattr(args, "max_model_len", None)

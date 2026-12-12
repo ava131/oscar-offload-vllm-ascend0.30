@@ -198,7 +198,7 @@ def _run_bf16_deployment(config, config_path, log_dir, status, env) -> int:
                         or report.get("validation_mode") != "correctness_only_user_requested"
                         or report.get("performance") != "not_run_user_requested"
                         or report.get("target_config_sha256") != digest):
-                    raise RuntimeError("short BF16 service/TP4/graph/MTP or owned-resource evidence incomplete")
+                    raise RuntimeError("short BF16 service/TP/graph/MTP or owned-resource evidence incomplete")
                 status["service_correctness"] = {"status": "passed", "report": str(service_path)}
         except (RuntimeError, OSError, ValueError, TypeError, AttributeError) as error:
             return _gate_failed(status, log_dir, name, str(error))
@@ -247,6 +247,9 @@ def main(argv=None) -> int:
         config = apply_model_options(config, args, require_model=require_model)
         config = select_offload(config, args.kv_offload)
         config = variant_config(config, args.variant or (None if args.only else "candidate"))
+        if args.plan and args.only not in {"environment", "runtime-readiness"}:
+            from .device_config import validate_placement
+            validate_placement(config)
     except (OSError, ValueError) as exc:
         if not args.plan:
             (log_dir / "config.log").write_text(f"FAILED phase=config: {exc}\n")

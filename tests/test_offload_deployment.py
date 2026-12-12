@@ -8,6 +8,17 @@ import pytest
 from tools import deploy, install_serve, memcache_config, observe_serve
 
 
+@pytest.mark.parametrize("capacity", [1, 2, 4, 8])
+def test_memcache_can_size_pool_for_local_tp(tmp_path, capacity):
+    options = dict(meta="tcp://meta.example:5000", config_store="tcp://config.example:6000", dram_gib=8)
+    with pytest.raises(ValueError, match="world_size"):
+        memcache_config.generate(tmp_path / "config", world_size=0, **options)
+    result = memcache_config.generate(tmp_path / "config", world_size=capacity, **options)
+    assert result["maximum_local_services"] == capacity
+    assert result["tp4_dram_gib"] == (32 if capacity >= 4 else None)
+    assert f"ock.mmc.local_service.world_size = {capacity}\n" in Path(result["local_config"]).read_text()
+
+
 def test_memcache_generation_uses_supplied_addresses_and_per_rank_capacity(tmp_path):
     result = memcache_config.generate(tmp_path / "config with spaces", meta="tcp://meta.example:5000",
         config_store="tcp://config.example:6000", dram_gib=8, world_size=16,

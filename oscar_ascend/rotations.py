@@ -83,11 +83,8 @@ def prepare_device_rotations(artifact: Mapping[str, Any], *, device: str = "npu"
     per_head = artifact.get("source_grouping") == "layer_kv_head"
     if per_head:
         heads = artifact.get("global_kv_heads")
-        # The deployed Qwen27B TP4 route has exactly one KV head per rank.
-        # Never broadcast a global/per-head matrix as a shared rotation.
-        if (type(tp_size) is not int or type(tp_rank) is not int or
-                not 0 <= tp_rank < tp_size or heads != tp_size):
-            raise ValueError("perhead_center currently requires one KV head per TP rank (Qwen27B TP4)")
+        from .tensor_parallel import kv_head_indices
+        indices = kv_head_indices(heads, tp_rank, tp_size)
     for name, entry in layers.items():
         k, v = entry.get("Rk"), entry.get("Rv")
         mean, clip = None, None
@@ -99,17 +96,20 @@ def prepare_device_rotations(artifact: Mapping[str, Any], *, device: str = "npu"
                     tuple(mean.shape) != (heads, dim) or mean.device != selected or
                     not bool(torch.isfinite(mean).all())):
                 raise ValueError(f"{name}: finite per-head key mean required")
-            k, v, mean = k[tp_rank].contiguous(), v[tp_rank].contiguous(), mean[tp_rank].contiguous()
+            selection = indices[0] if len(indices) == 1 else slice(indices[0], indices[-1] + 1)
+            k, v, mean = k[selection].contiguous(), v[selection].contiguous(), mean[selection].contiguous()
             if artifact.get('calibration_profile', {}).get('rotation_k_clip') == 'per_head_calibrated':
                 ratios = entry.get('k_clip_ratio')
                 if (not torch.is_tensor(ratios) or ratios.dtype != torch.float64 or
                         ratios.device.type != 'cpu' or tuple(ratios.shape) != (heads,) or
                         not bool(torch.isfinite(ratios).all()) or bool(((ratios <= 0) | (ratios > 1)).any())):
                     raise ValueError(f'{name}: finite per-head host clipping constants required')
-                clip = float(ratios[tp_rank])
+                if len(indices) != 1:
+                    raise ValueError("experimental per_head_calibrated clipping requires one local KV head; candidate scalar clipping supports multiple heads")
+                clip = float(ratios[indices[0]])
         for label, matrix in (("Rk", k), ("Rv", v)):
             if (not torch.is_tensor(matrix) or matrix.dtype != torch.float32
-                    or tuple(matrix.shape) != (dim, dim) or matrix.device != selected
+                    or tuple(matrix.shape) != ((len(indices), dim, dim) if per_head and len(indices) > 1 else (dim, dim)) or matrix.device != selected
                     or not bool(torch.isfinite(matrix).all())):
                 raise ValueError(f"{name}/{label}: expected finite FP32 rotation on {selected}")
         fast = pattern is not None
@@ -117,7 +117,7 @@ def prepare_device_rotations(artifact: Mapping[str, Any], *, device: str = "npu"
             for label, matrix in (("Rk", k), ("Rv", v)):
                 if not bool(matrix[0, 0] > 0) or not torch.equal(matrix, pattern * matrix[0, 0]):
                     raise ValueError(f"{name}/{label}: hadamard objective does not match exact Sylvester pattern")
-        result[name] = DeviceRotation(k.T.contiguous(), v.T.contiguous(), v.contiguous(), fast, mean, clip)
+        result[name] = DeviceRotation(k.transpose(-1, -2).contiguous(), v.transpose(-1, -2).contiguous(), v.contiguous(), fast, mean, clip)
     return result
 
 

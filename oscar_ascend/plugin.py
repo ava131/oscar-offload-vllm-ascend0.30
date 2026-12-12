@@ -323,12 +323,15 @@ def request_window_runner_hooks_present(runner):
     return {"load_model", "synchronize_input_prep", "_update_states"} <= names
 
 
-def _request_windows_configured():
-    # EngineCore has no NPU runtime provider. Read only the explicit target
-    # flag; do not initialize torch or require_runtime in scheduler hooks.
+def _read_target_config():
+    # Cache planning and scheduler hooks can run before NPU workers start.
     path = Path(os.environ.get("OSCAR_TARGET_CONFIG",
                 Path(__file__).resolve().parents[1] / "configs/target.json"))
-    enabled = json.loads(path.read_text()).get("experimental_request_windows", False)
+    return json.loads(path.read_text())
+
+
+def _request_windows_configured():
+    enabled = _read_target_config().get("experimental_request_windows", False)
     if type(enabled) is not bool:
         raise OscarHookConflictError("experimental_request_windows must be an explicit boolean")
     return enabled

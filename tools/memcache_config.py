@@ -33,8 +33,8 @@ def generate(directory: Path, *, meta: str, config_store: str, dram_gib: int,
     meta, config_store = endpoint(meta), endpoint(config_store)
     if type(dram_gib) is not int or dram_gib <= 0:
         raise ValueError("dram_gib must be a positive per-LocalService capacity")
-    if type(world_size) is not int or world_size < 4:
-        raise ValueError("world_size must allow at least the four TP LocalServices")
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError("world_size must be a positive LocalService capacity")
     if (local_ip is None) != (interface is None):
         raise ValueError("local_ip and interface must be supplied together")
     if local_ip is not None:
@@ -69,7 +69,7 @@ def generate(directory: Path, *, meta: str, config_store: str, dram_gib: int,
     return {"meta_config": str(meta_path), "local_config": str(local_path),
             "environment": str(environment), "protocol": "device_rdma",
             "dram_gib_per_local_service": dram_gib, "maximum_local_services": world_size,
-            "tp4_dram_gib": 4 * dram_gib, "service_started": False}
+            "tp4_dram_gib": 4 * dram_gib if world_size >= 4 else None, "service_started": False}
 
 
 def main(argv=None) -> int:

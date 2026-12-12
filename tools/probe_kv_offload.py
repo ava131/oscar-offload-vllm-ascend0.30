@@ -59,6 +59,20 @@ def _cleanup_remote_objects(transport, *, prefix: str, rank: int,
     return {"remote_object_cleanup": "passed", "remote_object_cleanup_count": len(keys)}
 
 
+def _rank_results(report: dict, distributed) -> list[dict]:
+    """A single rank supplies its own receipt without an HCCL process group."""
+    world_size = report["world_size"]
+    local = {name: report[name] for name in (
+        "rank", "status", "remote_object_cleanup", "remote_object_cleanup_count")}
+    summaries = [local]
+    if world_size > 1:
+        summaries = [None] * world_size
+        distributed.all_gather_object(summaries, local)
+    if {row["rank"] for row in summaries} != set(range(world_size)):
+        raise RuntimeError("incomplete TP device probe receipts")
+    return summaries
+
+
 def _run(args: argparse.Namespace, report: dict) -> None:
     import torch
     import torch_npu  # noqa: F401; registers the real NPU backend
@@ -220,20 +234,13 @@ def _run(args: argparse.Namespace, report: dict) -> None:
         components=[{"name": name, "bytes": length, "different_destination": True} for name, length in components],
         byte_comparison="exact",
         missing_key_preserves_destination=True,
-        all_rank_device_evidence=world_size > 1,
         model_accuracy="not_measured",
         graph_replay="not_measured",
         performance="not_measured",
         status="passed",
     )
-    if world_size > 1:
-        summaries = [None] * world_size
-        distributed.all_gather_object(summaries, {
-            "rank": rank, "status": report["status"],
-            "remote_object_cleanup": report["remote_object_cleanup"],
-            "remote_object_cleanup_count": report["remote_object_cleanup_count"],
-        })
-        report["rank_results"] = summaries
+    report["rank_results"] = _rank_results(report, distributed)
+    report["all_rank_device_evidence"] = True
 
 
 def main(argv: list[str] | None = None) -> int:

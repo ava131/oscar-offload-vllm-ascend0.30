@@ -1,0 +1,30 @@
+{
+  "oscar_ascend/integration/impl.py": [
+    [
+      "                raise OscarReadinessError(\"BF16 attention requires its preallocated natural BF16 V rotation\")\n            if official_math:\n                from .official_math import reader_rotation\n                rotation_v = reader_rotation(state)\n        elif cv_name == HYBRID_L1_DECODE_CV_OP:\n",
+      "                raise OscarReadinessError(\"BF16 attention requires its preallocated natural BF16 V rotation\")\n        elif cv_name == HYBRID_L1_DECODE_CV_OP:\n"
+    ]
+  ],
+  "oscar_ascend/runtime.py": [
+    [
+      "            self._offload_rotation_identity = rotation_artifact_identity(artifact)\n        mean_shape = None\n        if artifact.get(\"format_version\") == 2:\n",
+      "            self._offload_rotation_identity = rotation_artifact_identity(artifact)\n        if artifact.get(\"format_version\") == 2:\n"
+    ],
+    [
+      "                raise OscarReadinessError(str(error)) from error\n            from .tensor_parallel import kv_head_indices\n            local_heads = len(kv_head_indices(artifact[\"global_kv_heads\"], rank, world))\n            shape = (dim, dim) if local_heads == 1 else (local_heads, dim, dim)\n            mean_shape = (dim,) if local_heads == 1 else (local_heads, dim)\n            for rotation in prepared.values():\n                mean = getattr(rotation, \"key_mean\", None)\n                if (tuple(rotation.key_transposed.shape) != shape or tuple(rotation.inverse_value_transposed.shape) != shape\n                        or mean is None or tuple(mean.shape) != mean_shape):\n                    raise OscarReadinessError(\"perhead-center runtime rotation/mean geometry differs from the native TP KV heads\")\n        else:\n",
+      "                raise OscarReadinessError(str(error)) from error\n            for rotation in prepared.values():\n                mean = getattr(rotation, \"key_mean\", None)\n                if (rotation.key_transposed.ndim != 2 or rotation.inverse_value_transposed.ndim != 2\n                        or mean is None or tuple(mean.shape) != (dim,)):\n                    raise OscarReadinessError(\"perhead-center runtime requires one local KV head and its explicit mean (Qwen27B TP4)\")\n        else:\n"
+    ],
+    [
+      "        prepared[None] = DeviceRotation(identity, identity, identity, False,\n                                       key_mean=(torch.zeros(mean_shape, device=device, dtype=torch.float32)\n                                                 if mean_shape is not None else None))\n        if self.config.get(\"experimental_bf16_attention\", False):\n",
+      "        prepared[None] = DeviceRotation(identity, identity, identity, False,\n                                       key_mean=(torch.zeros(dim, device=device, dtype=torch.float32)\n                                                 if artifact.get(\"format_version\") == 2 else None))\n        if self.config.get(\"experimental_bf16_attention\", False):\n"
+    ],
+    [
+      "                self.bf16_key_rotations[cache_key] = {\n                    name: rotation.key_transposed.transpose(-1, -2).to(dtype=torch.bfloat16).contiguous()\n                    for name, rotation in prepared.items()}\n",
+      "                self.bf16_key_rotations[cache_key] = {\n                    name: rotation.key_transposed.T.to(dtype=torch.bfloat16).contiguous()\n                    for name, rotation in prepared.items()}\n"
+    ],
+    [
+      "            rotation = rotations[name]\n            rk = rotation.key_transposed.transpose(-1, -2)\n            rv = rotation.inverse_value_transposed\n",
+      "            rotation = rotations[name]\n            rk = rotation.key_transposed.T\n            rv = rotation.inverse_value_transposed\n"
+    ]
+  ]
+}

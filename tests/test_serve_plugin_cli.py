@@ -326,6 +326,31 @@ class OscarServePluginCLITests(unittest.TestCase):
             self.assertEqual(env2["ASCEND_RT_VISIBLE_DEVICES"], "0,1,2,3")
             self.assertNotIn("CUDA_VISIBLE_DEVICES", env2)
 
+    def test_cached_rotations_still_validate_actual_tp_placement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = _make_fake_model(root)
+            rotations = root / "rotations"
+            _write_complete_rotation(rotations, checkpoint_identity(model)[2])
+            for tp, visible in ((1, "4"), (2, "7,5"), (4, "0,1,2,3"), (8, "")):
+                with self.subTest(tp=tp):
+                    args = _make_serve_args(model, enable_oscar=True, tensor_parallel_size=tp,
+                                            oscar_config=json.dumps({"rotation_dir": str(rotations)}))
+                    env = {"ASCEND_RT_VISIBLE_DEVICES": visible, "XDG_CACHE_HOME": str(root)}
+                    config = cli_bootstrap.bootstrap_from_cli_args(
+                        args, env=env, prepare_runner=lambda *a, **kw: self.fail("unexpected calibration"),
+                        activate_hooks=False, validate_ops=False)
+                    expected = list(map(int, visible.split(","))) if visible else list(range(tp))
+                    self.assertEqual(config["devices"], expected)
+                    self.assertEqual(config["tensor_parallel_size"], tp)
+            for tp, visible in ((2, "4"), (8, "0,1,2,3"), (2, "1,1"), (0, ""), (-1, "0")):
+                with self.subTest(tp=tp, visible=visible), self.assertRaises(ValueError):
+                    args = _make_serve_args(model, enable_oscar=True, tensor_parallel_size=tp,
+                                            oscar_config=json.dumps({"rotation_dir": str(rotations)}))
+                    cli_bootstrap.bootstrap_from_cli_args(
+                        args, env={"ASCEND_RT_VISIBLE_DEVICES": visible, "XDG_CACHE_HOME": str(root)},
+                        activate_hooks=False, validate_ops=False)
+
     def test_rotation_dir_with_raw_pair_imports_to_local_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

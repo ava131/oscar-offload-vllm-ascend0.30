@@ -11,6 +11,41 @@ CACHE_FORMAT = "striped_rotated_fp32_v3"
 CONTRACT = "oscar_bf16_attention_v4"
 
 
+def _rotation_out(state, name, value, target, torch, *, inverse=False):
+    """Archive #86/#111/#164: group Q by KV owner; preserve TP4 matmul.
+
+    All outputs are existing current-step buffers. Static head slices avoid
+    broadcasting a head's constants or expanding per-token rotation tables.
+    """
+    dim = value.shape[-1]
+    matrix = getattr(state, name, None)
+    if matrix is not None and matrix.ndim == 2:
+        matrix = _matrix(state, name, dim, torch)
+        torch.matmul(value, matrix.T if inverse else matrix, out=target)
+        return
+    heads = state.workspace.geometry.kv_heads
+    if (matrix is None or matrix.dtype != torch.bfloat16 or
+            tuple(matrix.shape) != (heads, dim, dim) or not matrix.is_contiguous()
+            or matrix.device != value.device or value.shape[1] % heads):
+        raise OscarReadinessError(f"official per-head {name} differs from local KV/GQA geometry")
+    group = value.shape[1] // heads
+    for head in range(heads):
+        rotation = matrix[head].T if inverse else matrix[head]
+        selection = slice(head * group, (head + 1) * group)
+        torch.matmul(value[:, selection], rotation, out=target[:, selection])
+
+
+def reader_rotation(state):
+    """The official C++ reader reserves, but never reads, its [D,D] ABI arg.
+
+    Only the final Python inverse consumes the complete per-head table.
+    csrc/official{,_finite,_perf,_pipeline}_attention_bindings.cpp retain this
+    ABI, so pass a persistent 2-D view without changing any CANN kernels.
+    """
+    matrix = state.rotation_v_bf16
+    return matrix[0] if matrix.ndim == 3 else matrix
+
+
 def project_inputs(state, metadata, query, key, value, heads, kv_heads, dim, *, allow_strided):
     workspace = state.workspace
     n = query.shape[0]
@@ -34,22 +69,23 @@ def project_inputs(state, metadata, query, key, value, heads, kv_heads, dim, *, 
 def _center_key(state, key, torch):
     """Archive G19-24/#86: subtract only this TP head's BF16 mean.
 
-    V1 has no mean. V2 is validated before profiling and currently scoped to
-    one local KV head; never broadcast one target head's mean across others.
+    V1 has no mean. V2 keeps each local head's own mean; a single-head
+    vector is never broadcast over multiple local KV heads.
     """
     mean = getattr(state, "key_mean_bf16", None)
     if mean is None:
         return key
     n, heads, dim = key.shape
-    if (heads != 1 or mean.dtype != torch.bfloat16 or tuple(mean.shape) != (dim,)
+    shape = (dim,) if heads == 1 else (heads, dim)
+    if (mean.dtype != torch.bfloat16 or tuple(mean.shape) != shape
             or mean.device != key.device or not mean.is_contiguous()):
-        raise OscarReadinessError("perhead-center requires one local KV head with its own contiguous BF16 mean")
+        raise OscarReadinessError("perhead-center requires a contiguous BF16 mean per local KV head; a [D] mean requires one local KV head")
     buffer = getattr(state.workspace, "centered_key_bf16", None)
     if buffer is None or buffer.shape[0] < n or tuple(buffer.shape[1:]) != (heads, dim):
         raise OscarReadinessError("centered current-key scratch must be reserved before KV profiling")
     centered = buffer[:n]
     # Preserve the official visible BF16 subtraction before BF16 rotation.
-    torch.sub(key, mean.view(1, 1, dim), out=centered)
+    torch.sub(key, mean.view(1, heads, dim), out=centered)
     return centered
 
 
@@ -64,11 +100,11 @@ def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
     qr = workspace.query_input[:n] if current_only else workspace.query_rot[:n]
     if qr.shape != query.shape:
         raise OscarReadinessError("official rotated query capacity differs")
-    torch.matmul(query, _matrix(state, "rotation_k_bf16", dim, torch), out=qbuf[:n])
+    _rotation_out(state, "rotation_k_bf16", query, qbuf[:n], torch)
     ops.copy_validate_bf16_query_out(qbuf[:n], slots, qr, workspace.rotate_status[:n],
                                      workspace.geometry.cube_cores)
-    torch.matmul(_center_key(state, key, torch), _matrix(state, "rotation_k_bf16", dim, torch), out=kbuf[:n])
-    torch.matmul(value, _matrix(state, "rotation_v_bf16", dim, torch), out=vbuf[:n])
+    _rotation_out(state, "rotation_k_bf16", _center_key(state, key, torch), kbuf[:n], torch)
+    _rotation_out(state, "rotation_v_bf16", value, vbuf[:n], torch)
     return qr, kbuf[:n], vbuf[:n]
 
 
@@ -92,8 +128,8 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
         raise OscarReadinessError("official writer requires rotated-window cache format")
     if rotated_kv is None:
         kr, vr = state.workspace.key_rot_bf16[:n], state.workspace.value_rot_bf16[:n]
-        torch.matmul(_center_key(state, key, torch), _matrix(state, "rotation_k_bf16", dim, torch), out=kr)
-        torch.matmul(value, _matrix(state, "rotation_v_bf16", dim, torch), out=vr)
+        _rotation_out(state, "rotation_k_bf16", _center_key(state, key, torch), kr, torch)
+        _rotation_out(state, "rotation_v_bf16", value, vr, torch)
     else:
         kr, vr = rotated_kv
     # The last K/V pair supplies the exact window, before clipping. Using
@@ -140,7 +176,7 @@ def finalize_rounded_output(ops, state, rounded, lse, output):
     inverse = workspace.query_rot_bf16[:n]
     if not _direct_inverse_input(rounded, inverse, torch):
         raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
-    torch.matmul(rounded, _matrix(state, "rotation_v_bf16", dim, torch).T, out=inverse)
+    _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
     ops.copy_validate_current_out(inverse, lse.view(n, h, 1), output.view(n, h, dim),
                                   workspace.final_lse[:n], workspace.final_status[:n])
 

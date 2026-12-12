@@ -70,6 +70,7 @@ def main(argv=None, *, serve=None, native=False) -> int:
             target_env(config, base={})
             config.update(devices=[4, 5, 6, 7], port=7878,
                           device_policy="Explicit install_serve --rear-cards: physical NPU 4-7, port 7878")
+        target_env(config, base={})  # Validate plan and final placement before any build phase.
     except (OSError, ValueError) as exc:
         if not args.plan:
             (log_dir / "config.log").write_text(f"FAILED phase=config: {exc}\n")

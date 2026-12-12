@@ -131,10 +131,10 @@ def test_zero_query_metric_cannot_silently_use_identity_or_shared_rotation():
     with pytest.raises(ValueError,match='positive finite trace'):fit(data)
 
 
-def test_center_requires_disjoint_kv_head_shards():
-    with pytest.raises(ValueError,match='disjoint.*replicated'):
+def test_center_rejects_nonintegral_kv_head_replication():
+    with pytest.raises(ValueError,match='unsupported global/TP'):
         fit_checkpoint_pair([{'rank':i} for i in range(4)],layer_names=[NAME],head_dim=8,
-            model_path='/model',model_fingerprint='model',global_q_heads=8,global_kv_heads=2,
+            model_path='/model',model_fingerprint='model',global_q_heads=8,global_kv_heads=3,
             tp_size=4,prompt_sha256='prompt',max_tokens=128,calibration_profile=profile(),testing=True)
 
 

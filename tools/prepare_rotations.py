@@ -181,11 +181,18 @@ def prepare(config, *, config_path=None, output=None, import_pair=None, capture_
                 capture['rank_sha256'].get(p)!=_sha256(p) for p in capture['rank_paths']):
             raise ValueError('captured rank payload changed after native completion')
         ranks=[torch.load(Path(p),map_location='cpu',weights_only=True) for p in capture['rank_paths']]
+        # Older manifests omit TP, but authenticated rank payloads retain it.
+        # Never infer a retained forward's layout from the current service.
+        captured_tp = capture.get('tp_size', ranks[0].get('tp_size') if ranks else None)
+        if type(captured_tp) is not int or captured_tp <= 0:
+            raise ValueError('native capture must identify its original TP size')
         model=json.loads((Path(config['model'])/'config.json').read_text());model=model.get('text_config',model)
         kstate,vstate=fit_checkpoint_pair(ranks,layer_names=layers,head_dim=dim,
             model_path=config['model'],model_fingerprint=fingerprint,
             global_q_heads=model['num_attention_heads'],global_kv_heads=model['num_key_value_heads'],
-            tp_size=config['tensor_parallel_size'],prompt_sha256=capture['prompt_sha256'],
+            # Retained samples keep the TP layout used by their real forward;
+            # the global-head artifact can then serve a different TP layout.
+            tp_size=captured_tp,prompt_sha256=capture['prompt_sha256'],
             max_tokens=profile['max_tokens'],calibration_profile=profile,
             model_revision=config.get('revision'),testing=testing,workers=workers)
         if kstate['calibration']['tokens']!=capture['token_count']:raise ValueError('captured prompt row budget differs')

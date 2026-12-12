@@ -54,7 +54,7 @@ def without_finite_candidate(path, source):
     # pins below; any unlisted scheduling/math/ABI edit still fails the hash.
     # This round adds separate resident/lazy kernels and an opt-in diagnostic
     # proxy. Reverse reviewed exact hunks before the older pinned overlays.
-    for fixture in ("offload_host_overlay", "attention_port_host_overlay",
+    for fixture in ("tensor_parallel_host_overlay", "offload_host_overlay", "attention_port_host_overlay",
                     "attention_pipeline_host_overlay", "attention_bundle_host_overlay"):
         changes = json.loads((ROOT / f"tests/fixtures/{fixture}.json").read_text())
         for new, old in changes.get(path, []):

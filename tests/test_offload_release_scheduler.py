@@ -127,8 +127,9 @@ def test_handshake_binds_each_tp_rank_to_native_key(connector_module):
         sender.set_xfer_handshake_metadata_pp_aware({(0, 0): shards[0, 1], (0, 1): shards[0, 0]})
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("cancelled", [False, True])
-def test_async_empty_step_waits_for_all_ranks_before_admission_or_free(connector_module, monkeypatch, cancelled):
+def test_async_empty_step_waits_for_all_ranks_before_admission_or_free(connector_module, monkeypatch, cancelled, tp):
     statuses = NS(WAITING_FOR_REMOTE_KVS="remote", WAITING="waiting", PREEMPTED="preempted",
                   is_finished=lambda status: status == "aborted")
     native = definitions(NATIVE_SCHEDULER, "release_remote_admission", set(),
@@ -148,14 +149,14 @@ def test_async_empty_step_waits_for_all_ranks_before_admission_or_free(connector
              ModelRunnerOutput=outputs.ModelRunnerOutput), monkeypatch).KVConnectorModelRunnerMixin
     aggregator = definitions(VLLM + "distributed/kv_transfer/kv_connector/utils.py",
         "release_transfer_aggregator", {"KVOutputAggregator"},
-        dict(KVConnectorOutput=outputs.KVConnectorOutput, logger=LOGGER), monkeypatch).KVOutputAggregator(2)
+        dict(KVConnectorOutput=outputs.KVConnectorOutput, logger=LOGGER), monkeypatch).KVOutputAggregator(tp)
 
     request = NS(request_id="r", status="remote", num_tokens=12, num_computed_tokens=8, num_preemptions=0)
     freed, cached = [], []
     sender = object.__new__(connector_module.OscarAscendStoreConnector)
     sender._init_load_state(True)
     sender._swap_payloads = {}
-    scheduler = NS(requests={"r": request}, parallel_config=NS(tensor_parallel_size=2),
+    scheduler = NS(requests={"r": request}, parallel_config=NS(tensor_parallel_size=tp),
                    connector=sender, finished_recving_kv_req_ids=set(), failed_recving_kv_req_ids=set(),
                    kv_cache_manager=NS(cache_blocks=lambda req, n: cached.append(n)),
                    _free_blocks=lambda req: freed.append(req))
@@ -171,9 +172,10 @@ def test_async_empty_step_waits_for_all_ranks_before_admission_or_free(connector
 
     workers, fences, reads = [], [], []
     from oscar_ascend.offload.state import WorkerCheckpointTracker
-    for rank in range(2):
+    for rank in range(tp):
         worker = object.__new__(connector_module.OscarAscendStoreConnector)
         worker.rank = rank
+        worker.runner = None  # No earlier NPU postprocessing event in this host fixture.
         worker._init_load_state(True)
         worker.tracker = WorkerCheckpointTracker()
         worker._acks, worker._prefix_acks, worker._load_acks = [], [], []
@@ -205,14 +207,15 @@ def test_async_empty_step_waits_for_all_ranks_before_admission_or_free(connector
             assert sender.request_finished_all_groups(request, plan.block_ids) == (False, None)
         retired = tuple(sender._retired_loads)
         metadata = connector_module.OscarOffloadMetadata("s", 2, {}, retired_loads=retired)
-        fences[0].set()
-        workers[0]._load_queue.shutdown()
+        for i in range(tp - 1):
+            fences[i].set()
+            workers[i]._load_queue.shutdown()
         assert not poll(metadata, ("r",) if cancelled else ())
         assert not freed and not scheduler.finished_recving_kv_req_ids
-        fences[1].set()
-        workers[1]._load_queue.shutdown()
+        fences[-1].set()
+        workers[-1]._load_queue.shutdown()
         assert poll(connector_module.OscarOffloadMetadata("s", 3, {})) == {"r"}
-        assert reads == [0, 1] and not sender._scheduled_loads
+        assert reads == list(range(tp)) and not sender._scheduled_loads
         if cancelled:
             assert freed == [request]
             assert all(not w._restored_cursors for w in workers)

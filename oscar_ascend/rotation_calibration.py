@@ -109,7 +109,7 @@ class OfflineLayerAccumulator:
             "source_device":self.source_device,"test_only":self.testing}
 
 
-def local_head_covariances(payload,*,testing=False):
+def _validated_local_samples(payload,*,testing=False):
     torch=_torch();n=payload["count"];hk=payload["local_kv_heads"];d=payload["head_dim"]
     if n<=0 or n!=payload["token_budget"]:raise ValueError("incomplete calibration rows")
     if not testing and (payload.get("test_only") or payload.get("source_device")!="npu"):
@@ -120,6 +120,12 @@ def local_head_covariances(payload,*,testing=False):
     if any(x.device.type!="cpu" or not bool(torch.isfinite(x).all()) for x in (gram,k,v)):
         raise ValueError("offline statistics must be finite host tensors")
     if payload["local_q_heads"]!=hk*payload["gqa_ratio"]:raise ValueError("GQA ratio mismatch")
+    return gram,k,v
+
+
+def local_head_covariances(payload,*,testing=False):
+    torch=_torch();n=payload["count"];hk=payload["local_kv_heads"];d=payload["head_dim"]
+    gram,k,v=_validated_local_samples(payload,testing=testing)
     q_cov=gram/(n*payload["gqa_ratio"])
     denominator=torch.zeros(hk,dtype=torch.float64,device='cpu')
     numerator=torch.zeros((hk,d,d),dtype=torch.float64,device='cpu')
@@ -170,9 +176,40 @@ def _fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_f
     if global_q_heads%tp_size or not (global_kv_heads%tp_size==0 or tp_size%global_kv_heads==0):
         raise ValueError("unsupported global/TP head geometry")
     centered=profile.get('rotation_variant')=='perhead_center'
-    if centered and (tp_size>global_kv_heads or global_kv_heads%tp_size):
-        raise ValueError('perhead_center requires disjoint TP KV-head shards; replicated KV is unsupported')
     replication=max(1,tp_size//global_kv_heads);local_hk=max(1,global_kv_heads//tp_size)
+    ordered = sorted(rank_payloads, key=lambda row: row['rank'])
+    # Archive #23-25/#86: replica Q heads are disjoint, K/V rows are shared.
+    # Merge Q sufficient statistics BEFORE energy-weighted V covariance;
+    # averaging independently normalized S_v matrices would change the math.
+    fit_layers = {rank['rank']: rank.get('layers', {}) for rank in ordered}
+    if centered and replication > 1:
+        for rank in ordered:
+            for key, want in [('tp_size', tp_size), ('global_q_heads', global_q_heads),
+                              ('global_kv_heads', global_kv_heads), ('prompt_sha256', prompt_sha256),
+                              ('model_fingerprint', model_fingerprint)]:
+                if rank.get(key) != want:
+                    raise ValueError('rank calibration identity differs: ' + key)
+            if set(rank.get('layers', {})) != set(ids):
+                raise ValueError('rank FULL layer coverage mismatch')
+            for data in rank['layers'].values():
+                if (data['head_dim'], data['local_kv_heads'], data['local_q_heads']) != (head_dim, local_hk, global_q_heads // tp_size):
+                    raise ValueError('rank/layer head geometry differs')
+                # Validate every replica before combining its Q gram.
+                _validated_local_samples(data, testing=testing)
+        for owner in range(0, tp_size, replication):
+            combined = {}
+            for layer in ids:
+                copies = [ordered[r]['layers'][layer] for r in range(owner, owner + replication)]
+                first = copies[0]
+                if any(data['count'] != first['count'] or data['token_budget'] != first['token_budget']
+                       or any(data[key].dtype != first[key].dtype or not torch.equal(data[key], first[key])
+                              for key in ('k', 'v')) for data in copies[1:]):
+                    raise ValueError('replicated KV calibration rows/token counts differ between TP ranks')
+                combined[layer] = {**first,
+                    'q_gram': torch.stack([data['q_gram'] for data in copies]).sum(0),
+                    'local_q_heads': first['local_q_heads'] * replication,
+                    'gqa_ratio': first['gqa_ratio'] * replication}
+            fit_layers[owner] = combined
     sums=torch.zeros((2,len(ids),head_dim,head_dim),dtype=torch.float64,device='cpu');counts=set()
     if centered:
         head_cov=torch.empty((2,len(ids),global_kv_heads,head_dim,head_dim),dtype=torch.float64,device='cpu')
@@ -180,7 +217,8 @@ def _fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_f
     if any(set(rank["layers"]) != set(ids) for rank in rank_payloads):
         raise ValueError("rank FULL layer coverage mismatch")
     # Tasks own their scratch tensors; coordinator retains original reduction order.
-    payloads = [rank['layers'][layer] for rank in sorted(rank_payloads,key=lambda x:x['rank']) for layer in ids]
+    payloads = [fit_layers[rank['rank']][layer] for rank in ordered
+                if not centered or rank['rank'] % replication == 0 for layer in ids]
     from tools.startup_threads import available_memory
     from threading import BoundedSemaphore
     memory = available_memory()
@@ -209,7 +247,9 @@ def _fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_f
             if (data['head_dim'],data['local_kv_heads'],data['local_q_heads'])!=(head_dim,local_hk,global_q_heads//tp_size):
                 raise ValueError('rank/layer head geometry differs')
             if centered:
-                start=rank['rank']*local_hk
+                if rank['rank'] % replication:
+                    continue
+                start=(rank['rank']//replication)*local_hk
                 q_cov,v_cov,mean=next(covariances)
                 head_cov[0,index,start:start+local_hk]=q_cov
                 head_cov[1,index,start:start+local_hk]=v_cov
@@ -247,10 +287,12 @@ def _fit_checkpoint_pair(rank_payloads,*,layer_names,head_dim,model_path,model_f
         decisions={layer:{'policy':POLICY,'criterion':CRITERION,
             'source':'local_predeclared_calibration_proxy','heads':[]} for layer in ids}
         for rank in sorted(rank_payloads,key=lambda row:row['rank']):
+            if rank['rank'] % replication:
+                continue
             for index,layer in enumerate(ids):
-                data=rank['layers'][layer]
+                data=fit_layers[rank['rank']][layer]
                 for local_head in range(local_hk):
-                    head=rank['rank']*local_hk+local_head
+                    head=(rank['rank']//replication)*local_hk+local_head
                     ratio,decision=select_head_clip(data['k'][:,local_head],head_cov[0,index,head],
                         matrices[0,index,head],means[index,head].float(),profile['clip_calibration'])
                     clips[index,head]=ratio

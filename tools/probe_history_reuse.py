@@ -25,6 +25,7 @@ import sys
 import time
 import traceback
 
+from .device_config import validate_placement
 from .phase import atomic_json
 from oscar_ascend.ops.cv_dispatch import CLUSTER4_CV_OP, FE0_CV_OP, Q1_CV_OP, select_cv_op
 
@@ -66,16 +67,18 @@ class Shape:
     required_clusters: int | None = None
     padded_tokens: int | None = None
     slot_context: bool = False
+    gqa_ratio: int = 6
 
     @property
     def heads(self) -> int:
-        return self.kv_heads * 6
+        return self.kv_heads * self.gqa_ratio
 
     def validate(self) -> None:
         if (len(self.qlens) != len(self.contexts) or not self.qlens or
                 any(type(x) is not int or x <= 0 for x in self.qlens) or
                 any(type(x) is not int or x < 0 for x in self.contexts) or
                 self.dim not in (64, 128, 256) or self.kv_heads <= 0 or
+                type(self.gqa_ratio) is not int or self.gqa_ratio <= 0 or
                 self.splits <= 0 or self.splits > 32 or self.recent_tokens <= 0 or
                 (self.padded_tokens is not None and
                  (type(self.padded_tokens) is not int or self.padded_tokens < sum(self.qlens))) or
@@ -325,9 +328,13 @@ def make_fixture(torch, shape: Shape, *, on_request=None, rotation_mode="nontriv
 
 
 def _active_device(target: dict):
-    if target.get("devices") != [0, 1, 2, 3] or target.get("soc_version") != "ascend910b4":
-        raise HistoryReuseProbeError("explicit target devices 0,1,2,3 and ascend910b4 are required")
-    selection = "0,1,2,3"
+    if target.get("soc_version") != "ascend910b4":
+        raise HistoryReuseProbeError("target SOC must be ascend910b4")
+    try:
+        devices = validate_placement(target)
+    except ValueError as exc:
+        raise HistoryReuseProbeError(str(exc)) from exc
+    selection = ",".join(map(str, devices))
     inherited = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
     if inherited is not None and inherited != selection:
         raise HistoryReuseProbeError(f"physical device selection {inherited!r} differs from target")

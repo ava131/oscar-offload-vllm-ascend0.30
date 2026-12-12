@@ -30,8 +30,10 @@ def test_global_per_head_constants_are_selected_by_tp_rank():
         assert torch.equal(selected.inverse_value_transposed, valid['layers'][NAME]['Rv'][rank])
         assert torch.equal(selected.key_mean, valid['layers'][NAME]['k_mean'][rank])
         assert selected.key_mean.is_contiguous()
-    with pytest.raises(ValueError, match='one KV head'):
-        prepare_device_rotations(valid, device='cpu', testing=True, tp_rank=0, tp_size=2)
+    for rank in range(2):
+        selected = prepare_device_rotations(valid, device='cpu', testing=True, tp_rank=rank, tp_size=2)[NAME]
+        assert torch.equal(selected.key_transposed.transpose(-1, -2), valid['layers'][NAME]['Rk'][rank * 2:rank * 2 + 2])
+        assert torch.equal(selected.key_mean, valid['layers'][NAME]['k_mean'][rank * 2:rank * 2 + 2])
 
 
 @pytest.mark.parametrize('fault',['missing_mean','nan_mean','wrong_heads','bad_matrix'])

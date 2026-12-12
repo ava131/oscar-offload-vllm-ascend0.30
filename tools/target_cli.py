@@ -106,9 +106,8 @@ def target_env(config: dict, base: dict[str, str] | None = None) -> dict[str, st
         env.pop("OSCAR_PASSIVE_TIMING_CONTROL",None)
     if diagnose_guard_enabled(config):
         env["OSCAR_GUARD_HOST_SYNC"] = "1"
-    devices = config.get("devices")
-    if not isinstance(devices, list) or len(devices) != 4 or len(set(devices)) != 4 or any(type(x) is not int or x < 0 for x in devices):
-        raise ValueError("configs/target.json devices must contain the four physical NPU IDs selected for this task")
+    from .device_config import validate_placement
+    devices = validate_placement(config)
     env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
     from oscar_ascend.offload.config import offload_options
     if offload_options(config) is not None:
