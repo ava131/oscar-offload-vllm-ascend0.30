@@ -246,6 +246,16 @@ def _patch_runner(module: ModuleType) -> None:
             # model identity must agree before entering native model loading.
             from .integration.model_identity import validate_runner_model_identity
             validate_runner_model_identity(provider.config, runner)
+            if release_runner and not getattr(runner, "_oscar_topology_logged", False):
+                # Dense v0.30 replicas reset data_parallel_rank to zero. The
+                # index survives and tp_rank is local to this runner's group.
+                parallel = runner.vllm_config.parallel_config
+                offload = runner.vllm_config.kv_transfer_config is not None
+                print(f"[oscar] WORKER_TOPOLOGY dp_index={parallel.data_parallel_index} "
+                      f"dp_size={provider.config.get('data_parallel_size', 1)} "
+                      f"tp_rank={runner.tp_rank} tp_size={parallel.tensor_parallel_size} "
+                      f"device={runner.device} offload={'on' if offload else 'off'}", flush=True)
+                runner._oscar_topology_logged = True
             result = original(runner, *args, **kwargs)
             if getattr(provider, "request_windows_enabled", False):
                 provider.seal_request_windows(runner)

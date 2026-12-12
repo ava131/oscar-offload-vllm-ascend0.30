@@ -26,6 +26,8 @@ import tempfile
 from typing import Any, Mapping
 import uuid
 
+from tools.device_config import resolve_visible_devices
+
 from .offload.config import CONNECTOR as OSCAR_CONNECTOR
 from .offload.config import MODULE as OSCAR_CONNECTOR_MODULE
 from .offload.config import offload_options, validate_transfer_config
@@ -349,24 +351,6 @@ def canonicalize_kv_transfer_config(kv_transfer_config: Any, *, enable_oscar: bo
     }
 
 
-def resolve_visible_devices(tp_size: int, dp_size: int, env: Mapping[str, str]) -> list[int]:
-    """Derive visible physical NPU device IDs from env or TP/DP topology."""
-    from tools.device_config import required_devices, validate_placement
-
-    visible = env.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
-    if not visible:
-        return list(range(required_devices(tp_size, dp_size)))
-    devices: list[int] = []
-    for token in visible.split(","):
-        item = token.strip()
-        if not item.isdigit():
-            raise ValueError(f"ASCEND_RT_VISIBLE_DEVICES must list non-negative device IDs, got {visible!r}")
-        devices.append(int(item))
-    # A cached rotation skips prepare_rotations and its target_env validation.
-    return validate_placement({"devices": devices, "tensor_parallel_size": tp_size,
-                               "data_parallel_size": dp_size})
-
-
 def _resolve_model_path(args: argparse.Namespace) -> str:
     model = getattr(args, "model_tag", None) or getattr(args, "model", None)
     if not isinstance(model, str) or not model.strip():
@@ -517,7 +501,8 @@ def synthesize_oscar_config(
     dp_size = getattr(args, "data_parallel_size", 1)
     tp_size = 1 if tp_size is None else tp_size
     dp_size = 1 if dp_size is None else dp_size
-    devices = resolve_visible_devices(tp_size, dp_size, env)
+    device_ids = getattr(args, "device_ids", None)
+    devices = resolve_visible_devices(tp_size, dp_size, env, device_ids)
 
     raw_max_model_len = getattr(args, "max_model_len", None)
     if raw_max_model_len is not None:
@@ -582,6 +567,8 @@ def synthesize_oscar_config(
         "phase_timeout_seconds": oscar_cfg["phase_timeout_seconds"],
         "shutdown_timeout_seconds": oscar_cfg["shutdown_timeout_seconds"],
     }
+    if device_ids is not None:
+        base["device_ids"] = list(device_ids)
     if not use_native_token_budget:
         base["max_num_batched_tokens"] = int(raw_batched)
     if oscar_cfg.get("rotation_calibration_prompts"):
@@ -806,14 +793,19 @@ def bootstrap_from_cli_args(
         args, oscar_cfg, env=target_env_map, kv_offload=kv_offload, require_model=True
     )
 
-    visible_str = ",".join(str(x) for x in config["devices"])
-    target_env_map["ASCEND_RT_VISIBLE_DEVICES"] = visible_str
+    selected = ",".join(str(x) for x in config["devices"])
+    # Native vLLM applies --device-ids against the original visibility mask
+    # and slices the result once per DP replica. Only calibration (a separate
+    # LLM without --device-ids) needs the resolved physical list as its mask.
+    if "device_ids" not in config:
+        target_env_map["ASCEND_RT_VISIBLE_DEVICES"] = selected
 
     session_path = _write_session_config(config)
 
     # Ensure rotation artifacts exist (reuse, CPU-import, or isolated calibration).
     rotation_path = ensure_rotations_ready(
-        config, session_path, oscar_cfg, env=target_env_map, runner=prepare_runner
+        config, session_path, oscar_cfg,
+        env=dict(target_env_map, ASCEND_RT_VISIBLE_DEVICES=selected), runner=prepare_runner
     )
     config["rotation_artifact"] = str(rotation_path)
     _write_session_config(config, session_path)
@@ -834,7 +826,7 @@ def bootstrap_from_cli_args(
     # Offload child processes require deterministic hashing and CUDA_VISIBLE_DEVICES mirror.
     if kv_offload is not None:
         target_env_map.setdefault("PYTHONHASHSEED", "0")
-        target_env_map["CUDA_VISIBLE_DEVICES"] = visible_str
+        target_env_map["CUDA_VISIBLE_DEVICES"] = target_env_map.get("ASCEND_RT_VISIBLE_DEVICES") or selected
 
     if oscar_cfg["diagnose_guard"]:
         target_env_map["OSCAR_GUARD_HOST_SYNC"] = "1"
@@ -858,7 +850,8 @@ def bootstrap_from_cli_args(
     print(
         f"[oscar] ENABLED variant={oscar_cfg['variant']} "
         f"offload={'on' if kv_offload else 'off'} "
-        f"devices={visible_str} rotation={rotation_path}",
+        f"dp={config['data_parallel_size']} tp={config['tensor_parallel_size']} "
+        f"devices={selected} rotation={rotation_path}",
         flush=True,
     )
 

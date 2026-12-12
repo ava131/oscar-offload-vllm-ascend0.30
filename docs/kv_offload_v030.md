@@ -1,6 +1,6 @@
 # vLLM 0.30 的 OSCAR 缓存卸载
 
-运行目标为 Ascend 910B4、TP4、DP1、PP1、无 context parallel 的 Qwen3.8-27B。当前 target 使用 MTP3、原生异步调度、16,384 token 批次预算和原生前缀缓存。插件复用 vLLM V1 connector 和 vLLM-Ascend 的 MemCache backend。MTP 卸载使用默认 SD 卷积状态布局，以便按已接受的 token 数读取连续的 conv 后缀；显式选择 DS 时会在初始化时报错。
+本文以 Ascend 910B4 上的 Qwen3.8-27B 为例。通过 [vLLM 插件](OSCAR_SERVE_GUIDE.md) 启动时，单机稠密模型可用 DP1、2、4、8，TP 独立设置。每个引擎管理一个 TP 组，PP、PCP、DCP 均为 1。仓库脚本默认使用 TP4、DP1、 MTP3、原生异步调度、16,384 token 批次预算和原生前缀缓存。插件复用 vLLM V1 connector 和 vLLM-Ascend 的 MemCache backend。MTP 卸载使用默认 SD 卷积状态布局，以便按已接受的 token 数读取连续的 conv 后缀；显式选择 DS 时会在初始化时报错。
 
 ## 启动
 

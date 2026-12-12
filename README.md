@@ -2,7 +2,35 @@
 
 OSCAR 通过外部插件为 FULL attention 提供 INT2 KV 缓存、BF16 精确窗口和 Ascend C Cube/Vector 算子。GDN 使用原生算子。正式服务和探针共用 `tools/serving_variants.py` 中的 candidate 配置。
 
-在已通过设备探针的机器上，运行 `git pull --ff-only && bash scripts/install_serve.sh --variant candidate` 可编译并启动正式服务。后四张卡追加 `--rear-cards`。
+## 安装插件并用 vLLM 启动单机多副本
+
+在已配置 CANN、torch_npu、vLLM 0.30.0 和 vLLM-Ascend 0.30.0 的环境中，在本仓库根目录执行一次 `python -m pip install --no-build-isolation .`。安装后可在任意目录运行 `vllm serve`。插件默认关闭，添加 `--enable-oscar` 后生效。若设置了 `VLLM_PLUGINS` 白名单，启动前请保留 `ascend,ascend_model,oscar_ascend`。
+
+下面使用 8 张卡启动两个稠密模型副本。每个副本使用 TP4 和 MTP3。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
+  --enable-oscar -dp 2 -tp 4 \
+  --dtype bfloat16 --enable-prefix-caching \
+  --mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype bfloat16 \
+  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+```
+
+| 数据并行 `-dp` | 每副本 `-tp 1` | `-tp 2` | `-tp 4` | `-tp 8` |
+|---|---:|---:|---:|---:|
+| 1 | 1 卡 | 2 卡 | 4 卡 | 8 卡 |
+| 2 | 2 卡 | 4 卡 | 8 卡 | 16 卡 |
+| 4 | 4 卡 | 8 卡 | 16 卡 | 32 卡 |
+| 8 | 8 卡 | 16 卡 | 32 卡 | 64 卡 |
+
+表中列出单机最低卡数 `DP × TP`。用户分别设置 `--data-parallel-size` 和 `--tensor-parallel-size`，也可使用上面的短参数。可见卡数可以超过所需卡数。模型仍需满足 TP 分片和显存要求。遇到 OOM 时，用户可调大 TP 并相应调整 DP 或可见卡数。插件不会自动改写并行度。
+
+- **分卡**。示例中 DP0 使用 0–3 卡，DP1 使用 4–7 卡。单独传入 `--device-ids 4,5,6,7` 时，编号指物理卡。若同时设置了 `ASCEND_RT_VISIBLE_DEVICES`，`--device-ids` 的数字按可见列表的下标解释。例如可见列表为 `4,5,6,7` 时，`--device-ids 2,3` 选择 6、7 卡。
+- **卸载**。上例使用本地 INT2 KV 缓存。配置好 [MemCache](docs/kv_offload_v030.md) 后，在命令末尾追加 `--kv-transfer-config '{"kv_connector":"OscarAscendStoreConnector","kv_role":"kv_both"}'` 即可启用卸载。每个副本独立管理请求快照和 TP 回执，布局与模型一致的副本可复用外部前缀。
+- **核对启动结果**。检查 `[oscar] ENABLED` 的 `dp`、`tp` 和设备列表。每个 worker 输出一条 `WORKER_TOPOLOGY`。上例应有 8 个不同的 `(dp_index, tp_rank)` 组合，每个副本内的 TP 编号均为 0–3。开启卸载时，核对每个副本对应的 `KV_OFFLOAD_READY`。worker 日志中的 `device` 是进程看到的设备编号。
+
+详见[插件安装和配置说明](docs/OSCAR_SERVE_GUIDE.md)。仓库脚本 `scripts/install_serve.sh` 仍可用。独立服务探针和 `ATTENTION_RUN` 的整轮采样仍按 DP1 使用。
 
 ## vllm-v0.30-release 与 perf 分支的差异
 

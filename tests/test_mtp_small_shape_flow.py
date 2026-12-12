@@ -11,6 +11,8 @@ import torch
 
 from oscar_ascend.integration.current_attention import use_native_current
 from oscar_ascend.integration.draft_discard import native_draft_scope
+from oscar_ascend.integration.official_math import project_inputs
+from oscar_ascend.integration.prepare_reuse import can_reuse_prepare, invalidate_prepare_reuse
 from oscar_ascend.integration.runtime_api import OscarReadinessError
 from oscar_ascend.ops.cv_dispatch import CLUSTER_CV_OPS, select_cv_op
 from oscar_ascend.runtime import GraphWorkspace, WorkspaceGeometry
@@ -23,8 +25,10 @@ from test_runtime_native import definitions
 def test_real_impl_native_later_batches_reuse_poisoned_flat_workspace(monkeypatch):
     native, states, modes = _native(monkeypatch)
     builder = make_builder(monkeypatch)
-    forward = definitions("oscar_ascend/integration/impl.py", "small_mtp_flow", set(),
+    forward = definitions("oscar_ascend/integration/impl.py", "oscar_ascend.integration.small_mtp_flow", set(),
         {"torch": torch, "use_native_current": use_native_current,
+         "can_reuse_prepare": can_reuse_prepare, "invalidate_prepare_reuse": invalidate_prepare_reuse,
+         "project_inputs": project_inputs,
          "OscarReadinessError": OscarReadinessError, "phase": lambda *a, **k: nullcontext(),
          "select_cv_op": select_cv_op, "CLUSTER_CV_OPS": CLUSTER_CV_OPS,
          "emit_once": lambda *a, **k: None, "emit_throttled": lambda *a, **k: None,

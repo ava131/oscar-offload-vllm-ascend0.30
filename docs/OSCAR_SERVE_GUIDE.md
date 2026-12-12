@@ -1,16 +1,16 @@
 # OSCAR vLLM Serve 插件安装与启动说明
 
-本文档说明如何在 `vLLM + vLLM-Ascend (v0.30.0)` 环境下以标准 `vllm serve` 插件形式安装、配置并启动 OSCAR INT2 KV-Cache 压缩特性，彻底替代旧版 `scripts/install_serve.sh` 与 `configs/target.json` 工作流。
+本文介绍如何在 vLLM 和 vLLM-Ascend 0.30.0 环境中安装 OSCAR 插件，使用原生 `vllm serve` 配置单机数据并行、张量并行、MTP 和可选的 KV 卸载。插件入口独立于仓库的部署脚本。
 
 ---
 
 ## 一、安装方式（一步完成依赖安装 + 算子编译 + 插件注册）
 
-拉取仓库并切到发布分支 `oscar-release-vllm-0.30.0`：
+使用以下命令获取支持单机多副本的分支。
 
 ```bash
-git clone -b oscar-release-vllm-0.30.0 https://github.com/ava131/oscar-offload-vllm-ascend0.30.git
-cd oscar-offload-vllm-ascend0.30
+git clone -b feature/zby-offload0.30 https://gitcode.com/xl_lu/new_oscar_ascend.git
+cd new_oscar_ascend
 ```
 
 ### 1. 标准安装（推荐用于生产/全新容器）
@@ -51,7 +51,7 @@ pip install --no-build-isolation -e .
 ---
 
 ## 二、新增 CLI 参数与全部默认值
-
+安装后运行 `vllm serve --help=all` 可查看 `OscarConfig` 参数组。
 安装插件后，运行 `vllm serve --help` 即可看到新增的 `OscarConfig` 参数组：
 
 | CLI 参数 | 默认值 | 说明 |
@@ -72,7 +72,7 @@ pip install --no-build-isolation -e .
 | `rotation_k_path` | `string \| null` | `null` | 预生成的 K 旋转矩阵文件路径（`k_rotation_qqt_r_h_pbr.pt`，必须与 `rotation_v_path` 成对提供）。 |
 | `rotation_v_path` | `string \| null` | `null` | 预生成的 V 旋转矩阵文件路径（`v_rotation_sst_r_h_pbr.pt`，必须与 `rotation_k_path` 成对提供）。 |
 | `rotation_method` | `"qqt_sst" \| "hadamard"` | `"qqt_sst"` | 旋转矩阵方法。`qqt_sst` 为官方数据校准方案（生产默认）；`hadamard` 为数据无关快速矩阵（无需跑模型，精度较低）。 |
-| `rotation_variant` | `"perhead_center" \| "shared_v1" \| null` | `null`（`candidate`+`qqt_sst` 自动选 `"perhead_center"`） | 校准变体。`perhead_center` 精度更高（当前要求每 TP 卡 1 个 KV head）；非此拓扑可显式设为 `"shared_v1"`。 |
+| `rotation_variant` | `"perhead_center" \| "shared_v1" \| null` | `null`（`candidate`+`qqt_sst` 自动选 `"perhead_center"`） | 校准变体。`perhead_center` 按全局 KV 头编号选择本地分片或副本的旋转矩阵和均值。 |
 | `rotation_calibration_tokens` | `int (>0)` | `30000` | 自动校准时采样的 token 预算。 |
 | `rotation_calibration_prompts` | `string \| null` | `null`（内置官方 GPQA 数据集） | 自定义校准集路径（CSV 或 JSONL）。 |
 | `rotation_workers` | `"auto" \| int (>0)` | `"auto"` | 校准完成后 CPU FP64 拟合阶段并发进程数。 |
@@ -120,7 +120,7 @@ pip install --no-build-isolation -e .
 |---|---|---|
 | `kv_connector` | *(必填)* `"OscarAscendStoreConnector"` | OSCAR 字节布局连接器 |
 | `kv_connector_module_path` | `"oscar_ascend.offload.connector"` | 缺省时自动补齐 |
-| `kv_role` | `"kv_both"` | 缺省时自动补齐 |
+| `kv_role` | `"kv_both"` | 命令行显式传入，供 vLLM 解析配置时校验 |
 | `kv_load_failure_policy` | `"fail"` | 缺省时自动补齐 |
 | `kv_connector_extra_config.enabled` | `true` | 缺省时自动补齐 |
 | `kv_connector_extra_config.backend` | `"memcache"` | 仅支持 `memcache` |
@@ -174,9 +174,9 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
   --mm-processor-cache-gb 0 --mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype bfloat16 --enable-prefix-caching
 ```
 
-> **精简写法**：`--kv-transfer-config` 也可只写核心字段，其余自动补齐为上述默认值：
+配置好 MemCache 后，可以使用以下简写。
 > ```bash
-> --kv-transfer-config '{"kv_connector":"OscarAscendStoreConnector","kv_connector_extra_config":{"backend":"memcache","load_async":true}}'
+> --kv-transfer-config '{"kv_connector":"OscarAscendStoreConnector","kv_role":"kv_both"}'
 > ```
 
 ---
@@ -269,7 +269,21 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
 
 ---
 
-### 场景 6：指定后 4 卡启动（例如 NPU 4,5,6,7）
+### 场景 6 单机多副本与指定设备
+
+[README 的启动示例和卡数表](../README.md#安装插件并用-vllm-启动单机多副本)列出了 DP、TP 各取 1、2、4、8 的组合。插件检查所选设备数量至少为 `DP × TP`，vLLM 按选择顺序分配副本。下例在 8 张可见卡中选择 4 张，两个副本分别使用物理卡 4、5 和 6、7。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
+  --enable-oscar -dp 2 -tp 2 --device-ids 4,5,6,7 \
+  --dtype bfloat16 --mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype bfloat16 \
+  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+```
+
+vLLM 0.30 为每个稠密模型副本创建独立引擎，把引擎内部的 DP 大小设为 1，并保留 `data_parallel_index`。启动时检查每条 `WORKER_TOPOLOGY` 的 `dp_index` 和 `tp_rank`。上例应出现 (0,0)、(0,1)、(1,0)、(1,1)。使用 KV 卸载时，每个副本单独收齐本组 TP 分片的回执。兼容的副本可读取已发布的外部前缀。
+
+#### 单副本直接使用后四张卡
 
 直接在命令前按昇腾习惯指定 `ASCEND_RT_VISIBLE_DEVICES` 即可，插件会自动同步给所有子进程（以及 offload 需要的 `CUDA_VISIBLE_DEVICES`）：
 

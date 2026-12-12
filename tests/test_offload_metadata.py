@@ -616,6 +616,7 @@ def test_connector_all_tp_receipts_publish_through_rpc_with_one_payload_check(
         rpc, bridge_module, outcome):
     store, transport, _, client = rpc
     sender = bridge_module.OscarAscendStoreConnector.__new__(bridge_module.OscarAscendStoreConnector)
+    sender.dp_index = 0
     sender.namespace = "joint-model-geometry"
     sender.world_size = 2
     sender.geometry = (

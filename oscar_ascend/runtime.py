@@ -476,8 +476,18 @@ class AscendRuntimeProvider:
         devices = self.config.get("devices")
         if not isinstance(devices, list) or not devices:
             raise OscarReadinessError("configs/target.json must select current-task devices before NPU initialization")
-        expected = ",".join(str(x) for x in devices)
-        if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != expected:
+        if "device_ids" in self.config:
+            from tools.device_config import resolve_visible_devices
+            try:
+                selected = resolve_visible_devices(
+                    self.config["tensor_parallel_size"], self.config["data_parallel_size"],
+                    os.environ, self.config["device_ids"])
+            except ValueError as exc:
+                raise OscarReadinessError(f"invalid worker device selection: {exc}") from exc
+            matches = selected == devices
+        else:
+            matches = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == ",".join(map(str, devices))
+        if not matches:
             raise OscarReadinessError("visible NPU selection does not match the current target configuration")
         require_production_ops()
         from .ops.cv_dispatch import (cluster_optimization_mask, CLUSTER_PERF_CV_OPS,

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import enum
 import functools
 import logging
+import sys
 from threading import Event
 from types import MethodType, SimpleNamespace as NS
 
@@ -13,7 +14,7 @@ import pytest
 
 from oscar_ascend import plugin
 from oscar_ascend.integration.prefix_checkpoint import PrefixCheckpointPolicy
-from oscar_ascend.offload.plans import PayloadPlan
+from oscar_ascend.offload.plans import PayloadPlan, snapshot_key
 from oscar_ascend.offload.scheduler import OffloadSchedulerState, SnapshotAck
 from test_runtime_native import definitions, load_our_module
 
@@ -28,7 +29,8 @@ def connector_module(monkeypatch):
         "vllm.distributed.kv_transfer.kv_connector.v1.base",
         {"KVConnectorRole", "KVConnectorMetadata", "KVConnectorHandshakeMetadata",
          "KVConnectorTransferResults", "KVConnectorWorkerMetadata", "KVConnectorBase_V1", "SupportsHMA"},
-        dict(ABC=ABC, abstractmethod=abstractmethod, enum=enum, dataclass=dataclass, field=field),
+        dict(ABC=ABC, abstractmethod=abstractmethod, enum=enum, dataclass=dataclass, field=field,
+             logger=LOGGER),
         monkeypatch)
     return load_our_module("oscar_ascend.offload.connector", monkeypatch)
 
@@ -119,12 +121,68 @@ def test_colocated_store_chunks_to_joint_boundary_and_keeps_warm_verifier(monkey
 def test_handshake_binds_each_tp_rank_to_native_key(connector_module):
     sender = object.__new__(connector_module.OscarAscendStoreConnector)
     sender.world_size = 2
-    shards = {(0, rank): connector_module.OscarOffloadHandshake("identity", (), rank, 2)
+    sender.dp_index = 0
+    shards = {(0, rank): connector_module.OscarOffloadHandshake("identity", (), rank, 2, 0)
               for rank in range(2)}
     sender.set_xfer_handshake_metadata_pp_aware(shards)
     assert sender.namespace == "identity"
     with pytest.raises(connector_module.OffloadLifecycleError, match="layout handshake"):
         sender.set_xfer_handshake_metadata_pp_aware({(0, 0): shards[0, 1], (0, 1): shards[0, 0]})
+
+
+@pytest.mark.parametrize("dp,tp", [(1, 4), (2, 4), (4, 2), (8, 1)])
+def test_dense_dp_owns_separate_tp_handshakes_and_private_swaps(connector_module, monkeypatch, dp, tp):
+    from oscar_ascend.offload import metadata
+    from oscar_ascend.offload.config import transfer_config
+
+    native = definitions(VLLM + "config/parallel.py", "dense_dp_parallel", set(), {}, monkeypatch,
+                         methods=[("ParallelConfig", "reconfigure_for_independent_dp_rank")])
+    # Keep rpc_endpoint's actual engine-id derivation. The lookup path on its
+    # own is identical for every independent engine with data_parallel_rank=0.
+    monkeypatch.setitem(sys.modules, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler",
+                        NS(get_zmq_rpc_path_lookup=lambda _: "ipc:///tmp/lookup"))
+    monkeypatch.setattr(metadata, "MetadataClient", lambda endpoint, **kw: NS(endpoint=endpoint))
+    monkeypatch.setattr(metadata, "MetadataServer",
+                        lambda transport, endpoint, **kw: NS(endpoint=endpoint, start=lambda: None))
+    monkeypatch.setattr(connector_module.StrictMemcacheTransport, "from_vllm_config", lambda *a, **kw: None)
+    roles = connector_module.KVConnectorRole
+    connector = connector_module.OscarAscendStoreConnector
+    cache = NS(kv_cache_groups=[])
+    snap = NS(request_id="same", generation=1, version=1, epoch=0)
+    endpoints, private_keys, prefix_keys = set(), set(), set()
+    first_shard = None
+    for index in range(dp):
+        parallel = NS(data_parallel_size=dp, data_parallel_index=index, data_parallel_rank=index,
+                      tensor_parallel_size=tp, nnodes_within_dp=1, node_rank_within_dp=0)
+        native.reconfigure_for_independent_dp_rank(parallel)
+        assert parallel.data_parallel_rank == 0
+        transfer = transfer_config({"kv_offload": {"enabled": True}})
+        engine_id = f"engine_dp{index}" if dp > 1 else "engine"
+        config = NS(parallel_config=parallel, kv_transfer_config=NS(**transfer, engine_id=engine_id))
+        scheduler = connector(config, roles.SCHEDULER, cache)
+        assert (scheduler.dp_index, scheduler.world_size) == (index, tp)
+        shards = {}
+        for rank in range(tp):
+            parallel.rank = rank
+            worker = connector(config, roles.WORKER, cache)
+            worker.namespace = "same-weights-geometry"
+            shards[0, rank] = worker.get_handshake_metadata()
+            if rank == 0:
+                assert worker.metadata_server.endpoint == scheduler.metadata_client.endpoint
+            else:
+                assert worker.metadata_server is None
+        scheduler.set_xfer_handshake_metadata_pp_aware(shards)
+        endpoints.add(scheduler.metadata_client.endpoint)
+        private_keys.add(snapshot_key(scheduler.session, snap, 8))
+        prefix_keys.add(scheduler._prefix_index_key("prefix/state/same"))
+        if first_shard is None:
+            first_shard = shards[0, 0]
+        else:
+            shards[0, 0] = first_shard
+            with pytest.raises(connector_module.OffloadLifecycleError, match="different DP replica"):
+                scheduler.set_xfer_handshake_metadata_pp_aware(shards)
+    assert len(endpoints) == len(private_keys) == dp
+    assert len(prefix_keys) == 1
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
@@ -175,6 +233,7 @@ def test_async_empty_step_waits_for_all_ranks_before_admission_or_free(connector
     for rank in range(tp):
         worker = object.__new__(connector_module.OscarAscendStoreConnector)
         worker.rank = rank
+        worker.dp_index = 0
         worker.runner = None  # No earlier NPU postprocessing event in this host fixture.
         worker._init_load_state(True)
         worker.tracker = WorkerCheckpointTracker()

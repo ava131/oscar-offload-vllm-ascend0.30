@@ -1,6 +1,6 @@
 # OSCAR 全仓硬编码与能力边界清单
 
-本文档记录当前分支（`oscar-release-vllm-0.30.0`）中**暂未修改**的硬编码限制与底层能力边界，方便后续在扩展新芯片、新模型、新并行拓扑或重构校准缓存时逐项定位与解除。
+本文记录 `feature/zby-offload0.30` 的配置限制和算子能力。多副本启动方式见[插件说明](OSCAR_SERVE_GUIDE.md)。
 
 清单分为两部分：
 - **第一部分（A–D 类）**：配置层 / 校验层 / 构建层的人为或历史遗留硬编码（后续改动成本较低）；
@@ -16,8 +16,8 @@
 | ~~A2~~ | `tools/build_ops.py:34-38` | *(已解除)* 原正则仅允许 `ascend910b(?:[1-4]\|2c\|4-1)`，现已放开为任意合法 `ascend[a-z0-9_-]+`（仅拦截泛称 `ascend910b`） | 已支持非 910B4 型号自动探测与编译 | — |
 | A3 | `tools/build_ops.py:93-100` | `soc is None` 时强制要求环境变量 `ASCEND_RT_VISIBLE_DEVICES` 已设置才允许自动探测卡 0 | 直接调用 `python -m tools.build_ops` 且未导出 `ASCEND_RT_VISIBLE_DEVICES` 会报错（注：`setup.py` 在 `pip install` 阶段已通过自行探测/回退绕开此限制） | 改为未设置 `ASCEND_RT_VISIBLE_DEVICES` 时默认探测 `device 0` |
 | A4 | `oscar_ascend/internal_breakdown.py:42`、`oscar_ascend/c16_timer_schema.py:5` | 诊断/计时收据校验硬编码 `receipt.get('soc') != 'ascend910b4'` 与 `TIME_CYCLE=50 ticks/us`（910B4 时钟） | 仅在开启内部 profiling 诊断且非 910B4 时触发 | 按实际构建清单中的 `soc` 与芯片时钟频率动态读取 |
-| A5 | `tools/target_cli.py:109-112` | `target_env()` 硬编码 `len(devices) != 4` | `tools/calibrate_model_rotations.py:118` 与 `tools/prepare_rotations.py:230` 会调用 `target_env(config)`，因此 **非 4 卡（如 TP=1/2/8）执行自动校准或离线准备旋转矩阵时会直接报错** | 将 `len(devices) != 4` 改为 `len(devices) != config["tensor_parallel_size"] * config.get("data_parallel_size", 1)`（且至少 1 卡） |
-| A6 | `oscar_ascend/runtime.py:476-481` | `assert_ready()` 强校验 `ASCEND_RT_VISIBLE_DEVICES == ",".join(config["devices"])` | 手动启动而不对齐 `devices` 与环境变量会抛 `OscarReadinessError`（注：新插件 `cli_bootstrap.py` 已自动对齐二者） | 后续可直接信任 vLLM/环境变量，无需在配置里再维护 `devices` 列表 |
+| A5 | `tools/device_config.py` | 单机所选卡数 ≥ DP × TP，物理编号互异且非负 | 设备选择不足时，插件在校准和服务启动前报错 | 使用 `-dp`、`-tp` 独立配置 |
+| A6 | `oscar_ascend/cli_bootstrap.py`、`oscar_ascend/runtime.py` | 限制可见卡后，`--device-ids` 指定可见列表的下标 | 校准和 worker 使用同一组物理设备 | 用启动日志检查卡序和副本编号 |
 
 ---
 
@@ -38,8 +38,8 @@
 | # | 位置 | 当前写死内容 | 触发影响 | 后续改造建议 |
 |---|---|---|---|---|
 | C1 | `oscar_ascend/rotations.py:457-491` | `model_artifact_fingerprint()` 把**模型绝对路径 `model_path`、每个权重文件的 `resolved_path`、`mtime_ns`、`inode`** 都算进了哈希 | **同一个模型**拷贝到另一台机器、挂载到不同目录、或重新复制（导致 `mtime`/`inode` 变化）时，直接拷贝的 `calibrated.pt` 会报 `model_fingerprint` 不匹配（注：新插件当前通过自动识别 `rotation_dir` 下的 `k_rotation_*.pt` + `v_rotation_*.pt` 在 CPU 侧重导来规避） | 去掉 `model_path`、`resolved_path`、`mtime_ns`、`inode`，仅保留内容无关路径的元数据（`config.json`、`model.safetensors.index.json`、相对文件名+字节大小、tokenizer/quant 描述文件 SHA256），使 `calibrated.pt` 直接跨机通用 |
-| C2 | `oscar_ascend/rotations.py:83-90`、`oscar_ascend/runtime.py:847-851` | `perhead_center` 模式强校验 `global_kv_heads == tp_size`（每张 TP 卡恰好 1 个本地 KV head，原注释明确写为 `Qwen27B TP4`） | 若改为 TP2（每卡 2 KV heads）或更换 `num_key_value_heads != tp_size` 的模型，默认 `perhead_center` 会直接报错（当前临时替代方案是在 `--oscar-config` 中改为 `"rotation_variant": "shared_v1"`） | 扩展运行时与算子支持多本地 KV head 的 per-head `Rk`/`Rv`/`k_mean` 索引（`[local_kv_heads, D, D]`） |
-| C3 | `oscar_ascend/integration/rotation_capture.py:50-51` | 校准阶段校验 `local_kv_heads * tp_size == global_kv_heads` | 当 `tp_size > global_kv_heads`（KV heads 复制到多卡）时无法校准 | 按全局 KV head ID 去重归并，支持复制 KV head 拓扑 |
+| C2 | `oscar_ascend/tensor_parallel.py`、`oscar_ascend/runtime.py` | `perhead_center` 按 TP 选择本地 KV 头 | 支持每卡多个 KV 头及跨卡复制 KV 头 | TP 仍需满足模型注意力头的分片约束 |
+| C3 | `oscar_ascend/integration/rotation_capture.py` | 校准按全局 KV 头编号核对本地头数 | 允许原生 TP 复制同一 KV 头 | 保持运行时和校准的头编号一致 |
 | C4 | `oscar_ascend/rotation_calibration.py:21-23, 41-49` | 固定 `OFFICIAL_COMMIT`、recipe 版本号（2/3/4）、校准 profile 强要求 `dtype == "bfloat16"` 和 BF16 Mamba state | 非 BF16 模型校准会直接报错 | 随算子 dtype 扩展同步调整 |
 
 ---
@@ -49,7 +49,7 @@
 | # | 位置 | 当前写死内容 | 触发影响 | 后续改造建议 |
 |---|---|---|---|---|
 | D1 | `oscar_ascend/offload/config.py:31-38, 54-69` | `validate_transfer_config()` 严格锁定：`kv_connector == "OscarAscendStoreConnector"`、`kv_role == "kv_both"`、`kv_load_failure_policy == "fail"`、`backend == "memcache"`、`use_layerwise == False`、`max_batch_objects in [1, 4096]`、`timeout_seconds in (0, 600]`，且不允许未知 extra 字段（如原生常用的 `lookup_rpc_port`） | 在 `vllm serve --enable-oscar` 中新插件已自动补齐缺省字段；但若扩展其他 offload 后端（如 Mooncake）或开启 layerwise 传输会被拦截 | 后续按新后端能力逐步放开白名单 |
-| D2 | `oscar_ascend/offload/connector.py:126-130` | 强制 `pipeline_parallel_size == data_parallel_size == prefill_context_parallel_size == decode_context_parallel_size == 1` | 开启 DP>1、PP>1 或 CP>1 搭配 OSCAR offload 时直接报 `OffloadLifecycleError` | 在命名空间与分片键中纳入 DP/PP/CP 维度并补充跨 rank 同步 |
+| D2 | `oscar_ascend/offload/connector.py` | 每个稠密副本的引擎内部 DP、PP、PCP、DCP 均为 1 | 单机全局 DP 可取 1、2、4、8，握手按副本核对 TP 分片 | 通过 `dp_index` 区分引擎 |
 | D3 | `oscar_ascend/offload/transport.py:48` | `MAX_HOST_OBJECT_BYTES = 8 * 1024 * 1024`（8 MiB） | 超长上下文或层数极多导致单个 manifest 对象超过 8 MiB 时会触发上限报错 | 改为可配置或按层分片 |
 | D4 | `oscar_ascend/runtime.py:343`、`oscar_ascend/plugin.py:324-325`、`oscar_ascend/timing.py:196`、`tools/prepare_rotations.py:217` | 未设置 `OSCAR_TARGET_CONFIG` 时默认回退读仓库内 `configs/target.json` | 通过新插件 `vllm serve --enable-oscar` 启动时会自动生成并注入临时会话配置，不触发该回退；仅在脱离插件直接以 `OSCAR_ENABLED=1` 启动时触发 | 彻底移除对 `configs/target.json` 的默认依赖 |
 

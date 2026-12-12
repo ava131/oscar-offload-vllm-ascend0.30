@@ -101,6 +101,7 @@ class OscarOffloadHandshake(KVConnectorHandshakeMetadata):
     geometry: tuple[dict, ...]
     rank: int
     world_size: int
+    dp_index: int
 
 
 class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
@@ -123,13 +124,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.config = vllm_config
         self.cache_config = kv_cache_config
         parallel = vllm_config.parallel_config
-        # The current OSCAR target is local TP4, not a PP/CP cache layout.
+        # vLLM 0.30 runs each dense DP replica as an independent TP engine.
+        # data_parallel_rank resets to zero, data_parallel_index survives.
         if any(getattr(parallel, name, 1) != 1 for name in (
                 "pipeline_parallel_size", "data_parallel_size",
                 "prefill_context_parallel_size", "decode_context_parallel_size")):
             raise OffloadLifecycleError("OSCAR offload requires the configured local TP topology")
         self.world_size = int(parallel.tensor_parallel_size)
         self.rank = int(getattr(parallel, "rank", 0)) % self.world_size
+        self.dp_index = parallel.data_parallel_index
         self.session = uuid.uuid4().hex
         self.namespace = None
         self.geometry = ()
@@ -272,7 +275,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def get_handshake_metadata(self):
         if self.namespace is None:
             raise OffloadLifecycleError("offload handshake preceded physical cache registration")
-        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size)
+        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size, self.dp_index)
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
         values = tuple(metadata.values())
@@ -280,6 +283,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 or any(not isinstance(v, OscarOffloadHandshake) for v in values)
                 or any(handshake.rank != rank for (_, rank), handshake in metadata.items())):
             raise OffloadLifecycleError("offload requires every TP worker's layout handshake")
+        if any(v.dp_index != self.dp_index for v in values):
+            raise OffloadLifecycleError("offload handshake contains a different DP replica")
         first = values[0]
         if any((v.namespace, v.geometry, v.world_size) !=
                (first.namespace, first.geometry, self.world_size) for v in values):
@@ -312,7 +317,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         print(f"[oscar] KV_OFFLOAD_READY backend=memcache namespace={self.namespace} "
               f"rank={self.rank} groups={len(self.cache_config.kv_cache_groups)} "
               "layout=packed+windows+tags+gdn graph_addresses=fixed "
-              f"load_async={str(self.load_async).lower()}", flush=True)
+              f"load_async={str(self.load_async).lower()} dp_index={self.dp_index}", flush=True)
         groups = []
         for gid, group in enumerate(self.cache_config.kv_cache_groups):
             name = group.layer_names[0]
@@ -323,7 +328,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             groups.append({"group_id": gid, "family": export.cache_family,
                 "block_size": export.storage_block_size, "layer_count": len(group.layer_names),
                 "num_speculative_blocks": int(getattr(spec, "num_speculative_blocks", 0))})
-        print("[oscar] KV_OFFLOAD_GEOMETRY " + json.dumps({"rank": self.rank,
+        print("[oscar] KV_OFFLOAD_GEOMETRY " + json.dumps({"rank": self.rank, "dp_index": self.dp_index,
             "num_blocks": self.cache_config.num_blocks, "groups": groups,
             "mamba_cache_mode": self.runner.cache_config.mamba_cache_mode}, separators=(",", ":")), flush=True)
 
@@ -455,7 +460,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 blocks = freeze_block_ids(scheduler.kv_cache_manager.get_blocks(rid))
                 base = int(scheduler.requests[rid].num_computed_tokens)
                 live = {page for group in blocks for page in group if page != null_id}
-                print("[oscar] KV_OFFLOAD_POOL_STATE " + json.dumps({"request": rid,
+                print("[oscar] KV_OFFLOAD_POOL_STATE " + json.dumps({"request": rid, "dp_index": self.dp_index,
                     "base": base, "scheduled": int(count), "end": base + int(count),
                     "groups": blocks, "live_pages": len(live), "null_id": null_id},
                     separators=(",", ":")), flush=True)
@@ -540,7 +545,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                          "prefix_view": self._prefix_view,
                          "keys": list(keys)})
                     del self._prefix_publications[key]
-                    print(f"[oscar] KV_OFFLOAD_PREFIX_PUBLISHED tokens={plan.committed_tokens}", flush=True)
+                    print(f"[oscar] KV_OFFLOAD_PREFIX_PUBLISHED tokens={plan.committed_tokens} "
+                          f"dp_index={self.dp_index}", flush=True)
 
     def _prefix_index_key(self, base_key, view=None):
         return f"oscar-kv-index-v2:{self.namespace}:{self._prefix_view if view is None else view}:{base_key}"
@@ -657,7 +663,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._save_resolved(plan, resolved)
                 print(f"[oscar] KV_OFFLOAD_SWAP_SAVE request={snapshot.request_id} "
                       f"tokens={count} rank={self.rank} generation={snapshot.generation} "
-                      f"version={snapshot.version}", flush=True)
+                      f"version={snapshot.version} dp_index={self.dp_index}", flush=True)
             self._acks.append(SnapshotAck(*snapshot.identity, count, self.rank, key))
             self.tracker.forget(snapshot.request_id)
 
@@ -717,7 +723,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         print(f"[oscar] KV_OFFLOAD_RESTORE request={plan.request_id} "
               f"tokens={plan.committed_tokens} rank={self.rank} "
               f"kind={'swap' if plan.version else 'prefix'} generation={plan.generation} "
-              f"version={plan.version} load_async={str(self.load_async).lower()}", flush=True)
+              f"version={plan.version} load_async={str(self.load_async).lower()} dp_index={self.dp_index}", flush=True)
 
     def start_load_kv(self, forward_context, **kwargs):
         metadata = self._get_connector_metadata()

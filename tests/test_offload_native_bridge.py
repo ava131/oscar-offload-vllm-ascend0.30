@@ -132,6 +132,7 @@ def connector_pair(bridge_module, monkeypatch, mode):
         instance = bridge_module.OscarAscendStoreConnector.__new__(bridge_module.OscarAscendStoreConnector)
         instance.world_size = 1
         instance.rank = 0
+        instance.dp_index = 0
         instance.session = "test-session"
         instance.namespace = "test-exact-PT-and-layout"
         instance.geometry = geometry
