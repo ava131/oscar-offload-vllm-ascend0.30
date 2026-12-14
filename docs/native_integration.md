@@ -1,5 +1,7 @@
 # Native integration and physical cache contract
 
+> **历史记录**　下文描述早期主机集成阶段。当前插件安装、设备选择和启动方法见[启动指南](OSCAR_SERVE_GUIDE.md)。 [文档目录](README.md)
+
 This document describes implemented host-side geometry, import hooks, spec
 construction, and metadata seams. **It does not establish a functioning NPU
 attention runtime.** The plugin rejects enabled dense FULL routing until a

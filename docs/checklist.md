@@ -1,5 +1,7 @@
 # 完成状态与证据
 
+> **历史记录**　以下状态按各次实验保留。当前版本的已知问题和证据缺口见[验收说明](release_v030.md)。 [文档目录](README.md)
+
 2026-11-12 性能分支：依据用户 BS4/BS8 原生 profiler 文本，新增可回退的 C4/C16 finite-check 候选、修复短 later-MTP 入口开关，并修复缺失导出误显示零耗时及比较摘要截断。候选/原核独立，prefix cache 保留，无 memcache 依赖。验证与限制见[本轮报告](profile_bottleneck_20261112.md)；本轮没有真 NPU、图回放、模型质量或性能验收，下方42项状态不升级。
 
 2026-10-28 当前修复：PC align的warm spec-width prefill也会被错误fold为decode，读写错误GDN checkpoint。已扩展#163的原生prefill分类与图接缝修复，207项相关主机回归通过，全部生产CANN与614c相同。固定candidate自动启用；四项模型验收状态不据本地反例升级。见[状态修复与范围](gdn_prefill_state_20261028.md)。

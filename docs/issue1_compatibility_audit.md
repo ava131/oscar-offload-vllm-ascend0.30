@@ -1,5 +1,7 @@
 # Issue #1 compatibility audit
 
+> **历史记录**　此处保留 Issue #1 早期分析。后续同步与恢复改动见[崩溃排查进度](release_v030.md#崩溃排查进度)。 [文档目录](README.md)
+
 Source: https://github.com/smyao/oscar-0.30-offload/issues/1
 
 Archive: #37–49 (ownership), #127/#128 (physical/kernel blocks), #157–161

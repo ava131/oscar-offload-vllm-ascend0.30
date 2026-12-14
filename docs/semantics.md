@@ -1,5 +1,7 @@
 # OSCAR 数值语义与旋转契约
 
+> **历史记录**　下文描述参考 PR 和离线 oracle。v0.30 candidate 在 D256 下使用 144 B 记录和 FP32 量化参数，见[页布局](v030_port.md#物理页与精确窗口)。 [文档目录](README.md)
+
 本文件仅记录本工作区从指定 PR/论文直接核实的语义，以及本机 oracle 的范围。
 `oscar_ascend/ops/reference.py` 是离线测试 oracle；生产算子、后端不得导入或调用它。
 它会完整重建历史以建立对拍答案，这个操作不允许出现在生产 decode/verify 路径。

@@ -4,25 +4,27 @@
 
 ---
 
-## 一、安装方式（一步完成依赖安装 + 算子编译 + 插件注册）
+## 一、安装插件
 
-使用以下命令获取支持单机多副本的发布分支：
+准备好 CANN 和当前 Python 环境中的 Torch、torch_npu、vLLM 与 vLLM-Ascend 0.30.0。使用现有工作区时直接在仓库根目录选择一种安装方式。新环境可以先获取发布分支。
 
 ```bash
 git clone -b oscar-release-vllm-0.30.0 https://github.com/ava131/oscar-offload-vllm-ascend0.30.git
 cd oscar-offload-vllm-ascend0.30
 ```
 
+若设置了 `VLLM_PLUGINS`，在现有白名单中保留 `ascend,ascend_model,oscar_ascend`。卸载另需[配置 MemCache](kv_offload_v030.md)。旧脚本和插件使用不同的启动入口，见[已知问题](release_v030.md#启动入口)。
+
 ### 1. 标准安装（推荐用于生产/全新容器）
 
 ```bash
-pip install --no-build-isolation .
+python -m pip install --no-build-isolation .
 ```
 
 ### 2. 开发可编辑安装（适合需要频繁改代码/算子源码的场景）
 
 ```bash
-pip install --no-build-isolation -e .
+python -m pip install --no-build-isolation -e .
 ```
 
 ### 安装阶段自动完成的内容
@@ -30,8 +32,8 @@ pip install --no-build-isolation -e .
 1. **安装 OSCAR 最小依赖**：`cmake>=3.26`、`ninja`、`pybind11>=3`、`threadpoolctl>=3`（如环境尚未安装会自动补装）。
    - **注意**：OSCAR **不会**安装任何 KV Offload 依赖（`memcache-hybrid`、`memfabric-hybrid`、`pyzmq` 均由宿主机/基础镜像自行管理，避免覆盖厂商 SDK）。
 2. **现场编译 AscendC 算子**：根据当前机器 CANN 工具链与 `torch_npu` 头文件编译 `_oscar_ascend_ops*.so` 和 `liboscar_ascend_kernels*.so`：
-   - 普通 `pip install --no-build-isolation .` 会将编译好的 `.so` 与签名清单一并拷入 `site-packages/oscar_ascend/_ops_artifacts/`，安装完成后即使删除源码目录也可正常运行；
-   - 可编辑 `pip install --no-build-isolation -e .` 保留在仓库 `build/ascendc/` 下，并在加载时继续做 `csrc/` 源码防漂移校验。
+   - 普通 `python -m pip install --no-build-isolation .` 会将编译好的 `.so` 与签名清单一并拷入 `site-packages/oscar_ascend/_ops_artifacts/`，安装完成后即使删除源码目录也可正常运行；
+   - 可编辑 `python -m pip install --no-build-isolation -e .` 保留在仓库 `build/ascendc/` 下，并在加载时继续做 `csrc/` 源码防漂移校验。
 3. **注册插件与命令行工具**：
    - 自动注册 `vllm.general_plugins` 入口 `oscar_ascend = oscar_ascend.plugin:register`；
    - 自动安装独立离线预生成命令 `oscar-prepare-rotations`。
@@ -61,7 +63,7 @@ pip install --no-build-isolation -e .
 
 ### `--oscar-config` 完整字段与默认值
 
-不传 `--oscar-config` 或传入 `--oscar-config '{}'` 时，全部使用下表默认值（与线上已验证的 `candidate` 配方完全一致）：
+下表列出 `--oscar-config` 的插件默认值。TP、DP、MTP、前缀缓存和图模式由 vLLM 参数控制。`--enable-oscar` 不会把 `configs/target.json` 整份加载进来。
 
 | 字段名 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -76,28 +78,28 @@ pip install --no-build-isolation -e .
 | `rotation_calibration_tokens` | `int (>0)` | `30000` | 自动校准时采样的 token 预算。 |
 | `rotation_calibration_prompts` | `string \| null` | `null`（内置官方 GPQA 数据集） | 自定义校准集路径（CSV 或 JSONL）。 |
 | `rotation_workers` | `"auto" \| int (>0)` | `"auto"` | 校准完成后 CPU FP64 拟合阶段并发进程数。 |
-| `auto_prepare_rotations` | `bool` | `true` | 旋转矩阵缺失时是否在首次启动阶段自动拉起独立校准子进程生成并落盘。设为 `false` 时缺失直接报错并打印预生成命令。 |
+| `auto_prepare_rotations` | `bool` | `true` | 旋转矩阵缺失时是否在首次启动阶段自动拉起独立校准子进程生成并落盘。设为 `false` 时仍可复用产物或导入 K/V，无法复用或导入才报错。 |
 | `cache_dir` | `string \| null` | `null`（默认 `$XDG_CACHE_HOME/oscar_ascend/rotations` 或 `~/.cache/oscar_ascend/rotations`） | 未指定 `rotation_dir`/`rotation_artifact` 时的默认旋转矩阵缓存根目录。 |
 | `sink_tokens` | `int (>=0)` | `64` | 保留全精度（BF16）的 Sink token 数量。 |
 | `recent_tokens` | `int (>0)` | `256` | 保留全精度（BF16）的 Recent 滑动窗口 token 数量。 |
 | `k_clip_ratio` | `float (0, 1]` | `0.96` | Key 量化裁剪比例。 |
 | `v_clip_ratio` | `float (0, 1]` | `0.92` | Value 量化裁剪比例。 |
 | `diagnose_guard` | `bool` | `false` | 调试用守卫诊断模式（开启后强制 eager + host sync，性能数据无效，生产请保持 `false`）。 |
-| `phase_timeout_seconds` | `int (>0)` | `1800` | 离线校准等阶段超时时间（秒）。 |
-| `shutdown_timeout_seconds` | `int (>0)` | `30` | 子进程优雅退出超时时间（秒）。 |
+| `phase_timeout_seconds` | `int (>0)` | `1800` | 校准阶段的 RPC 超时，不限制整个准备子进程的运行时间。 |
+| `shutdown_timeout_seconds` | `int (>0)` | `30` | 配置中的退出等待时间，不能用它限制 CLI 校准子进程的总耗时。 |
 
 ### 旋转矩阵加载与自动生成规则
 
-1. **未指定 `--oscar-config` 或设为 `{}`**：
-   - 使用默认缓存目录 `~/.cache/oscar_ascend/rotations/<model_fingerprint>/<recipe_hash>/calibrated.pt`。
-   - 缓存已存在 → 直接加载复用（0 校准耗时）；
-   - 缓存不存在 → 首次启动 `vllm serve --enable-oscar` 时，在正式推理引擎初始化前自动拉起独立校准子进程（`OSCAR_ENABLED=0`，`spawn` 隔离）采集并生成落盘，子进程退出完全释放显存后再拉起正式服务；后续重启直接命中缓存秒过。
-2. **指定了 `rotation_dir` 或 `rotation_artifact`**：
-   - 路径下已有匹配当前模型的完整产物（`calibrated.pt` + K/V pair + `.oscar.complete.json`）→ 直接加载复用；
-   - 路径下有从其他机器拷贝过来的 K/V 原始文件（`k_rotation_qqt_r_h_pbr.pt` + `v_rotation_sst_r_h_pbr.pt`，即使没有 `.oscar.complete.json` 或来自不同路径的机器）→ 自动在 CPU 上几秒内导入到本地缓存目录（**不跑模型前向，也不改写共享目录**）；
-   - 路径为空或文件不存在 → 若 `auto_prepare_rotations=true`（默认），自动触发校准并将结果直接写入你指定的路径，下次启动即可直接复用；若 `auto_prepare_rotations=false`，直接报错提示运行 `oscar-prepare-rotations`。
-3. **显式指定了 `rotation_k_path` + `rotation_v_path`**：
-   - 直接 CPU 导入该 K/V 对文件（不跑模型前向）并加载。
+`qqt_sst` 的默认目标为 `<缓存根目录>/<模型指纹>/qqt_sst_<配方摘要>/calibrated.pt`。指定 `rotation_dir` 时以该目录为目标，指定 `rotation_artifact` 时则使用精确文件名。两者互斥。
+
+[启动逻辑](../oscar_ascend/cli_bootstrap.py)按下面的顺序选择产物。
+
+1. **复用已有产物**。先检查目标文件、K/V 对、完成清单和模型指纹。存在 `.oscar.pending.json` 时不复用。初检通过后直接返回，即使显式提供了另一对 K/V。运行时仍要验证产物内容和配方。
+2. **导入已指定的 K/V**。同时给出 `rotation_k_path` 和 `rotation_v_path`。源文件与目标在同一目录时会转用默认缓存。要验证一对新文件，请使用独立的空目标目录。
+3. **扫描目录**。只有 `rotation_dir` 会自动查找标准文件名的 K/V 对并尝试导入默认缓存。单独设置 `rotation_artifact` 不会扫描相邻文件。
+4. **生成缺失产物**。没有可用产物或导入源时，`auto_prepare_rotations=true` 允许启动校准子进程。设为 `false` 可阻止自动校准。导入中遇到不兼容的文件会报错。
+
+[模型指纹](../oscar_ascend/rotations.py)包含绝对路径、权重文件路径、大小、inode 和修改时间等信息。重新复制权重或切换挂载点可能改变指纹。[K/V 导入](../oscar_ascend/rotation_calibration.py)也会核对指纹和校准配置。导入可以省去模型前向，但[生产校验](../tools/prepare_rotations.py)会使用 NPU，读取完整产物时还可能打开 `.oscar.lock` 写锁文件。部署前确认目录权限，避免多个进程同时在同一目录生成产物。
 
 ---
 
@@ -131,9 +133,13 @@ pip install --no-build-isolation -e .
 
 ---
 
-## 四、各种场景完整启动命令
+## 四、启动示例
 
-### 场景 1：原生模式（不开启 OSCAR + 原生 `AscendStoreConnector` offload）
+场景 1–3 是完整命令，使用端口 `1144`。旧脚本默认端口为 `8989`。下面的文本推理示例省略了旧脚本的 `--trust-remote-code` 和 `--allowed-local-media-path /`。如需加载自定义模型代码或读取本地媒体，请先确认代码来源，并限定所需的媒体目录。场景 4、5、7 中的 `--oscar-config` 参数追加到场景 2 或 3 的命令中，同一条命令只使用一份配置。
+
+<a id="native-offload"></a>
+
+### 场景 1　原生服务与 AscendStoreConnector 卸载
 
 不传 `--enable-oscar`（或显式传 `--no-enable-oscar`），保持你现有的原生命令即可：
 
@@ -148,13 +154,15 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
   --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
   --additional-config '{"enable_cpu_binding":true}' \
   --kv-transfer-config '{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","load_async":"false"}}' \
-  --trust-remote-code --async-scheduling --allowed-local-media-path / \
+  --async-scheduling \
   --mm-processor-cache-gb 0 --mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype bfloat16 --enable-prefix-caching
 ```
 
 ---
 
-### 场景 2：开启 OSCAR + Offload（默认配置，首次自动生成旋转矩阵）
+<a id="oscar-offload"></a>
+
+### 场景 2　OSCAR 与 MemCache 卸载
 
 只需加上 `--enable-oscar`，并将 `--kv-transfer-config` 切换为 `OscarAscendStoreConnector`（`--oscar-config` 可省略或传 `'{}'`）：
 
@@ -170,7 +178,7 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
   --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
   --additional-config '{"enable_cpu_binding":true}' \
   --kv-transfer-config '{"kv_connector":"OscarAscendStoreConnector","kv_connector_module_path":"oscar_ascend.offload.connector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"enabled":true,"backend":"memcache","use_layerwise":false,"load_async":true,"max_batch_objects":256,"timeout_seconds":60}}' \
-  --trust-remote-code --async-scheduling --allowed-local-media-path / \
+  --async-scheduling \
   --mm-processor-cache-gb 0 --mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype bfloat16 --enable-prefix-caching
 ```
 
@@ -181,7 +189,9 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
 
 ---
 
-### 场景 3：开启 OSCAR、不开启 Offload（纯 NPU 显存压缩）
+<a id="oscar-local"></a>
+
+### 场景 3　仅使用 OSCAR 本地缓存
 
 去掉 `--kv-transfer-config` 即可：
 
@@ -196,25 +206,21 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
   --compilation-config '{"cudagraph_capture_sizes":[1,4,8,12,16,24,32,48,56,64,72,84,96,108,112,128,160,172,196,200,212,232,272,288,312,328,344,360,384,400,416,432,448,480,512],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
   --additional-config '{"enable_cpu_binding":true}' \
-  --trust-remote-code --async-scheduling --allowed-local-media-path / \
+  --async-scheduling \
   --mm-processor-cache-gb 0 --mamba-cache-dtype bfloat16 --mamba-ssm-cache-dtype bfloat16 --enable-prefix-caching
 ```
 
 ---
 
-### 场景 4：指定自定义旋转矩阵路径（目录空则自动生成并保存，已有则直接复用）
+### 场景 4　指定旋转矩阵目录
 
-```bash
-vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
-  --enable-oscar \
-  --oscar-config '{"rotation_dir":"/data/oscar_rotations/qwen3.8"}' \
-  ... # 其余 vllm serve 参数同场景 2 或场景 3
+```text
+--oscar-config '{"rotation_dir":"/data/oscar_rotations/qwen3.8"}'
 ```
 
-如需传入更完整的 JSON 配置，也可以先写文件再传路径：
+也可以把以下内容保存为 `oscar_config.json`，在启动时传入 `--oscar-config ./oscar_config.json`。
 
-```bash
-cat > /tmp/oscar_config.json <<'EOF'
+```json
 {
   "rotation_dir": "/data/oscar_rotations/qwen3.8",
   "rotation_method": "qqt_sst",
@@ -225,51 +231,36 @@ cat > /tmp/oscar_config.json <<'EOF'
   "v_clip_ratio": 0.92,
   "auto_prepare_rotations": true
 }
-EOF
-
-vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
-  --enable-oscar \
-  --oscar-config /tmp/oscar_config.json \
-  ...
 ```
 
 ---
 
-### 场景 5：提前离线预生成旋转矩阵 & 多机共享复用
+### 场景 5　离线准备旋转矩阵
 
-#### 步骤 A：独立预生成（无需启动在线服务）
+在目标环境、目标模型路径下预先校准，服务启动时使用相同的模型和配方。下面以默认 `qqt_sst` 为例。
 
 ```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
 oscar-prepare-rotations /softwarePlatform/models_directory/Qwen3.8-27B \
-  --tensor-parallel-size 4 \
-  --dtype bfloat16 \
-  --output-dir /shared/oscar_rotations/qwen3.8
+  --tensor-parallel-size 4 --dtype bfloat16 \
+  --output-dir /data/oscar_rotations/qwen3.8
 ```
 
-执行完成后，`/shared/oscar_rotations/qwen3.8/` 下会生成：
-- `k_rotation_qqt_r_h_pbr.pt`（可跨机器通用的 K 旋转矩阵）
-- `v_rotation_sst_r_h_pbr.pt`（可跨机器通用的 V 旋转矩阵）
-- `calibrated.pt` + `.oscar.complete.json`（本机完整校准产物）
+正常生成后，目录中应包含 `calibrated.pt`、`.oscar.complete.json`、`k_rotation_qqt_r_h_pbr.pt` 和 `v_rotation_sst_r_h_pbr.pt`。向场景 2 或 3 的命令追加以下参数，禁止服务自动重新校准。
 
-#### 步骤 B：在同机或新机器启动服务直接复用（0 校准耗时）
+```text
+--oscar-config '{"rotation_dir":"/data/oscar_rotations/qwen3.8","auto_prepare_rotations":false}'
+```
 
-```bash
-# 方式 1：直接指向共享目录（同机直接加载；跨机/不同模型路径时自动用其中的 K/V 对 CPU 导入到本地缓存，不修改共享目录）
-vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
-  --enable-oscar \
-  --oscar-config '{"rotation_dir":"/shared/oscar_rotations/qwen3.8","auto_prepare_rotations":false}' \
-  ...
+如需导入已有的 K/V 对，下面的参数将源目录和目标目录分开。先确认模型指纹和校准配置一致。若指纹不符，应在当前模型路径重新校准。
 
-# 方式 2：显式指定 K/V 文件路径导入
-vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
-  --enable-oscar \
-  --oscar-config '{"rotation_k_path":"/shared/oscar_rotations/qwen3.8/k_rotation_qqt_r_h_pbr.pt","rotation_v_path":"/shared/oscar_rotations/qwen3.8/v_rotation_sst_r_h_pbr.pt"}' \
-  ...
+```text
+--oscar-config '{"rotation_dir":"/data/oscar_rotations/imported","rotation_k_path":"/shared/k_rotation_qqt_r_h_pbr.pt","rotation_v_path":"/shared/v_rotation_sst_r_h_pbr.pt","auto_prepare_rotations":false}'
 ```
 
 ---
 
-### 场景 6 单机多副本与指定设备
+### 场景 6　单机多副本与指定设备
 
 [README 的启动示例和卡数表](../README.md#安装插件并用-vllm-启动单机多副本)列出了 DP、TP 各取 1、2、4、8 的组合。插件检查所选设备数量至少为 `DP × TP`，vLLM 按选择顺序分配副本。下例在 8 张可见卡中选择 4 张，两个副本分别使用物理卡 4、5 和 6、7。
 
@@ -285,27 +276,16 @@ vLLM 0.30 为每个稠密模型副本创建独立引擎，把引擎内部的 DP 
 
 #### 单副本直接使用后四张卡
 
-直接在命令前按昇腾习惯指定 `ASCEND_RT_VISIBLE_DEVICES` 即可，插件会自动同步给所有子进程（以及 offload 需要的 `CUDA_VISIBLE_DEVICES`）：
-
-```bash
-ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
-  --enable-oscar \
-  --tensor-parallel-size 4 \
-  --port 7878 \
-  ...
-```
+在场景 2 或 3 的 `vllm serve` 前加上 `ASCEND_RT_VISIBLE_DEVICES=4,5,6,7`，保持 DP1、TP4，并将 `--port 1144` 改为 `--port 7878`。
 
 ---
 
-### 场景 7：免校准快速功能验证（Hadamard 旋转矩阵）
+### 场景 7　使用 Hadamard 旋转矩阵做连通性测试
 
-如果只是做冒烟/连通性测试，不想跑 30,000 token 校准，可临时切换为数据无关的 `hadamard`（毫秒级生成，**注意：精度低于生产默认 `qqt_sst`，不建议用于线上精度评测**）：
+以下选项可跳过数据校准。该配置与默认 `qqt_sst` 的数值不同，不能替代正式精度评测。
 
-```bash
-vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
-  --enable-oscar \
-  --oscar-config '{"rotation_method":"hadamard"}' \
-  ...
+```text
+--oscar-config '{"rotation_method":"hadamard"}'
 ```
 
 ---
@@ -313,11 +293,11 @@ vllm serve /softwarePlatform/models_directory/Qwen3.8-27B \
 ## 五、常见问题排查
 
 1. **`pip install .` 报错提示 `torch and torch_npu are required`**  
-   忘记加 `--no-build-isolation`。请改用 `pip install --no-build-isolation .`（或 `-e .`）。
+   先检查当前环境能否导入 `torch` 和 `torch_npu`，再使用 `python -m pip install --no-build-isolation .`（或 `-e .`）。
 2. **`--enable-oscar with KV offload requires kv_connector='OscarAscendStoreConnector'`**  
    开启 `--enable-oscar` 时仍传了原生的 `AscendStoreConnector`。按场景 2 修改 `--kv-transfer-config` 即可。
 3. **`OscarAscendStoreConnector requires --enable-oscar`**  
-   未开启 `--enable-oscar` 却传了 `OscarAscendStoreConnector`。要么加上 `--enable-oscar`，要么切回原生 `AscendStoreConnector`。
+   直接使用 vLLM 时，对照场景 1、2 检查插件开关与连接器。由旧脚本生成命令时，先看[启动入口](release_v030.md#启动入口)，避免混用两套配置。
 4. **未设置 `VLLM_CACHE_ROOT` 会不会污染原生编译缓存？**  
    不会。开启 `--enable-oscar` 时插件会自动基于 OSCAR 源码、算子签名和配置哈希在 `VLLM_CACHE_ROOT/oscar-compile-v1/<hash>/` 下做隔离，与原生 `vllm serve` 的编译缓存互不干扰。
 5. **模型/SoC/拓扑变更触发硬编码限制？**  
