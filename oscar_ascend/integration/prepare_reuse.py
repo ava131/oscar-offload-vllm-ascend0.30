@@ -15,6 +15,8 @@ the host, no device allocation is added and no error task is discarded.
 
 from dataclasses import dataclass
 
+import torch
+
 
 @dataclass(frozen=True)
 class PrepareRegion:
@@ -38,6 +40,8 @@ class _Prepared:
     token_span: tuple[int, int]
     task_span: tuple[int, int]
     boundaries: object
+    query_source: object
+    query_version: int | None
 
 
 def invalidate_prepare_reuse(workspace):
@@ -70,6 +74,73 @@ def registered_prepare_owner(metadata, layer_name, context):
     return (isinstance(registered, dict) and registered.get(layer_name) is metadata
             and not getattr(context, "capturing", False)
             and not getattr(context, "in_profile_run", False))
+
+
+@dataclass
+class _RebasedStarts:
+    context_id: int
+    owner: object
+    source: torch.Tensor
+    source_version: int
+    boundaries: tuple
+    span: tuple
+    stream: object
+    layers: set[str]
+    result: torch.Tensor
+    result_version: int
+
+
+def partition_query_starts(metadata, layer_name, begin, end, offset, *, enabled):
+    """Read-only query boundaries for prepare and store, never saved on a layer.
+
+    vLLM-Ascend 0.34 fa3_v1 slices the leading requests directly. Here the
+    suffix can also share one integer subtraction among FULL layers. A fresh
+    ForwardContext owns one entry, independent of the mutable task arenas.
+    Version counters are host metadata. Never inspect a device value here.
+    """
+    source = metadata.query_start_loc
+    rows = slice(begin, end + 1)
+    if (enabled is not True or not layer_name or metadata.is_draft
+            or metadata.capture_origin or metadata.dummy_origin
+            or source.device.type not in {"npu", "cpu"}
+            or source.ndim != 1 or source.dtype not in (torch.int32, torch.int64)
+            or not source.is_contiguous() or not 0 <= begin < end < source.numel()):
+        return source[rows] - offset
+    if begin == 0 and offset == 0:
+        return source[rows]
+    ends = metadata.current_cumulative
+    if (source.is_inference() or not isinstance(ends, tuple)
+            or not 0 < begin < end <= len(ends) or ends[begin - 1] != offset
+            or ends[-1] != metadata.num_actual_tokens):
+        return source[rows] - offset
+
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+    if not is_forward_context_available():
+        return source[rows] - offset
+    context = get_forward_context()
+    mode = getattr(context, "cudagraph_runtime_mode", None)
+    if (not registered_prepare_owner(metadata, layer_name, context)
+            or (mode is not None and getattr(mode, "name", None) != "NONE")):
+        return source[rows] - offset
+    stream = torch.get_device_module(source.device).current_stream(source.device)
+    span = (begin, end, offset)
+    version = source._version
+    cached = getattr(context, "_oscar_rebased_starts", None)
+    if (cached is not None and cached.context_id == id(context) and cached.owner is metadata
+            and cached.source is source and cached.source_version == version
+            and cached.boundaries is ends and cached.span == span
+            and cached.stream == stream and layer_name not in cached.layers
+            and cached.result_version == cached.result._version):
+        cached.layers.add(layer_name)
+        return cached.result
+    # Even inside inference_mode keep a version counter on this one small
+    # integer result, so an accidental in-place write invalidates the entry.
+    with torch.inference_mode(False):
+        result = source[rows] - offset
+    context._oscar_rebased_starts = _RebasedStarts(
+        id(context), metadata, source, version, ends, span, stream, {layer_name},
+        result, result._version)
+    return result
 
 
 def mixed_prepare_eligible(metadata, layer_name, *, enabled, native_current):
@@ -148,6 +219,9 @@ def _same_scope(entries, owner, stream, context):
     return all(entry.metadata is owner and entry.context is context
                and entry.stream == stream
                and entry.boundaries is getattr(owner, "current_cumulative", None)
+               and (entry.query_source is None or (
+                   entry.query_source is owner.query_start_loc
+                   and entry.query_version == entry.query_source._version))
                for entry in entries)
 
 
@@ -194,6 +268,12 @@ def remember_prepared(workspace, metadata, layer_name, geometry, stream, slots, 
     if not _same_scope(entries, owner, stream, context):
         entries = []
     entries = _before_write(entries, role, token_span, task_span)
+    # Rebuilding starts after an in-place change must also invalidate the
+    # mixed tasks computed from the previous boundaries.
+    source = owner.query_start_loc if role != "whole" else None
+    if source is not None and source.is_inference():
+        source = None
     entries.append(_Prepared(owner, geometry, stream, context, {layer_name}, slots,
-                             role, token_span, task_span, getattr(owner, "current_cumulative", None)))
+                             role, token_span, task_span, getattr(owner, "current_cumulative", None),
+                             source, source._version if source is not None else None))
     workspace._oscar_prepared_tasks = entries

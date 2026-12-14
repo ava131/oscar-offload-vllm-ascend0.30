@@ -161,7 +161,7 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
         k_clip, float(config.get("v_clip_ratio", .92)), *extra)
 
 
-def finalize_rounded_output(ops, state, rounded, lse, output):
+def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
     """Consume the sole post-merge BF16 round without another tensor copy.
 
     Archive #145/#164 and D.4: the inverse and its validation still run in the
@@ -173,7 +173,10 @@ def finalize_rounded_output(ops, state, rounded, lse, output):
     workspace = state.workspace
     if workspace.final_status is None or workspace.query_rot_bf16.shape[0] < n:
         raise OscarReadinessError("official final inverse buffers were not budgeted")
-    inverse = workspace.query_rot_bf16[:n]
+    if inverse is None:
+        inverse = workspace.query_rot_bf16[:n]
+    elif inverse.dtype != torch.bfloat16 or not inverse.is_contiguous():
+        raise OscarReadinessError("official inverse destination requires contiguous BF16")
     if not _direct_inverse_input(rounded, inverse, torch):
         raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
     _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)

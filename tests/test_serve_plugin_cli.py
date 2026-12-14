@@ -703,6 +703,21 @@ class OscarServePluginCLITests(unittest.TestCase):
             with patch("subprocess.run", return_value=ok_probe):
                 self.assertEqual(detect_soc(), "ascend910b2")
 
+    def test_current_fia_mode_defaults_to_c_and_accepts_override(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_dir = _make_fake_model(Path(td) / "Qwen3.8-27B")
+            args = _make_serve_args(model_dir, enable_oscar=True)
+            cfg_default = cli_bootstrap.synthesize_oscar_config(
+                args, cli_bootstrap.parse_oscar_config(None), env={}, kv_offload=None, require_model=True
+            )
+            self.assertEqual(cfg_default["current_fia_mode"], "c")
+            cfg_v1 = cli_bootstrap.synthesize_oscar_config(
+                args, cli_bootstrap.parse_oscar_config('{"current_fia_mode":"v1"}'), env={}, kv_offload=None, require_model=True
+            )
+            self.assertEqual(cfg_v1["current_fia_mode"], "v1")
+            with self.assertRaises(ValueError):
+                cli_bootstrap.parse_oscar_config('{"current_fia_mode":"invalid"}')
+
 
 if __name__ == "__main__":
     unittest.main()

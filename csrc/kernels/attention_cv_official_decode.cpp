@@ -14,7 +14,10 @@
 #include "oscar_common.h"
 #include "attention_aligned_unpack.h"
 #include "attention_bf16_cast.h"
+// Archive #134/#164/#172, D.4: bound the live score check in dead
+// dequant UB. Preserve row overflow, masked errors and single-repeat casts.
 #include "attention_range_mask.h"
+#include "attention_official_finite.h"
 #include "../include/oscar_official_decode_launch.h"
 #define OSCAR_SCHEDULE_FN __aicore__ inline
 #include "../include/oscar_cv_schedule.h"
@@ -43,13 +46,13 @@ using ResultMatrix=MatmulType<TPosition::GM,CubeFormat::ND,float,false>;
 __aicore__ constexpr MatmulConfig CvConfig() {
   auto cfg=GetMDLConfig(false,false,0,false,false,false,true);
   cfg.batchMode=BatchMode::BATCH_LESS_THAN_L1;
-  cfg.basicM=64;cfg.basicN=64;cfg.basicK=128;
+  cfg.basicM=64;cfg.basicN=256;cfg.basicK=128;
   cfg.singleCoreM=128;cfg.singleCoreN=256;cfg.singleCoreK=256;
   cfg.enableSetBias=false;
   return cfg;
 }
 constexpr auto kCubeConfig=GetMatmulApiTiling<Matrix,TransposedMatrix,ResultMatrix,ResultMatrix>(CvConfig());
-static_assert(kCubeConfig.baseM==64 && kCubeConfig.baseN==64 && kCubeConfig.baseK==128,
+static_assert(kCubeConfig.baseM==64 && kCubeConfig.baseN==256 && kCubeConfig.baseK==128,
     "BF16 operand contract retains the audited K128 tile order");
 static_assert(kCubeConfig.shareL1Size+128*1024<=512*1024,
     "BF16 SDK A1 and external B1 exceed A2 L1");
@@ -70,11 +73,12 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
   static constexpr int32_t kElements=kHalfKv*D;
   static constexpr int32_t kWords=kElements/8;
   static constexpr int32_t kPlaneStride=kWords+16;
-  // SDK TPipe allocations, each rounded to32B; D256 total158656B/AIV.
+  // One per-AIV map, scoped to this launch. D256 total 166848 B/AIV.
+  static constexpr int32_t kPageMapEntries=2048;
   static constexpr int32_t kUbBytes=128+2*kHalfKv*kPackedStride+32+
       kHalfKv*(D+16)*2+32+D/8*2+32+32+2*kHalfKv*4+2*kHalfKv*2+
       kElements*4+kHalfRows*kKvRows*4+kLaneRows*D*4+
-      D*4+D*2+(2*kLaneRows+2*kHalfRows)*4+kHalfKv*8*4+128;
+      D*4+D*2+(2*kLaneRows+2*kHalfRows)*4+kHalfKv*8*4+128+kPageMapEntries*4;
   static_assert(kUbBytes<=184*1024,"BF16 decode AIV UB exceeds reserved A2 budget");
   static_assert(kHalfKv*(D+16)*2>=kElements*2,"dead natural UB must fit BF16 cast");
  public:
@@ -131,6 +135,7 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       pipe.InitBuffer(qFloatBuf,D*4);pipe.InitBuffer(qBf16Buf,D*2);
       pipe.InitBuffer(statsBuf,(2*kLaneRows+2*kHalfRows)*4);pipe.InitBuffer(scratchBuf,kHalfKv*8*4);
       pipe.InitBuffer(addressBuf,128);
+      pipe.InitBuffer(pageMapBuf,kPageMapEntries*4);
       InitIndices();
     }
   }
@@ -283,13 +288,35 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     const int64_t tailBegin=Max64(Min64(g.sink,context),context+1-g.recent);
     return candidate<sinkCount?candidate:tailBegin+candidate-sinkCount;
   }
+  __aicore__ void LoadPageMap() {
+    // TaskValid has checked request and context. Current K/V never use bt.
+    if(kind==2 || kvbegin==kvend)return;
+    const int32_t need=static_cast<int32_t>(
+        Min64(kPageMapEntries,Min64(g.columns,context/128+2)));
+    if(need<=0 || (pageMapRequest==request && pageMapCount>=need))return;
+    if(pageMapCount>0)Fence<HardEvent::S_MTE2>();
+    auto map=pageMapBuf.Get<int32_t>();
+    DataCopyExtParams copy{1,static_cast<uint32_t>(need*4),0,0,0};
+    DataCopyPadExtParams<int32_t> pad{false,0,0,0};
+    DataCopyPad(map,bt[request*g.columns],copy,pad);
+    Fence<HardEvent::MTE2_S>();
+    pageMapRequest=request;
+    pageMapCount=need;
+  }
   __aicore__ bool Physical(int64_t position,int64_t& block,int64_t& inpage) {
     if(position<0 || position/128>=g.columns) {error=1;return false;}
-    auto local=addressBuf.Get<int32_t>();
-    DataCopyExtParams copy{1,4,0,0,0};DataCopyPadExtParams<int32_t> pad{false,0,0,0};
-    DataCopyPad(local,bt[request*g.columns+position/128],copy,pad);
-    Fence<HardEvent::MTE2_S>();
-    const int64_t virtualBlock=local.GetValue(0);
+    const int64_t column=position/128;
+    int64_t virtualBlock;
+    if(pageMapRequest==request && column<pageMapCount) {
+      virtualBlock=pageMapBuf.Get<int32_t>().GetValue(static_cast<int32_t>(column));
+    } else {
+      // A wider table retains the original one-entry DMA outside the map.
+      auto local=addressBuf.Get<int32_t>();
+      DataCopyExtParams copy{1,4,0,0,0};DataCopyPadExtParams<int32_t> pad{false,0,0,0};
+      DataCopyPad(local,bt[request*g.columns+column],copy,pad);
+      Fence<HardEvent::MTE2_S>();
+      virtualBlock=local.GetValue(0);
+    }
     const int64_t ratio=g.blockTokens/128;
     if(virtualBlock<0 || virtualBlock>=g.blocks*ratio) {error=1;return false;}
     block=virtualBlock/ratio;inpage=(virtualBlock%ratio)*128+position%128;
@@ -471,9 +498,9 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       // Keep the outer flag protocol, but publish no unused GM P rows.
       return;
     }
-    DataCopy(scores,work[scoreOffset+rowBase*kKvRows],kHalfRows*kKvRows);
-    Fence<HardEvent::MTE2_V>();Muls(scores,scores,g.scale,kHalfRows*kKvRows);
-    Fence<HardEvent::V_S>();
+    DataCopy(scores,work[scoreOffset+rowBase*kKvRows],activeRows*kKvRows);
+    Fence<HardEvent::MTE2_V>();Muls(scores,scores,g.scale,activeRows*kKvRows);
+    PipeBarrier<PIPE_V>();
     const int32_t softmaxRows=(activeRows+7)/8*8;
     if(activeRows<softmaxRows) {
       // -inf plus the finite empty-max sentinel gives P=0, sum=0 even when
@@ -506,13 +533,12 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       // Next K publication completed before Softmax. Packed next V and
       // pending errors live elsewhere; natural UB is dead until alpha Brcb.
       auto finiteSums=naturalBuf.Get<float>(kHalfRows*8);
-      for(int32_t r=0;r<activeRows;++r) {
-        PipeBarrier<PIPE_V>();
-        ReduceSum(finiteSums[r*8],scores[r*kKvRows],tmp[16],kKvRows);
-      }
-      Fence<HardEvent::V_S>();
-      for(int32_t r=0;r<activeRows;++r)
-        if(!Finite(finiteSums.GetValue(r*8)))error=2;
+      // The packed next V is still in packedNextBuf. Reuse the same
+      // temporary as Softmax below only until its first use by the SDK.
+      static_assert(kElements>=kHalfRows*kKvRows,"insufficient finite scratch");
+      auto finiteWork=dequantBuf.Get<float>(kHalfRows*kKvRows);
+      if(!oscar_official_finite::FiniteRows256(
+          finiteSums,scores,finiteWork,activeRows))error=2;
       Fence<HardEvent::S_V>();
     } else {
     for(int32_t r=0;r<activeRows;++r) {
@@ -565,12 +591,16 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     const SoftMaxShapeInfo shape{static_cast<uint32_t>(softmaxRows),
         static_cast<uint32_t>(kKvRows),static_cast<uint32_t>(softmaxRows),
         static_cast<uint32_t>(kKvRows)};
-    const auto tiling=SoftMaxFlashV2TilingFunc(shape,sizeof(float),sizeof(float),
-        softWork.GetSize()*sizeof(float),true,false);
+    // Only the padded row count varies within this operator instance.
+    if(softTilingRows!=softmaxRows) {
+      softTiling=SoftMaxFlashV2TilingFunc(shape,sizeof(float),sizeof(float),
+          softWork.GetSize()*sizeof(float),true,false);
+      softTilingRows=softmaxRows;
+    }
     SoftmaxFlashV2<float,true,true,false,false,kCvSoftmaxConfig>(
         scores,outSum,outMax,scores,tmp,inSum,inMax,
-        softWork.ReinterpretCast<uint8_t>(),tiling,shape);
-    Fence<HardEvent::V_S>();
+        softWork.ReinterpretCast<uint8_t>(),softTiling,shape);
+    PipeBarrier<PIPE_V>();
     // Reuse the now-dead natural unpack UB for the same row-strided Brcb
     // pattern as the validated scale/zero path. This multiplies all active
     // accumulator rows by their FP32 online alpha without scalar readback.
@@ -604,6 +634,7 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     Duplicate(stats[kLaneRows],0.0F,kLaneRows);
     Fence<HardEvent::V_S>();
     LoadQueries();
+    LoadPageMap();
     for(int64_t start=kvbegin;start<kvend;start+=kKvRows) {
       // Two 128-token subtiles fill one bounded 256-token K/V work unit.
       // Packed history is read once per subtile and reused for K and V;
@@ -743,6 +774,7 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     Duplicate(stats,kEmptyMax,kLaneRows);
     Duplicate(stats[kLaneRows],0.0F,kLaneRows);Fence<HardEvent::V_S>();
     LoadQueries();
+    LoadPageMap();
     for(int32_t sub=0;sub<kKvSubtiles;++sub) {
       LoadPacked(kvbegin+sub*(2*kHalfKv));
       Unpack(false);PipelinePublishKv(false,sub,0);
@@ -820,6 +852,8 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
   }
   TPipe pipe;CubeMatmul mm;TBuf<TPosition::B1> externalB;
   Geometry g;
+  SoftMaxTiling softTiling{};
+  int32_t softTilingRows=-1;
   GlobalTensor<bfloat16_t> q,ck,cv,wk,wv,rv,operands;
   GlobalTensor<float> out,outLse,work;
   GlobalTensor<bfloat16_t> qr;
@@ -827,7 +861,9 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
   GlobalTensor<int64_t> wt,taskGm;
   TBuf<TPosition::VECCALC> taskBuf,packedBuf,packedNextBuf,planeBuf,naturalBuf,wordBuf,maskBuf,
       wordIndexBuf,laneIndexBuf,metadataIndexBuf,metadataHalfBuf,dequantBuf,
-      scoreBuf,accBuf,qFloatBuf,qBf16Buf,statsBuf,scratchBuf,addressBuf;
+      scoreBuf,accBuf,qFloatBuf,qBf16Buf,statsBuf,scratchBuf,addressBuf,pageMapBuf;
+  int64_t pageMapRequest=-1;
+  int32_t pageMapCount=0;
   int64_t coreIndex,qbegin,qcount,kvhead,kvbegin,kvend,request,split,kind,context,requestBegin;
   int64_t qOffset,kOffset,vOffset,scoreOffset,pOffset,pvOffset,rotOffset;
   int32_t lane=0,error=0,taskError=0,liveKvRows=0;

@@ -87,31 +87,83 @@ def unpack_helper():
     source=source.replace("D/2+8+31","D/2+16+31")
     source=source.replace("row*rowStride+D/2+2","row*rowStride+D/2+4")
     source=replace(source,"TBuf<TPosition::VECCALC>& scratchBuf) {", "TBuf<TPosition::VECCALC>& scratchBuf,int32_t dequantMode) {")
-    return HEADER+source+UNPACK_TAIL
+    # The final vector Cast consumes natural before Gather overwrites it.
+    source=replace(source,"  Fence<HardEvent::V_S>();", "  PipeBarrier<PIPE_V>();")
+    unpack="template<int32_t D,int32_t HalfKv=16>\n__aicore__ inline void Unpack("
+    source=replace(source,unpack,METADATA_CHECK+unpack)
+    header=HEADER.replace("Prefill uses FP32 subtract/multiply then BF16; decode rounds metadata,",
+                          "Mode 0 keeps FP32 subtract/multiply. Mode 1 rounds metadata,")
+    return header+source+UNPACK_TAIL
+
+METADATA_CHECK='''// Archive #151/#164/#172, D.4: validate the same bounded live rows. Reuse
+// four idle 32-byte striped scratch blocks, preserving signed and BF16 guards.
+template<int32_t HalfKv>
+__aicore__ inline void ValidateMetadata(const LocalTensor<float>& metadata,
+    int32_t liveKvRows,int32_t& error,
+    TBuf<TPosition::VECCALC>& scaleBuf,TBuf<TPosition::VECCALC>& upperBuf,
+    TBuf<TPosition::VECCALC>& lowerBuf,TBuf<TPosition::VECCALC>& zeroBuf) {
+  bool scalarCheck=true;
+  if constexpr(HalfKv==32 || HalfKv==64) {
+    auto positive=scaleBuf.Get<uint8_t>();
+    auto upper=upperBuf.Get<uint8_t>();
+    auto lower=lowerBuf.Get<uint8_t>();
+    auto zeroUpper=zeroBuf.Get<uint8_t>();
+    Duplicate(positive.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),16);
+    Duplicate(upper.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),16);
+    Duplicate(lower.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),16);
+    if constexpr(HalfKv==64)
+      Duplicate(zeroUpper.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),16);
+    PipeBarrier<PIPE_V>();
+    // A2 compares 64 FP32 lanes. C4/C16 pack both fields into one vector.
+    // Route subnormal scales to the original predicate regardless of vector FTZ.
+    constexpr float maxFinite=3.402823466e38F;
+    Compares<float,uint8_t>(positive,metadata,1.1754943508222875e-38F,CMPMODE::GE,64);
+    Compares<float,uint8_t>(upper,metadata,maxFinite,CMPMODE::LE,64);
+    if constexpr(HalfKv==64) {
+      Compares<float,uint8_t>(lower,metadata[HalfKv],-maxFinite,CMPMODE::GE,64);
+      Compares<float,uint8_t>(zeroUpper,metadata[HalfKv],maxFinite,CMPMODE::LE,64);
+    } else {
+      Compares<float,uint8_t>(lower,metadata,-maxFinite,CMPMODE::GE,64);
+    }
+    Fence<HardEvent::V_S>();
+    const uint64_t high=upper.ReinterpretCast<uint64_t>().GetValue(0);
+    const uint64_t low=lower.ReinterpretCast<uint64_t>().GetValue(0);
+    uint64_t valid=positive.ReinterpretCast<uint64_t>().GetValue(0)&high;
+    if constexpr(HalfKv==64)
+      valid&=low&zeroUpper.ReinterpretCast<uint64_t>().GetValue(0);
+    else
+      valid&=(low&high)>>32;
+    const uint64_t live=liveKvRows>=64?~0ULL:((1ULL<<liveKvRows)-1ULL);
+    scalarCheck=(~valid&live)!=0;
+  } else {
+    Fence<HardEvent::V_S>();
+  }
+  if(scalarCheck) {
+    for(int32_t row=0;row<liveKvRows;++row) {
+      const float scale=metadata.GetValue(row),zero=metadata.GetValue(HalfKv+row);
+      if(!(scale>0.0F) || !Finite(scale) || !Finite(zero))error=3;
+    }
+  }
+  Fence<HardEvent::S_V>();
+}
+
+'''
 
 UNPACK_TAIL='''  // FP32 metadata follows both code arrays. Gather uses byte offsets.
   // Both136B and144B slots pad to160B in UB; physical GM slots differ.
   auto metadata=naturalBuf.Get<float>(); // natural INT2 codes are dead.
   Gather(metadata,packedBuf.Get<float>(),metadataIndexBuf.Get<uint32_t>(),
       value?8:0,2*HalfKv);
-  Fence<HardEvent::V_S>();
-  for(int32_t row=0;row<liveKvRows;++row) {
-    const float scale=metadata.GetValue(row),zero=metadata.GetValue(HalfKv+row);
-    if(!(scale>0.0F) || !Finite(scale) || !Finite(zero))error=3;
-  }
-  Fence<HardEvent::S_V>();
+  PipeBarrier<PIPE_V>();
+  ValidateMetadata<HalfKv>(metadata,liveKvRows,error,wordBuf,planeBuf,wordIndexBuf,laneIndexBuf);
   if(dequantMode==1) {
     // Official unified decode rounds metadata before elementwise arithmetic.
     auto roundedMetadata=metadataHalfBuf.Get<bfloat16_t>();
     oscar_bf16::CastRne(roundedMetadata,metadata,2*HalfKv);
     PipeBarrier<PIPE_V>();
     Cast(metadata,roundedMetadata,RoundMode::CAST_NONE,2*HalfKv);
-    Fence<HardEvent::V_S>();
-    for(int32_t row=0;row<liveKvRows;++row) {
-      const float scale=metadata.GetValue(row),zero=metadata.GetValue(HalfKv+row);
-      if(!(scale>0.0F) || !Finite(scale) || !Finite(zero))error=3;
-    }
-    Fence<HardEvent::S_V>();
+    PipeBarrier<PIPE_V>();
+    ValidateMetadata<HalfKv>(metadata,liveKvRows,error,wordBuf,planeBuf,wordIndexBuf,laneIndexBuf);
   } else if(dequantMode!=0)error=1;
   auto rowBlocks=scratchBuf.Get<float>();
   const BinaryRepeatParams rowParams{1,1,0,static_cast<uint8_t>(D/8),

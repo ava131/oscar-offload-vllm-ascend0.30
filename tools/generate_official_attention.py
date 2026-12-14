@@ -212,7 +212,8 @@ def prepare_tasks():
 
 
 def outputs():
-    result = {ROOT / "csrc/kernels/attention_cv_official_decode.cpp": decode(optimize=False)}
+    from tools.official_decode_release import transform
+    result = {ROOT / "csrc/kernels/attention_cv_official_decode.cpp": transform(decode(optimize=False))}
     result[ROOT / "csrc/kernels/attention_official_tasks.cpp"] = prepare_tasks()
     for size in (4, 16):
         result[ROOT / f"csrc/kernels/attention_cv_official_cluster{size}.cpp"] = cluster(size)

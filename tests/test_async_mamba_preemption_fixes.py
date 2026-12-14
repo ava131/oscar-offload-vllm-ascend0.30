@@ -231,8 +231,11 @@ def _make_runner_module(dev: _FakeDeviceRuntime):
     module = types.ModuleType("vllm_ascend.worker.model_runner_v1")
 
     class NPUModelRunner:
-        def __init__(self, *, use_async=True, hybrid=True, spec=True):
+        def __init__(self, *, use_async=True, hybrid=True, spec=True, offload=True):
             self.device = NS(type="npu")
+            self.vllm_config = NS(
+                kv_transfer_config=NS(kv_connector="OscarAscendStoreConnector") if offload else None
+            )
             self.use_async_scheduling = use_async
             self.model_config = NS(is_hybrid=hybrid)
             self.speculative_config = NS(method="mtp", num_speculative_tokens=3) if spec else None
@@ -792,6 +795,30 @@ class AsyncMambaPreemptionFixTests(unittest.TestCase):
                 NS(needs_kv_cache_zeroing=True)
             )
             self.assertEqual(runner3.zero_init_calls, 0)
+
+            # 4b) Non-offload mode: skips forced MTP zeroer and async stream fences.
+            clear_runtime()
+            install_runtime(_Provider(layers=layers, request_windows=False))
+            runner4 = runner_mod.NPUModelRunner(offload=False)
+            NPUWorker(runner4, call_native_zero=False).initialize_from_config(
+                NS(needs_kv_cache_zeroing=True)
+            )
+            self.assertEqual(runner4.zero_init_calls, 0)
+            self.assertFalse(hasattr(runner4, "_oscar_zero_components"))
+            with patch.dict(sys.modules, {"torch": dev.make_torch_module()}):
+                so = NS(
+                    new_block_ids_to_zero=[],
+                    kv_cache_block_copies=None,
+                    finished_req_ids=set(),
+                    num_scheduled_tokens={},
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=NS(req_ids=[], num_computed_tokens=[]),
+                )
+                runner4.sample_tokens(so)
+                self.assertFalse(hasattr(runner4, "_oscar_postprocess_done_event"))
+                runner4._update_states(so)
+                self.assertFalse(any("@global" in label for _, label, _ in dev.copy_stream._ops))
+                self.assertFalse(any("@global" in label for _, label, _ in dev.default_stream._ops))
 
             # 5) Clean unregister restores every patched descriptor.
             plugin.unregister()

@@ -38,6 +38,7 @@ V_FILENAME = "v_rotation_sst_r_h_pbr.pt"
 DEFAULT_OSCAR_CONFIG: dict[str, Any] = {
     "variant": "candidate",
     "attention_opts": None,
+    "current_fia_mode": None,
     "rotation_dir": None,
     "rotation_artifact": None,
     "rotation_k_path": None,
@@ -215,6 +216,10 @@ def parse_oscar_config(raw: str | Mapping[str, Any] | None) -> dict[str, Any]:
     if config["attention_opts"] is not None:
         if not isinstance(config["attention_opts"], str) or not config["attention_opts"].strip():
             raise ValueError("--oscar-config attention_opts must be a string like '2,3,4' or 'none'")
+    if config["current_fia_mode"] not in (None, "v1", "b", "c"):
+        raise ValueError(
+            f"--oscar-config current_fia_mode must be null, 'v1', 'b', or 'c', got {config['current_fia_mode']!r}"
+        )
 
     config["rotation_calibration_tokens"] = _parse_positive_int(
         config["rotation_calibration_tokens"], "rotation_calibration_tokens"
@@ -587,6 +592,7 @@ def synthesize_oscar_config(
         resolved,
         oscar_cfg["variant"],
         attention_opts=oscar_cfg["attention_opts"],
+        current_fia=oscar_cfg["current_fia_mode"],
     )
 
     # Preserve an explicit rotation_variant override from --oscar-config.
@@ -849,6 +855,7 @@ def bootstrap_from_cli_args(
 
     print(
         f"[oscar] ENABLED variant={oscar_cfg['variant']} "
+        f"current_fia={config.get('current_fia_mode', 'v1')} "
         f"offload={'on' if kv_offload else 'off'} "
         f"dp={config['data_parallel_size']} tp={config['tensor_parallel_size']} "
         f"devices={selected} rotation={rotation_path}",

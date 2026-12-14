@@ -129,6 +129,17 @@ def _patch_platform(module: ModuleType) -> None:
     _clear_loaded_selector_cache()
 
 
+def _offload_active(runner, provider=None, worker=None) -> bool:
+    """True only when OSCAR KV offload is actually configured on this runner/worker."""
+    if provider is not None and getattr(provider, "_offload_runner", None) is runner:
+        return True
+    for obj in (runner, worker):
+        vllm_config = getattr(obj, "vllm_config", None)
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            return True
+    return False
+
+
 def _patch_runner(module: ModuleType) -> None:
     cls = module.NPUModelRunner
     release_runner = "kernel_block_sizes" in inspect.signature(cls._reshape_kv_cache_tensors).parameters
@@ -155,11 +166,12 @@ def _patch_runner(module: ModuleType) -> None:
         def wrapped(runner, output_token_ids, scheduler_output):
             result = original(runner, output_token_ids, scheduler_output)
             provider = require_runtime()
-            if getattr(provider, "_offload_runner", None) is runner:
-                from .offload.hooks import worker_step_completed
-                worker_step_completed(runner, output_token_ids, scheduler_output)
-            from .integration.async_state_fence import record_postprocess_done_event
-            record_postprocess_done_event(runner)
+            if _offload_active(runner, provider):
+                if getattr(provider, "_offload_runner", None) is runner:
+                    from .offload.hooks import worker_step_completed
+                    worker_step_completed(runner, output_token_ids, scheduler_output)
+                from .integration.async_state_fence import record_postprocess_done_event
+                record_postprocess_done_event(runner)
             return result
         return wrapped
 
@@ -280,12 +292,14 @@ def _patch_runner(module: ModuleType) -> None:
     def updated(original):
         def wrapped(runner, scheduler_output):
             provider = require_runtime()
-            from .integration.async_state_fence import (
-                note_unscheduled_before_update_states,
-                wait_postprocess_done_on_current_stream,
-            )
-            wait_postprocess_done_on_current_stream(runner)
-            note_unscheduled_before_update_states(runner, scheduler_output)
+            offload = _offload_active(runner, provider)
+            if offload:
+                from .integration.async_state_fence import (
+                    note_unscheduled_before_update_states,
+                    wait_postprocess_done_on_current_stream,
+                )
+                wait_postprocess_done_on_current_stream(runner)
+                note_unscheduled_before_update_states(runner, scheduler_output)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
@@ -304,6 +318,8 @@ def _patch_runner(module: ModuleType) -> None:
 
     def synced_accepted(original):
         def wrapped(runner, num_reqs, has_prev_mapping):
+            if not _offload_active(runner, require_runtime()):
+                return original(runner, num_reqs, has_prev_mapping)
             from .integration.async_state_fence import sync_unscheduled_accepted_tokens
             return sync_unscheduled_accepted_tokens(runner, original, num_reqs, has_prev_mapping)
         return wrapped
@@ -311,8 +327,9 @@ def _patch_runner(module: ModuleType) -> None:
     def sampled(original):
         def fenced(runner, *args, **kwargs):
             result = original(runner, *args, **kwargs)
-            from .integration.async_state_fence import fence_async_output_on_postprocess
-            fence_async_output_on_postprocess(runner, result)
+            if _offload_active(runner, require_runtime()):
+                from .integration.async_state_fence import fence_async_output_on_postprocess
+                fence_async_output_on_postprocess(runner, result)
             return result
         if _observer_requested():
             return _wrap_observer_sample(fenced)
@@ -1001,13 +1018,18 @@ _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 def _patch_internal_profile_rpc(module):
     """Flush on serialized native worker RPC, including when inference is idle."""
     worker_cls = getattr(module, "NPUWorker", None)
+    if (worker_cls is not None
+            and hasattr(worker_cls, "init_device")
+            and hasattr(worker_cls, "shutdown")):
+        from .integration.current_fia_stats import install_worker_hooks
+        install_worker_hooks(module, _patch)
     if (not _passive_only and not _stats_only
             and worker_cls is not None and hasattr(worker_cls, "initialize_from_config")):
         # Native MRV1 worker.py only initializes the KV zeroer for Eagle3/Mamba,
-        # skipping method=mtp even though the scheduler still emits
-        # new_block_ids_to_zero for every recycled FULL page. Initialize the
-        # OSCAR physical-page zeroer (only when our _init_kv_zero_meta hook is
-        # installed) so recycled pages always clear packed/window/tag state.
+        # skipping method=mtp. Enable OSCAR's physical-page zeroer ONLY when KV
+        # offload is active (where recycled pages can be asynchronously restored
+        # across preemptions); pure local OSCAR matches vllm-v0.30-release with
+        # zero per-page Python zeroing overhead.
         def init_from_config(original):
             def wrapped(worker, kv_cache_config, *args, **kwargs):
                 result = original(worker, kv_cache_config, *args, **kwargs)
@@ -1018,7 +1040,8 @@ def _patch_internal_profile_rpc(module):
                         and _zero_meta_hook_present(runner)
                         and not hasattr(runner, "_oscar_zero_components")):
                     provider = require_runtime()
-                    if (getattr(provider, "layers", None)
+                    if (_offload_active(runner, provider, worker)
+                            and getattr(provider, "layers", None)
                             and not getattr(provider, "request_windows_enabled", False)):
                         runner._init_kv_zero_meta()
                 return result
