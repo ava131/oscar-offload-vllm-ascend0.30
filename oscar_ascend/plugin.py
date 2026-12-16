@@ -412,6 +412,13 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                 with _atomic_hook_install():
                     _patch_offload_scheduler(module)
                 connector.bind_scheduler(scheduler)
+                coordinator = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
+                if coordinator is not None and hasattr(coordinator, "skips_eagle_block_drop"):
+                    # Co-located OSCAR store caches only verified prompt checkpoints
+                    # strictly before prompt end (never remote draft/verifier windows).
+                    # Match standalone OSCAR lookup/terminal boundaries so prompts
+                    # <= 2*block_size (<= 4608 on TP4) are not zeroed out.
+                    coordinator.skips_eagle_block_drop = True
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -437,12 +444,12 @@ def _patch_prefix_checkpoint_split(module):
     def aligned(original):
         def wrapped(scheduler, request, num_new_tokens,
                     num_new_local_computed_tokens=0, num_external_computed_tokens=0):
+            local_store = getattr(getattr(scheduler, "connector", None), "_oscar_offload", False)
             if scheduler._oscar_prefix_checkpoint_policy is not None:
                 from .integration.prefix_checkpoint import split_prefix_checkpoint
                 transfer = getattr(getattr(scheduler, "vllm_config", None), "kv_transfer_config", None)
                 # A co-located store also performs cold/chunked prefills. Make
                 # its terminal joint checkpoint reachable even for kv_both.
-                local_store = getattr(getattr(scheduler, "connector", None), "_oscar_offload", False)
                 if transfer is None or not transfer.is_kv_consumer or local_store:
                     planned = split_prefix_checkpoint(scheduler, request, num_new_tokens,
                                                       num_new_local_computed_tokens,
@@ -451,6 +458,24 @@ def _patch_prefix_checkpoint_split(module):
                         num_new_tokens = planned
             # The release splitter must still enforce its own shared-prefix,
             # partial-tail and state boundaries inside our proposed chunk.
+            # For a co-located OSCAR store whose coordinator suppresses the
+            # EAGLE last-block drop, suppress the matching split backoff too.
+            if local_store:
+                coordinator = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
+                if getattr(coordinator, "skips_eagle_block_drop", False):
+                    drop_attrs = tuple(
+                        name for name in ("use_eagle", "use_eagle_block_drop")
+                        if hasattr(scheduler, name)
+                    )
+                    saved = {name: getattr(scheduler, name) for name in drop_attrs}
+                    for name in drop_attrs:
+                        setattr(scheduler, name, False)
+                    try:
+                        return original(scheduler, request, num_new_tokens,
+                                        num_new_local_computed_tokens, num_external_computed_tokens)
+                    finally:
+                        for name, value in saved.items():
+                            setattr(scheduler, name, value)
             return original(scheduler, request, num_new_tokens,
                             num_new_local_computed_tokens, num_external_computed_tokens)
         return wrapped
