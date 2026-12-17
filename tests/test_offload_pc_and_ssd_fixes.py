@@ -201,8 +201,7 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                 index_key = connector._prefix_index_key(plan.base_key, meta.prefix_view)
                 data_plan = replace(
                     plan,
-                    base_key=f"prefix/data/gen{plan.generation}/step{meta.step_id}",
-                    page_hashes=(),
+                    base_key=f"prefix/data/{plan.base_key}",
                 )
                 keys = expected_keys(connector.namespace, world_size, data_plan, connector.geometry)
                 store.put_payloads(keys)
@@ -224,7 +223,7 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
             key = connector._prefix_index_key("prefix/state/" + "a" * 64)
             self.assertNotIn("/", key)
             self.assertLess(len(key.encode("utf-8")), 256)
-            self.assertTrue(key.startswith("oscar-kv-index-v3:"))
+            self.assertTrue(key.startswith("oscar-kv-index-v4:"))
             # Deterministic across replicas sharing namespace/view/base_key
             self.assertEqual(key, connector._prefix_index_key("prefix/state/" + "a" * 64))
             # Distinct across views
@@ -232,8 +231,9 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
             # Actually opens a real temp file under dir_store layout without ENOENT
             store.put_manifest(key, {"ok": True})
 
-    def test_intermediate_chunk_publish_enables_partial_prefix_hit_50pct_32k(self):
-        """32K Req A publishes Chunk 1 (16,128) and Chunk 2 (32,256); Req B sharing 16K hits 16,128."""
+    def test_terminal_and_junction_publish_enables_shared_boundary_and_full_hit(self):
+        """Req A publishes explicit shared_prefix_boundary (16,128) and terminal (32,256);
+        Req B sharing 16K hits 16,128, and Req C sharing full 32K hits 32,256."""
         with tempfile.TemporaryDirectory() as tmpdir:
             store = _DirStoreBackedMemory(Path(tmpdir))
             _, connector, scheduler, requests, blocks, publish = self._build_scheduler_connector(store)
@@ -241,17 +241,19 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
             hashes_a = shared_hashes + _make_block_hashes(b"tail-a", 25)
             hashes_b = shared_hashes + _make_block_hashes(b"tail-b", 25)
 
-            req_a = _make_request("req-a", 32768, hashes_a, num_computed_tokens=0)
+            req_a = _make_request(
+                "req-a", 32768, hashes_a, num_computed_tokens=0, shared_prefix_boundary=16128
+            )
             requests["req-a"] = req_a
             blocks["req-a"] = (tuple(range(15)), tuple(range(45)))
 
-            # Chunk 1: [0, 16128) — intermediate joint boundary (7 * 2304)
+            # Chunk 1: [0, 16128) — explicit shared_prefix_boundary publishes
             out1 = NS(num_scheduled_tokens={"req-a": 16128}, scheduled_spec_decode_tokens={})
             meta1 = connector.build_connector_meta(out1)
             self.assertEqual([p.committed_tokens for p in meta1.prefixes], [16128])
             publish(meta1)
 
-            # Chunk 2: [16128, 32256) — terminal joint boundary (14 * 2304)
+            # Chunk 2: [16128, 32256) — terminal joint boundary publishes
             req_a.num_computed_tokens = 16128
             out2 = NS(num_scheduled_tokens={"req-a": 16128}, scheduled_spec_decode_tokens={})
             meta2 = connector.build_connector_meta(out2)
@@ -276,22 +278,21 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
             self.assertEqual(stats["external_hits"], 2)
             self.assertEqual(stats["external_hit_tokens"], 16128 + 32256)
 
-    def test_squeezed_small_chunks_respect_intermediate_stride_and_always_publish_junction_and_terminal(self):
+    def test_squeezed_small_chunks_publish_only_junction_and_terminal_no_intermediate_spam(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = _DirStoreBackedMemory(Path(tmpdir))
             _, connector, _, requests, blocks, publish = self._build_scheduler_connector(
                 store, max_num_scheduled_tokens=16384
             )
-            hashes = _make_block_hashes(b"squeezed", 50)
-            # Alignment=2304, max_num_scheduled_tokens=16384 -> stride = (8192//2304)*2304 = 6912.
-            # Set Marconi shared_prefix_boundary=2304 to verify junction always publishes.
-            req = _make_request("req-s", 16000, hashes, num_computed_tokens=0, shared_prefix_boundary=2304)
+            hashes = _make_block_hashes(b"squeezed-64k", 90)
+            # 64K prompt with explicit shared_prefix_boundary=2304, stepped in small 2304-token
+            # squeezed chunks: ONLY junction (2304) and terminal (59904) should publish!
+            req = _make_request("req-s", 61786, hashes, num_computed_tokens=0, shared_prefix_boundary=2304)
             requests["req-s"] = req
-            blocks["req-s"] = (tuple(range(10)), tuple(range(25)))
+            blocks["req-s"] = (tuple(range(30)), tuple(range(90)))
 
             published_positions = []
-            # Advance in 2304-token steps up to terminal (13824)
-            for start in range(0, 13824, 2304):
+            for start in range(0, 59904, 2304):
                 req.num_computed_tokens = start
                 out = NS(num_scheduled_tokens={"req-s": 2304}, scheduled_spec_decode_tokens={})
                 meta = connector.build_connector_meta(out)
@@ -299,8 +300,22 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
                     published_positions.extend(p.committed_tokens for p in meta.prefixes)
                     publish(meta)
 
-            # 2304 (junction), 9216 (2304 + 6912), 13824 (terminal) — bounded, no O(N^2) blowup
-            self.assertEqual(published_positions, [2304, 9216, 13824])
+            self.assertEqual(published_positions, [2304, 59904])
+
+            # Without explicit shared_prefix_boundary, 64K publishes ONLY terminal (1 checkpoint).
+            req2 = _make_request("req-plain-64k", 61786, _make_block_hashes(b"plain-64k", 90))
+            requests["req-plain-64k"] = req2
+            blocks["req-plain-64k"] = (tuple(range(30)), tuple(range(90)))
+            plain_published = []
+            for start in range(0, 59904, 6912):
+                step = min(6912, 59904 - start)
+                req2.num_computed_tokens = start
+                out = NS(num_scheduled_tokens={"req-plain-64k": step}, scheduled_spec_decode_tokens={})
+                meta = connector.build_connector_meta(out)
+                if meta.prefixes:
+                    plain_published.extend(p.committed_tokens for p in meta.prefixes)
+                    publish(meta)
+            self.assertEqual(plain_published, [59904])
 
     def test_lookup_diagnostics_distinguish_local_covered_index_miss_payload_missing_and_terminal_zero(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -422,6 +437,327 @@ class TestOffloadPCAndSSDFixes(unittest.TestCase):
             "junction", 32768, [], num_computed_tokens=2304, shared_prefix_boundary=9216
         )
         self.assertEqual(split_prefix_checkpoint(scheduler, req_junction, 16384), 9216 - 2304)
+
+    def test_qwen27b_packed_v2_key_count_and_storage_budget(self):
+        """Verify exact Qwen3.8-27B TP4 packed v2 key count & byte budget for 64K (26 pages)."""
+        from oscar_ascend.offload.plans import PayloadPlan, expected_keys
+
+        # 17 FULL (16 main + 1 MTP) + 48 GDN layers
+        geometry = []
+        for idx in range(64):
+            if idx % 4 == 3:
+                geometry.append({
+                    "layer_name": f"model.layers.{idx}.self_attn",
+                    "cache_family": "oscar_full",
+                    "storage_block_size": 2304,
+                    "components": [{}] * 4,
+                    "format": {"sink_tokens": 64, "recent_tokens": 256, "speculative_tokens": 3},
+                })
+            else:
+                geometry.append({
+                    "layer_name": f"model.layers.{idx}.linear_attn",
+                    "cache_family": "gdn",
+                    "storage_block_size": 768,
+                    "components": [{}, {}],
+                    "format": {"mamba_cache_mode": "align"},
+                })
+        geometry.append({
+            "layer_name": "mtp.layers.0.self_attn",
+            "cache_family": "oscar_full",
+            "storage_block_size": 2304,
+            "components": [{}] * 4,
+            "format": {"sink_tokens": 64, "recent_tokens": 256, "speculative_tokens": 3},
+        })
+
+        hashes = tuple(f"h{i:04d}" for i in range(26))
+        plan = PayloadPlan(
+            "req-64k", 1, 0, 0, 26 * 2304, (), "prefix/data/prefix/state/root",
+            page_hashes=(("block:2304", hashes),),
+        )
+        keys = expected_keys("ns-qwen27b", 4, plan, geometry)
+        # Per rank: 26 full_packed + 1 full_sink + 1 full_recent + 3 GDN chunks = 31 keys
+        self.assertEqual(len(keys), 4 * 31)
+        self.assertEqual(len(set(keys)), 4 * 31)
+        self.assertTrue(all(k.startswith("oscar-kv-v2:") and "/" not in k for k in keys))
+
+    def test_packed_v2_real_byte_roundtrip_endpoint_windows_dedup_and_duplicate_tolerance(self):
+        """End-to-end ctypes DMA verification of packed v2 save/load, endpoint-only windows,
+        local_tokens partial restore, FULL page dedup, -3006 duplicate tolerance, and logs."""
+        import ctypes
+        import io
+        from contextlib import redirect_stdout
+        from oscar_ascend.offload.layout import CacheComponent, LayerCacheExport
+        from oscar_ascend.offload.plans import PayloadPlan, expected_keys
+        from oscar_ascend.offload.transport import ByteSegment, StrictMemcacheTransport, TransferError
+
+        class _CtypesMemStore:
+            def __init__(self, *, reject_duplicates=False):
+                self.objects = {}
+                self.reject_duplicates = reject_duplicates
+                self.put_key_batches = []
+                self.get_key_batches = []
+
+            def register_buffer(self, addr, length):
+                return 0
+
+            def unregister_buffer(self, addr, length):
+                return 0
+
+            def close(self):
+                pass
+
+            def batch_is_exist(self, keys):
+                return [int(k in self.objects) for k in keys]
+
+            def batch_get_key_info(self, keys):
+                return [
+                    None if k not in self.objects else NS(size=lambda k=k: len(self.objects[k]))
+                    for k in keys
+                ]
+
+            def batch_put_from_layers(self, keys, addresses, lengths, direction):
+                assert direction == 0
+                self.put_key_batches.append(tuple(keys))
+                statuses = []
+                for k, addrs, sizes in zip(keys, addresses, lengths):
+                    if self.reject_duplicates and k in self.objects:
+                        statuses.append(-3006)
+                        continue
+                    self.objects[k] = b"".join(ctypes.string_at(a, s) for a, s in zip(addrs, sizes))
+                    statuses.append(0)
+                return statuses
+
+            def batch_get_into_layers(self, keys, addresses, lengths, direction):
+                assert direction == 1
+                self.get_key_batches.append(tuple(keys))
+                for k, addrs, sizes in zip(keys, addresses, lengths):
+                    data = self.objects[k]
+                    pos = 0
+                    for a, s in zip(addrs, sizes):
+                        ctypes.memmove(a, data[pos:pos + s], s)
+                        pos += s
+                return [0] * len(keys)
+
+            def remove_batch(self, keys):
+                return [0 if self.objects.pop(k, None) is not None else -3007 for k in keys]
+
+        def make_buf(num_bytes, fill_fn=None):
+            buf = (ctypes.c_ubyte * num_bytes)()
+            if fill_fn is not None:
+                for i in range(num_bytes):
+                    buf[i] = fill_fn(i)
+            return buf
+
+        def make_component(name, buf, shape, dtype, itemsize):
+            total_pages = shape[0]
+            page_bytes = len(buf) // total_pages
+            return CacheComponent(
+                name=name,
+                tensor=buf,
+                shape=shape,
+                dtype=dtype,
+                storage_ptr=ctypes.addressof(buf),
+                storage_nbytes=len(buf),
+                storage_offset=0,
+                page_stride_bytes=page_bytes,
+                page_bytes=page_bytes,
+            )
+
+        # Build 2 FULL layers (num_pages=6, block_size=4, sink=2, rows=5) + 2 GDN layers
+        # packed: (6, 4, 1, 8) uint8 -> 32 B/page
+        # wk/wv:  (6, 5, 1, 4) bf16 (2B) -> 40 B/page (8 B/row: sink=16 B, recent=24 B)
+        # tags:   (6, 5) int64 (8B) -> 40 B/page (8 B/row: sink=16 B, recent=24 B)
+        # conv:   (6, 4, 2) bf16 (2B) -> 16 B/page (canonical=8 B + 8 B zero tail)
+        # ssm:    (6, 2, 4) bf16 (2B) -> 16 B/page
+        num_pages = 6
+        exports = {}
+        bufs = {}
+        reg_regions = []
+        for lidx in range(2):
+            lname = f"full_{lidx}"
+            p_buf = make_buf(num_pages * 32, lambda i, li=lidx: (i + 1 + li * 37) % 251)
+            wk_buf = make_buf(num_pages * 40, lambda i, li=lidx: (i + 11 + li * 41) % 251)
+            wv_buf = make_buf(num_pages * 40, lambda i, li=lidx: (i + 23 + li * 43) % 251)
+            tg_buf = make_buf(num_pages * 40, lambda i, li=lidx: (i + 31 + li * 47) % 251)
+            comps = (
+                make_component("packed", p_buf, (num_pages, 4, 1, 8), "uint8", 1),
+                make_component("window_k", wk_buf, (num_pages, 5, 1, 4), "bfloat16", 2),
+                make_component("window_v", wv_buf, (num_pages, 5, 1, 4), "bfloat16", 2),
+                make_component("tags", tg_buf, (num_pages, 5), "int64", 8),
+            )
+            exports[lname] = LayerCacheExport(
+                lname, "oscar_full", 4, comps, p_buf,
+                {"sink_tokens": 2, "recent_tokens": 2, "speculative_tokens": 1},
+            )
+            bufs[lname] = (p_buf, wk_buf, wv_buf, tg_buf)
+            for b in (p_buf, wk_buf, wv_buf, tg_buf):
+                reg_regions.append(ByteSegment(ctypes.addressof(b), len(b)))
+
+        for lidx in range(2):
+            lname = f"gdn_{lidx}"
+            c_buf = make_buf(num_pages * 16, lambda i, li=lidx: (i + 53 + li * 59) % 251)
+            s_buf = make_buf(num_pages * 16, lambda i, li=lidx: (i + 67 + li * 71) % 251)
+            comps = (
+                make_component("conv", c_buf, (num_pages, 4, 2), "bfloat16", 2),
+                make_component("ssm", s_buf, (num_pages, 2, 4), "bfloat16", 2),
+            )
+            exports[lname] = LayerCacheExport(
+                lname, "gdn", 2, comps, (c_buf, s_buf), {"mamba_cache_mode": "align"}
+            )
+            bufs[lname] = (c_buf, s_buf)
+            for b in (c_buf, s_buf):
+                reg_regions.append(ByteSegment(ctypes.addressof(b), len(b)))
+
+        zero_tail = make_buf(64)
+        reg_regions.append(ByteSegment(ctypes.addressof(zero_tail), len(zero_tail)))
+
+        store = _CtypesMemStore(reject_duplicates=True)
+        conn_mod = _load_connector_module()
+        worker = object.__new__(conn_mod.OscarAscendStoreConnector)
+        worker.world_size = 1
+        worker.rank = 0
+        worker.dp_index = 0
+        worker.namespace = "ns-roundtrip"
+        worker.exports = exports
+        worker.geometry = tuple(exports[n].geometry() for n in sorted(exports))
+        worker._group_for_layer = {"full_0": 0, "full_1": 0, "gdn_0": 1, "gdn_1": 1}
+        worker._zero_tail = NS(data_ptr=lambda: ctypes.addressof(zero_tail))
+        worker._synchronize = lambda: None
+        worker.load_async = True
+        worker.transport = StrictMemcacheTransport(
+            store, scheduler=False, registration_alignment=1,
+            _watchdog=NS(run=lambda op, fn: fn(), close=lambda: None),
+        )
+        worker.transport.register_buffers(reg_regions)
+
+        def make_canonical(page_id):
+            entries = []
+            for lname in ("gdn_0", "gdn_1"):
+                c_buf, s_buf = bufs[lname]
+                c_addr = ctypes.addressof(c_buf) + page_id * 16
+                s_addr = ctypes.addressof(s_buf) + page_id * 16
+                # Canonical conv = first 8 bytes (half of 16B); ssm = full 16 bytes
+                entries.append(NS(
+                    layer_name=lname, state_index=0,
+                    values=NS(numel=lambda: 4, element_size=lambda: 2, data_ptr=lambda a=c_addr: a),
+                ))
+                entries.append(NS(
+                    layer_name=lname, state_index=1,
+                    values=NS(numel=lambda: 8, element_size=lambda: 2, data_ptr=lambda a=s_addr: a),
+                ))
+            return tuple(entries)
+
+        # Save 3-page shared prefix (pages 0, 1, 2 -> 12 tokens) from source blocks (0, 1, 2)
+        src_blocks = ((0, 1, 2), (0, 1, 2, 3, 4, 5))
+        plan_a = PayloadPlan(
+            "req-a", 1, 0, 0, 12, src_blocks, "prefix/data/prefix/state/aaa",
+            page_hashes=(("block:4", ("h0", "h1", "h2")),),
+        )
+        resolved_a = NS(committed_tokens=12, block_ids=src_blocks, mamba=make_canonical(5))
+
+        # Capture original source bytes for verification
+        orig_full = {
+            lname: [bytes(b) for b in bufs[lname]] for lname in ("full_0", "full_1")
+        }
+        orig_gdn = {
+            lname: (
+                bytes(bufs[lname][0][5 * 16 : 5 * 16 + 8]) + bytes(8),
+                bytes(bufs[lname][1][5 * 16 : 6 * 16]),
+            )
+            for lname in ("gdn_0", "gdn_1")
+        }
+
+        stats_a = worker._save_resolved(plan_a, resolved_a, skip_existing=True, allow_duplicate=True)
+        # 3 full_packed + 1 full_sink + 1 full_recent + 1 gdn chunk = 6 keys
+        self.assertEqual(stats_a["keys_total"], 6)
+        self.assertEqual(stats_a["keys_written"], 6)
+        self.assertEqual(stats_a["keys_skipped"], 0)
+        self.assertEqual(stats_a["packed_bytes"], 3 * 2 * 32)
+        # window_bytes = sink(2 rows * 3 comps * 8B * 2 layers = 96B) + recent(3 rows * 3 comps * 8B * 2 layers = 144B) = 240B
+        self.assertEqual(stats_a["window_bytes"], 96 + 144)
+        self.assertEqual(stats_a["gdn_bytes"], 2 * (16 + 16))
+        self.assertEqual(set(store.objects.keys()), set(expected_keys("ns-roundtrip", 1, plan_a, worker.geometry)))
+
+        # Re-saving Req B sharing pages 0..1 (h0, h1) and differing on page 2 (h2b)
+        # MUST skip page 0 packed, page 1 packed, and page 0 sink (= 3 keys skipped!)
+        plan_b = PayloadPlan(
+            "req-b", 1, 0, 0, 12, src_blocks, "prefix/data/prefix/state/bbb",
+            page_hashes=(("block:4", ("h0", "h1", "h2b")),),
+        )
+        stats_b = worker._save_resolved(plan_b, resolved_a, skip_existing=True, allow_duplicate=True)
+        self.assertEqual(stats_b["keys_total"], 6)
+        self.assertEqual(stats_b["keys_skipped"], 3)
+        self.assertEqual(stats_b["keys_written"], 3)
+
+        # Concurrent race test: calling put(allow_duplicate=True) on ALREADY existing keys
+        # returns -3006 from store and MUST NOT fail or poison transport!
+        existing_objs = worker._objects(plan_a, canonical=resolved_a.mamba)
+        worker.transport.put(existing_objs, allow_duplicate=True)
+        self.assertFalse(worker.transport.failed)
+
+        # Now zero destination pages (3, 4, 5) and restore plan_a into (3, 4, 5)
+        for lname in ("full_0", "full_1"):
+            for comp_buf in bufs[lname]:
+                stride = len(comp_buf) // num_pages
+                for p in (3, 4, 5):
+                    for off in range(p * stride, (p + 1) * stride):
+                        comp_buf[off] = 0
+        for lname in ("gdn_0", "gdn_1"):
+            for comp_buf in bufs[lname]:
+                for off in range(0, 16):
+                    comp_buf[off] = 0
+
+        dst_blocks = ((3, 4, 5), (4, 3, 2, 1, 0, 0))
+        load_plan = replace(plan_a, block_ids=dst_blocks, local_tokens=0)
+        buf_out = io.StringIO()
+        with redirect_stdout(buf_out):
+            worker._load_payload(load_plan)
+        load_log = buf_out.getvalue()
+        self.assertIn("[oscar-offload] PREFIX_LOAD", load_log)
+        self.assertIn("keys_loaded=6", load_log)
+        self.assertIn("window_bytes=240", load_log)
+
+        for lname in ("full_0", "full_1"):
+            p_buf, wk_buf, wv_buf, tg_buf = bufs[lname]
+            op, owk, owv, otg = orig_full[lname]
+            # All 3 pages' packed restored bit-exact
+            for src_p, dst_p in ((0, 3), (1, 4), (2, 5)):
+                self.assertEqual(bytes(p_buf[dst_p * 32:(dst_p + 1) * 32]), op[src_p * 32:(src_p + 1) * 32])
+            # Page 0 (dst 3): sink [0:16] restored bit-exact, recent [16:40] stayed zero
+            for dst_b, orig_b in ((wk_buf, owk), (wv_buf, owv), (tg_buf, otg)):
+                self.assertEqual(bytes(dst_b[3 * 40:3 * 40 + 16]), orig_b[0:16])
+                self.assertEqual(bytes(dst_b[3 * 40 + 16:4 * 40]), bytes(24))
+                # Interior Page 1 (dst 4): ENTIRE window stayed zero (not transferred)
+                self.assertEqual(bytes(dst_b[4 * 40:5 * 40]), bytes(40))
+                # Tail Page 2 (dst 5): dead sink [0:16] stayed zero, recent [16:40] restored bit-exact!
+                self.assertEqual(bytes(dst_b[5 * 40:5 * 40 + 16]), bytes(16))
+                self.assertEqual(bytes(dst_b[5 * 40 + 16:6 * 40]), orig_b[2 * 40 + 16:3 * 40])
+
+        for lname in ("gdn_0", "gdn_1"):
+            c_buf, s_buf = bufs[lname]
+            self.assertEqual(bytes(c_buf[0:16]), orig_gdn[lname][0])
+            self.assertEqual(bytes(s_buf[0:16]), orig_gdn[lname][1])
+
+        # Partial local+external restore: local_tokens=4 (Page 0 already local!)
+        # Must skip Page 0 packed AND Page 0 sink -> only loads Page 1..2 packed + Page 2 recent + GDN = 4 keys!
+        partial_plan = replace(plan_a, block_ids=dst_blocks, local_tokens=4)
+        partial_objs, partial_stats = worker._objects_with_stats(partial_plan, loading=True)
+        self.assertEqual(len(partial_objs), 4)
+        self.assertEqual(partial_stats["packed_bytes"], 2 * 2 * 32)
+        self.assertEqual(partial_stats["window_bytes"], 144)  # recent only, no sink
+
+        # Single-page shared prefix (count == 1): Page 0 gets BOTH sink and recent!
+        plan_1p = PayloadPlan(
+            "req-1p", 1, 0, 0, 4, ((0,), (0, 1)), "prefix/data/prefix/state/one",
+            page_hashes=(("block:4", ("h0",)),),
+        )
+        objs_1p, stats_1p = worker._objects_with_stats(plan_1p, canonical=make_canonical(1))
+        self.assertEqual(len(objs_1p), 4)  # 1 packed + 1 sink + 1 recent + 1 gdn
+        self.assertEqual(stats_1p["window_bytes"], 96 + 144)  # full 5 rows across 2 layers!
+
+        # Private swap (allow_duplicate=False) MUST still reject -3006 and fail!
+        with self.assertRaises(TransferError):
+            worker.transport.put(existing_objs, allow_duplicate=False)
 
 
 if __name__ == "__main__":

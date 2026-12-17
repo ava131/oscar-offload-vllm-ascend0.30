@@ -86,6 +86,27 @@ class CacheComponent:
         return PageSpan(self.name, page_id, self.storage_ptr + start, self.page_bytes,
                         start, payload_offset, valid_tokens)
 
+    def row_slice_span(self, page_id: int, start_row: int, row_count: int | None = None, *,
+                       payload_offset: int = 0, valid_tokens: int | None = None) -> PageSpan:
+        """Return a contiguous row slice inside one physical page."""
+        _integer(page_id, "physical page id")
+        _integer(start_row, "start_row")
+        if page_id >= self.shape[0]:
+            raise ValueError(f"{self.name}: physical page id exceeds pool capacity")
+        total_rows = self.shape[1]
+        if row_count is None:
+            row_count = total_rows - start_row
+        _integer(row_count, "row_count", minimum=1)
+        if start_row + row_count > total_rows:
+            raise ValueError(f"{self.name}: row slice [{start_row}:{start_row + row_count}) exceeds {total_rows}")
+        row_bytes = self.page_bytes // total_rows
+        if row_bytes * total_rows != self.page_bytes:
+            raise ValueError(f"{self.name}: page_bytes is not divisible by row count")
+        start = self.storage_offset + page_id * self.page_stride_bytes + start_row * row_bytes
+        length = row_count * row_bytes
+        return PageSpan(self.name, page_id, self.storage_ptr + start, length,
+                        start, payload_offset, valid_tokens)
+
     def geometry(self) -> dict[str, Any]:
         # Allocation address, pool capacity and storage offset are local only.
         return {"name": self.name, "shape": list(self.shape[1:]), "dtype": self.dtype,
@@ -129,6 +150,42 @@ class LayerCacheExport:
             for component in self.components:
                 result.append(component.span(page, payload_offset=offset, valid_tokens=count))
                 offset += component.page_bytes
+        return tuple(result)
+
+    def packed_span(self, page_id: int, *, payload_offset: int = 0) -> PageSpan:
+        """Return only the INT2 packed component span for one FULL physical page."""
+        if self.cache_family != "oscar_full":
+            raise ValueError("packed_span is only defined for oscar_full layers")
+        return self.components[0].span(page_id, payload_offset=payload_offset)
+
+    def sink_spans(self, page_id: int, *, payload_offset: int = 0) -> tuple[PageSpan, ...]:
+        """Return exact BF16 sink window (rows [0:sink_tokens)) for logical page 0."""
+        if self.cache_family != "oscar_full":
+            raise ValueError("sink_spans is only defined for oscar_full layers")
+        sink = int(self.format_metadata.get("sink_tokens", 0) or 0)
+        if sink <= 0:
+            return ()
+        result = []
+        offset = payload_offset
+        for component in self.components[1:]:
+            span = component.row_slice_span(page_id, 0, sink, payload_offset=offset)
+            result.append(span)
+            offset += span.length
+        return tuple(result)
+
+    def recent_spans(self, page_id: int, *, payload_offset: int = 0) -> tuple[PageSpan, ...]:
+        """Return exact BF16 recent+spec window (rows [sink_tokens:rows)) for a checkpoint tail page."""
+        if self.cache_family != "oscar_full":
+            raise ValueError("recent_spans is only defined for oscar_full layers")
+        sink = int(self.format_metadata.get("sink_tokens", 0) or 0)
+        result = []
+        offset = payload_offset
+        for component in self.components[1:]:
+            total_rows = component.shape[1]
+            start_row = sink if 0 < sink < total_rows else 0
+            span = component.row_slice_span(page_id, start_row, total_rows - start_row, payload_offset=offset)
+            result.append(span)
+            offset += span.length
         return tuple(result)
 
     def geometry(self) -> dict[str, Any]:

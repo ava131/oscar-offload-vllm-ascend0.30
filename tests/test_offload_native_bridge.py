@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from oscar_ascend.offload.layout import CacheComponent, LayerCacheExport
-from oscar_ascend.offload.plans import object_key, expected_keys
+from oscar_ascend.offload.plans import object_key, expected_keys, packed_gdn_key
 from oscar_ascend.offload.scheduler import OffloadSchedulerState
 from oscar_ascend.offload.state import WorkerCheckpointTracker
 from oscar_ascend.offload.transport import ByteSegment, StrictMemcacheTransport
@@ -335,10 +335,9 @@ def test_chunked_prefix_publish_evict_match_allocate_load(bridge_module, monkeyp
     worker.start_load_kv(None)
     for obj in worker._objects(resume.kv_connector_metadata.restores[0], loading=True):
         assert b"".join(ctypes.string_at(s.address, s.length) for s in obj.segments) == expected[obj.key]
-    # A missing GDN component cannot become a partial FULL-only cache hit.
-    gdn_index = next(i for i, layer in enumerate(worker.geometry) if layer["cache_family"] == "gdn")
-    store.objects.pop(object_key(worker.namespace, worker.rank,
-        resume.kv_connector_metadata.restores[0], gdn_index, "gdn", component=0))
+    # A missing GDN chunk cannot become a partial FULL-only cache hit.
+    store.objects.pop(packed_gdn_key(
+        worker.namespace, worker.rank, resume.kv_connector_metadata.restores[0], 0))
     again = NS(**vars(req))
     again.request_id = "again"
     scheduler.requests[again.request_id] = again
