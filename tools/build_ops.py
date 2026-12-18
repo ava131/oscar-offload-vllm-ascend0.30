@@ -33,9 +33,11 @@ def cann_root(env: dict[str, str]) -> Path:
 
 def normalize_soc(device_name: str) -> str:
     value = device_name.lower().replace(" ", "")
-    if re.fullmatch(r"ascend910b(?:[1-4]|2c|4-1)", value):
+    if value == "ascend910b":
+        raise ValueError(f"concrete Ascend device name required, got {device_name!r}; generic ascend910b selects the wrong header family (#83)")
+    if re.fullmatch(r"ascend[a-z0-9_-]+", value):
         return value
-    raise ValueError(f"A2 device name required, got {device_name!r}; generic ascend910b selects the wrong header family (#83)")
+    raise ValueError(f"valid Ascend SoC name required, got {device_name!r}")
 
 
 def clear_owned_build(path: Path) -> None:

@@ -13,16 +13,23 @@ import pytest
 from tools import observe_serve as observe
 
 
-@pytest.mark.parametrize('family', ['hybrid_l1_decode', 'c16_member_pipeline', 'c16_l1_reuse', 'bf16_attention'])
+@pytest.mark.parametrize('family', ['hybrid_l1_decode', 'c16_member_pipeline', 'c16_l1_reuse', 'bf16_attention', 'official_attention'])
 @pytest.mark.parametrize('failure', [None, 'child', 'signature', 'source', 'release'])
 def test_new_gate_requires_matching_artifact_and_cleans_up(monkeypatch, tmp_path, family, failure):
     from oscar_ascend.ops import loader
     probe = importlib.import_module('tools.probe_'+family)
-    monkeypatch.setattr(probe, 'validate_evidence', lambda _: [])
+    config = {'tensor_parallel_size': 2} if family == 'official_attention' else {}
+    if family == 'official_attention':
+        def validate(report, effective):
+            assert effective == config
+            return []
+        monkeypatch.setattr(probe, 'validate_evidence', validate)
+    else:
+        monkeypatch.setattr(probe, 'validate_evidence', lambda _: [])
     monkeypatch.setattr(probe, 'source_binding', lambda: {'kernel': 'source'})
     monkeypatch.setattr(loader, 'validate_build_artifacts', lambda _: {'signature': 'build', 'sha256': 'binary'})
     monkeypatch.setattr(observe, 'read_npu_resources', lambda *a, **k: {})
-    config_path=tmp_path/'config.json';config_path.write_text(json.dumps({'experimental_bf16_attention':family=='bf16_attention'}))
+    config_path=tmp_path/'config.json';config_path.write_text(json.dumps(config))
     released = []
 
     def release(*args, **kwargs):
@@ -41,6 +48,11 @@ def test_new_gate_requires_matching_artifact_and_cleans_up(monkeypatch, tmp_path
             assert '--acceptance' not in command and command[command.index('--config')+1]==str(config_path)
             report.update(contract='oscar_bf16_attention_v2',performance='not_run_user_requested',
                           effective_config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
+        if family == 'official_attention':
+            report.update(contract='oscar_bf16_attention_v4', cache_format='striped_rotated_fp32_v3',
+                          slot_bytes=144, performance='not_run_user_requested',
+                          runtime_precision=probe.runtime_precision(config),
+                          effective_config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest())
         path = tmp_path / (family.replace('_', '-')+'-report.json')
         assert command[command.index('--output')+1] == str(path)
         path.write_text(json.dumps(report))
@@ -50,10 +62,10 @@ def test_new_gate_requires_matching_artifact_and_cleans_up(monkeypatch, tmp_path
     state = {}
     if failure:
         with pytest.raises(RuntimeError):
-            observe._stable_cv_gate(tmp_path/'config.json', {}, {}, tmp_path, state, family=family)
+            observe._stable_cv_gate(config_path, config, {}, tmp_path, state, family=family)
         assert family+'_gate' not in state
     else:
-        observe._stable_cv_gate(tmp_path/'config.json', {}, {}, tmp_path, state, family=family)
+        observe._stable_cv_gate(config_path, config, {}, tmp_path, state, family=family)
         assert state[family+'_gate']['status'] == 'passed'
         assert state[family+'_gate']['full_service_performance'] == 'not_established'
         if family=='bf16_attention':assert state[family+'_gate']['performance']=='not_run_user_requested'
@@ -172,3 +184,19 @@ def test_each_bf16_lifecycle_parent_failure_blocks_service(monkeypatch,tmp_path,
     if failure in ('child','child_and_release'):
         assert state['failed_phase']==family.replace('_','-')+'-npu'
     if failure=='child_and_release':assert state[family+'_resource_release']['status']=='failed'
+
+
+@pytest.mark.parametrize(("tp", "heads", "kv_heads"), [(1, 24, 4), (2, 12, 2), (8, 3, 1)])
+def test_lifecycle_evidence_requires_local_head_geometry(tp, heads, kv_heads):
+    config = {"tensor_parallel_size": tp}
+    for geometry in (None, {"query": 6, "kv": 1, "dim": 256}):
+        assert "head_geometry" in observe._lifecycle_precision_mismatches({"head_geometry": geometry}, config)
+    report = {"head_geometry": {"query": heads, "kv": kv_heads, "dim": 256}}
+    assert observe._lifecycle_precision_mismatches(report, config) == []
+
+
+def test_official_lifecycle_evidence_checks_effective_writer_options():
+    config = {"experimental_bf16_attention": True, "experimental_aligned_math": True,
+              "experimental_official_math": True, "experimental_skip_negative_slots": True}
+    report = {"attention_bundle": {"experimental_coalesce_history_writes": True}}
+    assert "writer_flags" in observe._lifecycle_precision_mismatches(report, config)

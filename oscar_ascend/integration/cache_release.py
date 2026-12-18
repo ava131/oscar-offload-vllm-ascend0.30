@@ -42,11 +42,18 @@ def zero_release_cache_blocks(runner, block_ids, original):
     blocks = runner.kv_cache_config.num_blocks
     if any(type(i) is not int or not 0 <= i < blocks for i in block_ids):
         raise OscarReadinessError("OSCAR zero page ID exceeds physical pool")
-    import torch
-    indices = torch.tensor(block_ids, dtype=torch.int64, device=runner.device)
+    unique_ids = tuple(dict.fromkeys(block_ids))
     result = original(runner, block_ids)
+    # Clear each physical page via its contiguous slice instead of index_fill_
+    # on a strided multi-page KV pool view (avoids temporary device allocations
+    # and non-contiguous index_fill_ overhead/restrictions on NPU).
     for tensor, fill in components:
-        tensor.index_fill_(0, indices, fill)
+        for page_id in unique_ids:
+            page = tensor[page_id]
+            if fill == 0:
+                page.zero_()
+            else:
+                page.fill_(fill)
     return result
 
 
@@ -59,6 +66,8 @@ def align_hybrid_cache(platform_cls, config, backend_cls, original):
 
     from vllm.model_executor.models import ModelRegistry
     from vllm.utils.torch_utils import get_dtype_size
+    from ..layout import SlotLayout, ceil_div
+    from ..plugin import _read_target_config
 
     model = config.model_config
     cache = config.cache_config
@@ -70,7 +79,8 @@ def align_hybrid_cache(platform_cls, config, backend_cls, original):
     if len(shapes) != 2 or len(dtypes) != 2:
         raise OscarReadinessError("OSCAR requires a conv state and an SSM state")
     conv, ssm = [prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(shapes, dtypes)]
-    key_bytes = model.get_num_kv_heads(config.parallel_config) * model.get_head_size() * get_dtype_size(model.dtype)
+    slot = SlotLayout(model.get_head_size(), num_kv_heads=model.get_num_kv_heads(config.parallel_config))
+    key_bytes = slot.num_kv_heads * slot.head_size * get_dtype_size(model.dtype)
     block_size = max(cache.block_size, ssm // key_bytes)
     if ssm % (128 * key_bytes) or block_size % 128:
         raise OscarReadinessError("native SSM and attention geometry must align to 128 tokens")
@@ -82,6 +92,15 @@ def align_hybrid_cache(platform_cls, config, backend_cls, original):
         raise OscarReadinessError("OSCAR supports native Mamba none and align modes")
     cache.block_size = block_size
     cache.mamba_page_size_padded = conv + 2 * block_size * key_bytes
+    # With replicated KV heads, SSM shards shrink while each rank still
+    # stores the full BF16 window and one int64 tag per row. Grow only the
+    # snapshot slab and preserve both the SSM stride and token block sizes.
+    target = _read_target_config()
+    if not target.get("experimental_request_windows", False):
+        rows = (int(target["sink_tokens"]) + int(target["recent_tokens"])
+                + int(target.get("speculative_config", {}).get("num_speculative_tokens", 0)))
+        snapshot_stride = ceil_div(rows * (slot.bf16_token_bytes + 8), 32) * 32
+        cache.mamba_page_size_padded = max(cache.mamba_page_size_padded, conv + ssm + snapshot_stride)
 
 
 def shared_cache_views(config, specs, allocate):

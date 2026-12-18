@@ -99,9 +99,9 @@ def validate_case_evidence(report, acceptance):
                 raise RuntimeError('first-MTP did not exercise actual BF16 CV/q1')
 
 
-def run_case(torch,target,acceptance,device,cores,case):
+def run_case(torch,target,acceptance,device,cores,case,*,query_heads,kv_heads):
     qlens,slot=case;name=case_name(case)
-    shape=reuse.Shape(name,qlens,(511,769),256,1,1,False)
+    shape=reuse.Shape(name,qlens,(511,769),256,kv_heads,1,False,gqa_ratio=query_heads // kv_heads)
     fixture=shared.make_fixture(torch,shape,target,rotation_mode='identity')
     bf16=target.get('experimental_bf16_attention',False)
     expected={side:shared._expected(fixture,target,native_current=enabled)
@@ -195,7 +195,7 @@ def probe(config_path,acceptance_path):
     shared._configuration(target,False)
     bindings=shared.aligned_source_snapshot(target)
     if acceptance.get('frozen_before_measurement') is not True:raise RuntimeError('frozen acceptance required')
-    from .probe_native_current_fia import _select_target_npu,_target_geometry
+    from .probe_native_current_fia import _select_target_npu
     _select_target_npu(target)
     import torch
     import torch_npu  # noqa: F401 -- never substitute CPU
@@ -205,7 +205,7 @@ def probe(config_path,acceptance_path):
     from .build_ops import normalize_soc
     if normalize_soc(torch.npu.get_device_name(0))!=target['soc_version']:
         raise RuntimeError('explicit target SoC mismatch')
-    if _target_geometry(target)!=(6,1,256):raise RuntimeError('requires target Hq6/Hkv1/D256')
+    query_heads, kv_heads, dim = shared.target_probe_geometry(target)
     import vllm_ascend.ops  # noqa: F401
     from oscar_ascend.ops.loader import require_capabilities,validate_build_artifacts
     from oscar_ascend.ops.cv_dispatch import STRIPED_CV_OPS
@@ -215,13 +215,14 @@ def probe(config_path,acceptance_path):
           if target.get('experimental_bf16_attention',False) else set()),path)
     rows=[];device=torch.device('npu:0');cores=reuse._core_count(torch,target)
     for case in case_plan():
-        rows.append(run_case(torch,target,acceptance,device,cores,case))
+        rows.append(run_case(torch,target,acceptance,device,cores,case,query_heads=query_heads,kv_heads=kv_heads))
         gc.collect();torch.npu.empty_cache()
     report={'status':'passed','device_completion':'passed','precision':'passed','store_bitwise':'passed',
             'decode_after_store':'passed','cases':rows,'artifact_signature':manifest['signature'],
             'artifact_sha256':manifest['sha256'],'graph_capture':'not_run_eager_scope',
             'graph_replay':'not_run_eager_scope','model_quality':'not_established',
             'full_model_performance':'not_established'}
+    report["head_geometry"] = {"query": query_heads, "kv": kv_heads, "dim": dim}
     if target.get('experimental_bf16_attention',False):report.update(shared.precision_fields(target))
     shared.bind_aligned_evidence(report,target,bindings)
     validate_case_evidence(report,acceptance)

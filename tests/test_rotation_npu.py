@@ -52,8 +52,8 @@ def rotation_npu_context(tmp_path_factory):
         pytest.fail("ASCEND_RT_VISIBLE_DEVICES must exactly match OSCAR_TARGET_CONFIG.devices; no inherited card selection")
     import torch
     import torch_npu  # noqa: F401 -- a missing driver/backend must fail this opt-in gate.
-    if not torch.npu.is_available() or torch.npu.device_count() != 4:
-        pytest.fail("all four explicitly selected NPU devices must be available")
+    if not torch.npu.is_available() or torch.npu.device_count() != len(config["devices"]):
+        pytest.fail("all explicitly selected NPU devices must be available")
     from oscar_ascend.ops.loader import require_capabilities
     require_capabilities({"rotate_out", "rotate_clip_store_out"})
     from tools.generate_rotation_cpu_cases import generate

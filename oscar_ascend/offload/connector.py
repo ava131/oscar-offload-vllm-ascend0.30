@@ -8,15 +8,15 @@ Saves retain synchronous ownership barriers. Optional background reads use
 native WAITING_FOR_REMOTE_KVS and all-TP receive completion before admission.
 Archive #182/#183: batch cold prefix-index probes while retaining descending
 complete-checkpoint selection, explicit errors and native salted identities.
-Archive #179/#180/#181: report logical swap completion only after every TP receipt;
-native external-prefix percentages exclude these preempted-request transfers.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import hashlib
 import math
 import os
 import json
+import time
 import uuid
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -26,8 +26,20 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 from .config import validate_transfer_config, allocate_aligned_bytes
 from .layout import export_kv_caches, registration_regions, StorageRegion
-from .identity import CHECKPOINT_PROTOCOL, build_namespace_identity
-from .plans import PayloadPlan, object_key, expected_keys, snapshot_key, prefix_plan, prefix_identity
+from .identity import build_namespace_identity
+from .plans import (
+    PayloadPlan,
+    expected_keys,
+    full_layer_groups,
+    gdn_layer_chunks,
+    group_sink_tokens,
+    object_key,
+    packed_full_key,
+    packed_gdn_key,
+    prefix_identity,
+    prefix_plan,
+    snapshot_key,
+)
 from .scheduler import (OffloadSchedulerState, RequestSnapshot, SnapshotAck,
                         OffloadLifecycleError, freeze_block_ids, token_digest)
 from .state import WorkerCheckpointTracker, reset_restored_cursor
@@ -103,6 +115,7 @@ class OscarOffloadHandshake(KVConnectorHandshakeMetadata):
     geometry: tuple[dict, ...]
     rank: int
     world_size: int
+    dp_index: int
 
 
 class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
@@ -125,13 +138,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.config = vllm_config
         self.cache_config = kv_cache_config
         parallel = vllm_config.parallel_config
-        # The current OSCAR target is local TP4, not a PP/CP cache layout.
+        # vLLM 0.30 runs each dense DP replica as an independent TP engine.
+        # data_parallel_rank resets to zero, data_parallel_index survives.
         if any(getattr(parallel, name, 1) != 1 for name in (
                 "pipeline_parallel_size", "data_parallel_size",
                 "prefill_context_parallel_size", "decode_context_parallel_size")):
             raise OffloadLifecycleError("OSCAR offload requires the configured local TP topology")
         self.world_size = int(parallel.tensor_parallel_size)
         self.rank = int(getattr(parallel, "rank", 0)) % self.world_size
+        self.dp_index = parallel.data_parallel_index
         self.session = uuid.uuid4().hex
         self.namespace = None
         self.geometry = ()
@@ -144,6 +159,10 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self._prefix_acks = []
         self._prefix_publications = {}
         self._prefix_view = "shared"
+        self._published_prefix_ends = {}
+        self._pc_stats = self._new_pc_stats()
+        self._pc_last_summary = None
+        self._pc_last_summary_ts = time.monotonic()
         self._swap_payloads = {}
         self._load_acks = []
         self._transfer_session = None
@@ -204,6 +223,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._collect_swap(identity)
 
     def _retire_request(self, request_id, generation):
+        self._get_published_prefix_ends().pop(request_id, None)
         # A queued restore can be cancelled before dispatch. Once metadata
         # leaves the scheduler, every rank must report completion even if the
         # request is cancelled: another rank may still be checking all keys.
@@ -254,10 +274,6 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         record.saves[ack.rank] = ack
         if not self.scheduler_state.acknowledge(ack) and not (record.restore_queued or record.restore_dispatched):
             record.discarded = True
-        if previous is None and len(record.saves) == self.world_size and ack.committed_tokens:
-            print(f"[oscar] KV_OFFLOAD_SWAP_COMPLETE action=save request={ack.request_id} "
-                  f"tokens={ack.committed_tokens} ranks={self.world_size}/{self.world_size} "
-                  f"discarded={str(record.discarded).lower()}", flush=True)
         self._collect_swap(ack.identity)
 
     def _record_load(self, receipt):
@@ -273,18 +289,12 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if previous is not None and previous != receipt:
             raise OffloadLifecycleError("conflicting private swap load receipt")
         record.loads[receipt.rank] = receipt
-        if previous is None and len(record.loads) == self.world_size and receipt.committed_tokens:
-            # SDK reads have completed on every rank. Native admission/cancel
-            # handling follows separately; this is not a new-prefix hit.
-            print(f"[oscar] KV_OFFLOAD_SWAP_COMPLETE action=restore request={receipt.request_id} "
-                  f"tokens={receipt.committed_tokens} ranks={self.world_size}/{self.world_size} "
-                  f"discarded={str(record.discarded).lower()}", flush=True)
         self._collect_swap(receipt.identity)
 
     def get_handshake_metadata(self):
         if self.namespace is None:
             raise OffloadLifecycleError("offload handshake preceded physical cache registration")
-        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size)
+        return OscarOffloadHandshake(self.namespace, self.geometry, self.rank, self.world_size, self.dp_index)
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
         values = tuple(metadata.values())
@@ -292,6 +302,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 or any(not isinstance(v, OscarOffloadHandshake) for v in values)
                 or any(handshake.rank != rank for (_, rank), handshake in metadata.items())):
             raise OffloadLifecycleError("offload requires every TP worker's layout handshake")
+        if any(v.dp_index != self.dp_index for v in values):
+            raise OffloadLifecycleError("offload handshake contains a different DP replica")
         first = values[0]
         if any((v.namespace, v.geometry, v.world_size) !=
                (first.namespace, first.geometry, self.world_size) for v in values):
@@ -323,9 +335,9 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self._synchronize()
         print(f"[oscar] KV_OFFLOAD_READY backend=memcache namespace={self.namespace} "
               f"rank={self.rank} groups={len(self.cache_config.kv_cache_groups)} "
-              "layout=packed+windows+tags+gdn graph_addresses=fixed "
-              f"load_async={str(self.load_async).lower()} "
-              f"checkpoint_protocol={CHECKPOINT_PROTOCOL}", flush=True)
+              "layout=packed_v2(full_packed+endpoint_window+gdn_chunk16) "
+              "publish_policy=terminal_and_junction graph_addresses=fixed "
+              f"load_async={str(self.load_async).lower()} dp_index={self.dp_index}", flush=True)
         groups = []
         for gid, group in enumerate(self.cache_config.kv_cache_groups):
             name = group.layer_names[0]
@@ -336,7 +348,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             groups.append({"group_id": gid, "family": export.cache_family,
                 "block_size": export.storage_block_size, "layer_count": len(group.layer_names),
                 "num_speculative_blocks": int(getattr(spec, "num_speculative_blocks", 0))})
-        print("[oscar] KV_OFFLOAD_GEOMETRY " + json.dumps({"rank": self.rank,
+        print("[oscar] KV_OFFLOAD_GEOMETRY " + json.dumps({"rank": self.rank, "dp_index": self.dp_index,
             "num_blocks": self.cache_config.num_blocks, "groups": groups,
             "mamba_cache_mode": self.runner.cache_config.mamba_cache_mode}, separators=(",", ":")), flush=True)
 
@@ -368,10 +380,100 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     present.add(key)
         return present
 
-    def _read_complete_prefix(self, index_key, plan):
+    @staticmethod
+    def _new_pc_stats():
+        return {
+            "lookups": 0,
+            "external_hits": 0,
+            "external_hit_tokens": 0,
+            "local_covered": 0,
+            "terminal_zero": 0,
+            "index_miss": 0,
+            "payload_missing": 0,
+            "bypasses": 0,
+            "policy_none": 0,
+            "swap_resumes": 0,
+            "swap_waits": 0,
+            "prefixes_scheduled": 0,
+            "prefixes_deduped": 0,
+            "prefixes_published": 0,
+        }
+
+    def _get_pc_stats(self):
+        stats = getattr(self, "_pc_stats", None)
+        if stats is None:
+            stats = self._new_pc_stats()
+            self._pc_stats = stats
+        return stats
+
+    def _get_published_prefix_ends(self):
+        ends = getattr(self, "_published_prefix_ends", None)
+        if ends is None:
+            ends = {}
+            self._published_prefix_ends = ends
+        return ends
+
+    def _record_lookup_outcome(self, request, outcome, *, local_tokens=0, external_tokens=0, terminal=0):
+        stats = self._get_pc_stats()
+        if outcome == "external_hit":
+            stats["external_hits"] += 1
+            stats["external_hit_tokens"] += int(external_tokens)
+        elif outcome in stats:
+            stats[outcome] += 1
+        scheduler = getattr(getattr(self, "scheduler_state", None), "scheduler", None)
+        telemetry = getattr(scheduler, "_oscar_serving_stats", None) if scheduler is not None else None
+        if telemetry is not None and hasattr(telemetry, "diagnostic"):
+            telemetry.diagnostic(
+                "LOOKUP",
+                request_id=getattr(request, "request_id", None),
+                outcome=outcome,
+                local_tokens=int(local_tokens),
+                external_tokens=int(external_tokens),
+                terminal=int(terminal),
+            )
+
+    def _maybe_log_pc_summary(self):
+        stats = self._get_pc_stats()
+        snapshot = tuple(stats.items())
+        if snapshot == getattr(self, "_pc_last_summary", None):
+            return
+        if not any(stats.values()):
+            return
+        raw_interval = os.environ.get("OSCAR_OFFLOAD_LOG_INTERVAL_S")
+        try:
+            interval = float(raw_interval) if raw_interval else 30.0
+        except ValueError:
+            interval = 30.0
+        now = time.monotonic()
+        last_ts = getattr(self, "_pc_last_summary_ts", 0.0)
+        if interval > 0 and now - last_ts < interval:
+            return
+        self._pc_last_summary = snapshot
+        self._pc_last_summary_ts = now
+        dp_index = getattr(self, "dp_index", 0)
+        print(
+            "[oscar-offload] PC_SUMMARY "
+            f"dp_index={dp_index} "
+            f"lookups={stats['lookups']} "
+            f"ext_hits={stats['external_hits']} "
+            f"ext_tokens={stats['external_hit_tokens']} "
+            f"local_covered={stats['local_covered']} "
+            f"index_miss={stats['index_miss']} "
+            f"payload_missing={stats['payload_missing']} "
+            f"terminal_zero={stats['terminal_zero']} "
+            f"bypasses={stats['bypasses']} "
+            f"policy_none={stats['policy_none']} "
+            f"swap_resumes={stats['swap_resumes']} "
+            f"scheduled={stats['prefixes_scheduled']} "
+            f"published={stats['prefixes_published']} "
+            f"deduped={stats['prefixes_deduped']}",
+            flush=True,
+        )
+
+    def _read_complete_prefix(self, index_key, plan, *, return_status=False):
         manifest = self.metadata_client.get(index_key)
         if manifest is None:  # It may be evicted after the batch probe.
-            return None
+            return (None, "index_miss") if return_status else None
         if (manifest.get("namespace") != self.namespace
                 or manifest.get("prefix_view") != self._prefix_view
                 or manifest.get("index_key") != index_key
@@ -379,44 +481,66 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 or not isinstance(manifest.get("base_key"), str)
                 or not manifest["base_key"].startswith("prefix/data/")):
             raise TransferError("published prefix manifest has an incompatible identity")
-        plan = replace(plan, base_key=manifest["base_key"], page_hashes=())
+        plan = replace(plan, base_key=manifest["base_key"])
         keys = expected_keys(self.namespace, self.world_size, plan, self.geometry)
         if manifest.get("keys") != list(keys):
             raise TransferError("published prefix manifest has incomplete/mixed payload keys")
-        return plan if all(self.transport.exists(keys)) else None
+        if all(self.transport.exists(keys)):
+            return (plan, "hit") if return_status else plan
+        return (None, "payload_missing") if return_status else None
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self._require_scheduler()
+        stats = self._get_pc_stats()
         resume = self.scheduler_state.match_resume(request, num_computed_tokens)
         if resume is not None:
             count, _ = resume
+            if count is None:
+                stats["swap_waits"] += 1
+            else:
+                stats["swap_resumes"] += 1
             return count, self.load_async and count is not None and count > 0
         self._prefix_matches.pop(request.request_id, None)
+        stats["lookups"] += 1
         # Respect native per-request read opt-out (e.g. prompt logprobs).
         # Private swaps above resume only this request's own committed state.
         if getattr(request, "skip_reading_prefix_cache", False):
+            self._record_lookup_outcome(request, "bypasses", local_tokens=num_computed_tokens)
             return 0, False
         policy = self._prefix_policy()
         if policy is None:
+            self._record_lookup_outcome(request, "policy_none", local_tokens=num_computed_tokens)
             return 0, False
         limit = policy.terminal_position(request.num_prompt_tokens)
         generation = self.scheduler_state.observe_request(request)
+        if limit <= 0:
+            self._record_lookup_outcome(request, "terminal_zero", local_tokens=num_computed_tokens, terminal=limit)
+            return 0, False
         # All FULL pages, all GDN components, all TP ranks must exist for the
         # SAME checkpoint. A missing object is a miss; SDK failures propagate.
         counts = range(limit, num_computed_tokens, -policy.alignment_tokens)
         if not counts:
+            self._record_lookup_outcome(request, "local_covered", local_tokens=num_computed_tokens, terminal=limit)
             return 0, False
         hash_block_size = self._hash_block_size()
+        saw_payload_missing = False
         # Preserve the single-RPC warm path. host_get already probes SDK
         # existence before GET, so a cold first candidate still performs no
         # missing-object SDK GET. Only shorter candidates need batch probing.
         plan = prefix_plan(request, generation, self.scheduler_state.epoch,
             counts[0], (), self.geometry, hash_block_size,
-            local_tokens=num_computed_tokens, include_page_hashes=False)
-        plan = self._read_complete_prefix(self._prefix_index_key(plan.base_key), plan)
+            local_tokens=num_computed_tokens, include_page_hashes=True)
+        plan, status = self._read_complete_prefix(
+            self._prefix_index_key(plan.base_key), plan, return_status=True)
         if plan is not None:
             self._prefix_matches[request.request_id] = plan
-            return plan.committed_tokens - num_computed_tokens, self.load_async
+            matched = plan.committed_tokens - num_computed_tokens
+            self._record_lookup_outcome(
+                request, "external_hit", local_tokens=num_computed_tokens,
+                external_tokens=matched, terminal=limit)
+            return matched, self.load_async
+        if status == "payload_missing":
+            saw_payload_missing = True
         counts = counts[1:]
         for start in range(0, len(counts), 256):
             candidates = tuple((count, self._prefix_index_key(prefix_identity(
@@ -428,11 +552,23 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     continue
                 plan = prefix_plan(request, generation, self.scheduler_state.epoch,
                     count, (), self.geometry, hash_block_size,
-                    local_tokens=num_computed_tokens, include_page_hashes=False)
-                plan = self._read_complete_prefix(index_key, plan)
+                    local_tokens=num_computed_tokens, include_page_hashes=True)
+                plan, status = self._read_complete_prefix(index_key, plan, return_status=True)
                 if plan is not None:
                     self._prefix_matches[request.request_id] = plan
-                    return count - num_computed_tokens, self.load_async
+                    matched = count - num_computed_tokens
+                    self._record_lookup_outcome(
+                        request, "external_hit", local_tokens=num_computed_tokens,
+                        external_tokens=matched, terminal=limit)
+                    return matched, self.load_async
+                if status == "payload_missing":
+                    saw_payload_missing = True
+        self._record_lookup_outcome(
+            request,
+            "payload_missing" if saw_payload_missing else "index_miss",
+            local_tokens=num_computed_tokens,
+            terminal=limit,
+        )
         return 0, False
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
@@ -468,22 +604,46 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 blocks = freeze_block_ids(scheduler.kv_cache_manager.get_blocks(rid))
                 base = int(scheduler.requests[rid].num_computed_tokens)
                 live = {page for group in blocks for page in group if page != null_id}
-                print("[oscar] KV_OFFLOAD_POOL_STATE " + json.dumps({"request": rid,
+                print("[oscar] KV_OFFLOAD_POOL_STATE " + json.dumps({"request": rid, "dp_index": self.dp_index,
                     "base": base, "scheduled": int(count), "end": base + int(count),
                     "groups": blocks, "live_pages": len(live), "null_id": null_id},
                     separators=(",", ":")), flush=True)
         prefixes = []
         policy = self._prefix_policy()
         if policy is not None:
+            published_ends = self._get_published_prefix_ends()
             for rid, count in scheduler_output.num_scheduled_tokens.items():
                 request = scheduler.requests[rid]
+                if scheduler_output.scheduled_spec_decode_tokens.get(rid):
+                    continue
                 end = int(request.num_computed_tokens) + int(count)
-                if (not scheduler_output.scheduled_spec_decode_tokens.get(rid)
-                        and end > 0 and end == policy.terminal_position(request.num_prompt_tokens)):
-                    prefixes.append(prefix_plan(
-                        request, generations[rid], state.epoch, end,
-                        scheduler.kv_cache_manager.get_blocks(rid), self.geometry,
-                        self._hash_block_size(), include_page_hashes=False))
+                terminal = policy.terminal_position(request.num_prompt_tokens)
+                if end <= 0 or end > terminal or end % policy.alignment_tokens != 0:
+                    continue
+                gen = generations[rid]
+                prev = published_ends.get(rid)
+                prev_end = prev[1] if prev is not None and prev[0] == gen else 0
+                if end <= prev_end:
+                    continue
+                junction = int(getattr(request, "shared_prefix_boundary", 0) or 0)
+                aligned_junction = (
+                    junction // policy.alignment_tokens * policy.alignment_tokens
+                    if junction > 0 else 0
+                )
+                # Publish only at the prompt terminal joint boundary and any
+                # explicit shared_prefix_boundary. Blind intermediate publishing
+                # amplifies GDN/SSD write volume under long-context concurrency.
+                should_publish = (
+                    end == terminal
+                    or (aligned_junction > 0 and end == aligned_junction)
+                )
+                if not should_publish:
+                    continue
+                prefixes.append(prefix_plan(
+                    request, gen, state.epoch, end,
+                    scheduler.kv_cache_manager.get_blocks(rid), self.geometry,
+                    self._hash_block_size(), include_page_hashes=True))
+                published_ends[rid] = (gen, end)
         if prefixes:
             indexed = [(self._prefix_index_key(plan.base_key), plan) for plan in prefixes]
             present = self._present_prefix_indices(key for key, _ in indexed)
@@ -494,8 +654,13 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     complete[identity] = self._read_complete_prefix(key, plan) is not None
             # This is cache-write deduplication, not a promised restore. A later
             # lookup revalidates every TP payload if the retained set is evicted.
+            before_dedup = len(indexed)
             prefixes = [plan for key, plan in indexed
                         if not complete.get((key, plan.committed_tokens), False)]
+            stats = self._get_pc_stats()
+            stats["prefixes_scheduled"] += len(prefixes)
+            stats["prefixes_deduped"] += before_dedup - len(prefixes)
+        self._maybe_log_pc_summary()
         preemptions = state.drain_preemptions()
         for snapshot in preemptions:
             if snapshot.identity in self._swap_payloads:
@@ -553,10 +718,18 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                          "prefix_view": self._prefix_view,
                          "keys": list(keys)})
                     del self._prefix_publications[key]
-                    print(f"[oscar] KV_OFFLOAD_PREFIX_PUBLISHED tokens={plan.committed_tokens}", flush=True)
+                    self._get_pc_stats()["prefixes_published"] += 1
+                    print(f"[oscar] KV_OFFLOAD_PREFIX_PUBLISHED tokens={plan.committed_tokens} "
+                          f"dp_index={self.dp_index}", flush=True)
 
     def _prefix_index_key(self, base_key, view=None):
-        return f"oscar-kv-index-v2:{self.namespace}:{self._prefix_view if view is None else view}:{base_key}"
+        # MemCache SSD dir_store writes <shard_dir>/<key>.tmp without escaping
+        # path separators. Hash the index identity like object_key() so keys
+        # never contain '/' and stay well below the 256-byte SDK limit.
+        # Version v4 pairs exclusively with packed_v2 payload objects.
+        active_view = self._prefix_view if view is None else view
+        identity = f"{self.namespace}:{active_view}:{base_key}".encode("utf-8")
+        return "oscar-kv-index-v4:" + hashlib.sha256(identity).hexdigest()
 
     def reset_cache(self):
         # Native external reset changes only this scheduler's future reusable
@@ -565,6 +738,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self._prefix_view = uuid.uuid4().hex
         self._prefix_matches.clear()
         self._prefix_publications.clear()
+        self._get_published_prefix_ends().clear()
         return True
 
     def request_finished(self, request, block_ids):
@@ -573,66 +747,149 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(self, request, block_ids):
         self.scheduler_state.finish(request.request_id)
         self._prefix_matches.pop(request.request_id, None)
+        self._get_published_prefix_ends().pop(request.request_id, None)
         # Saves are complete here. Native WAITING_FOR_REMOTE_KVS cancellation
         # independently delays destination free until all receive receipts.
         return False, None
 
-    def _objects(self, plan, *, loading=False, canonical=()):
+    def _objects_with_stats(self, plan, *, loading=False, canonical=()):
         state = {(entry.layer_name, entry.state_index): entry.values for entry in canonical}
         objects = []
-        for index, layer in enumerate(self.geometry):
-            name, family = layer["layer_name"], layer["cache_family"]
-            export = self.exports[name]
-            group = self._group_for_layer[name]
-            ids = plan.block_ids[group]
-            if family == "oscar_full":
-                count = math.ceil(plan.committed_tokens / export.storage_block_size)
-                start = plan.local_tokens // export.storage_block_size if loading else 0
+        full_pages = 0
+        packed_bytes = 0
+        window_bytes = 0
+        gdn_bytes = 0
+        for group_index, block_size, layers in full_layer_groups(self.geometry):
+            count = math.ceil(plan.committed_tokens / block_size)
+            start = plan.local_tokens // block_size if loading else 0
+            full_pages += count - start
+            for layer in layers:
+                ids = plan.block_ids[self._group_for_layer[layer["layer_name"]]]
                 if count > len(ids):
                     raise OffloadLifecycleError("FULL snapshot exceeds its physical block table")
+            if plan.version == 0:
                 for logical in range(start, count):
-                    key = object_key(self.namespace, self.rank, plan, index, family,
-                                     logical, layer_name=name)
-                    spans = export.page_spans((ids[logical],))
-                    objects.append(TransferObject(key, tuple(ByteSegment(s.address, s.length) for s in spans)))
+                    key = packed_full_key(
+                        self.namespace, self.rank, plan, group_index, block_size,
+                        layers, "packed", logical)
+                    segments = []
+                    for layer in layers:
+                        name = layer["layer_name"]
+                        export = self.exports[name]
+                        ids = plan.block_ids[self._group_for_layer[name]]
+                        s = export.packed_span(ids[logical])
+                        segments.append(ByteSegment(s.address, s.length))
+                    obj = TransferObject(key, tuple(segments))
+                    objects.append(obj)
+                    packed_bytes += obj.nbytes
+                if group_sink_tokens(layers) > 0 and (not loading or start == 0):
+                    key = packed_full_key(
+                        self.namespace, self.rank, plan, group_index, block_size,
+                        layers, "sink", 0)
+                    segments = []
+                    for layer in layers:
+                        name = layer["layer_name"]
+                        export = self.exports[name]
+                        ids = plan.block_ids[self._group_for_layer[name]]
+                        for s in export.sink_spans(ids[0]):
+                            segments.append(ByteSegment(s.address, s.length))
+                    obj = TransferObject(key, tuple(segments))
+                    objects.append(obj)
+                    window_bytes += obj.nbytes
+                if not loading or count - 1 >= start:
+                    tail_page = count - 1
+                    key = packed_full_key(
+                        self.namespace, self.rank, plan, group_index, block_size,
+                        layers, "recent", tail_page)
+                    segments = []
+                    for layer in layers:
+                        name = layer["layer_name"]
+                        export = self.exports[name]
+                        ids = plan.block_ids[self._group_for_layer[name]]
+                        for s in export.recent_spans(ids[tail_page]):
+                            segments.append(ByteSegment(s.address, s.length))
+                    obj = TransferObject(key, tuple(segments))
+                    objects.append(obj)
+                    window_bytes += obj.nbytes
             else:
-                mode = export.format_metadata["mamba_cache_mode"]
-                logical = 0 if mode == "none" else (plan.committed_tokens - 1) // export.storage_block_size
+                for logical in range(start, count):
+                    key = packed_full_key(
+                        self.namespace, self.rank, plan, group_index, block_size,
+                        layers, "swap_full", logical)
+                    segments = []
+                    for layer in layers:
+                        name = layer["layer_name"]
+                        export = self.exports[name]
+                        ids = plan.block_ids[self._group_for_layer[name]]
+                        for s in export.page_spans((ids[logical],)):
+                            segments.append(ByteSegment(s.address, s.length))
+                    obj = TransferObject(key, tuple(segments))
+                    objects.append(obj)
+                    packed_bytes += obj.nbytes
+        for chunk_index, block_size, mode, layers in gdn_layer_chunks(self.geometry):
+            logical = 0 if mode == "none" else (plan.committed_tokens - 1) // block_size
+            key = packed_gdn_key(self.namespace, self.rank, plan, chunk_index)
+            segments = []
+            for layer in layers:
+                name = layer["layer_name"]
+                export = self.exports[name]
+                ids = plan.block_ids[self._group_for_layer[name]]
                 if loading and logical >= len(ids):
                     raise OffloadLifecycleError("GDN restore has no native destination page")
                 for component_index, component in enumerate(export.components):
-                    key = object_key(self.namespace, self.rank, plan, index, family,
-                                     component=component_index)
                     if loading:
                         span = component.span(ids[logical])
-                        segments = (ByteSegment(span.address, span.length),)
+                        segments.append(ByteSegment(span.address, span.length))
                     else:
                         values = state[(name, component_index)]
                         length = values.numel() * values.element_size()
                         if not 0 < length <= component.page_bytes:
                             raise OffloadLifecycleError("canonical GDN component exceeds physical state")
-                        segments = (ByteSegment(values.data_ptr(), length),)
+                        segments.append(ByteSegment(values.data_ptr(), length))
                         if length < component.page_bytes:
-                            segments += (ByteSegment(self._zero_tail.data_ptr(), component.page_bytes - length),)
-                    objects.append(TransferObject(key, segments))
-        return tuple(objects)
+                            segments.append(ByteSegment(
+                                self._zero_tail.data_ptr(), component.page_bytes - length))
+            obj = TransferObject(key, tuple(segments))
+            objects.append(obj)
+            gdn_bytes += obj.nbytes
+        result = tuple(objects)
+        stats = {
+            "full_pages": full_pages,
+            "keys_total": len(result),
+            "bytes_total": sum(obj.nbytes for obj in result),
+            "packed_bytes": packed_bytes,
+            "window_bytes": window_bytes,
+            "gdn_bytes": gdn_bytes,
+        }
+        return result, stats
 
-    def _save_resolved(self, plan, resolved):
+    def _objects(self, plan, *, loading=False, canonical=()):
+        objects, _ = self._objects_with_stats(plan, loading=loading, canonical=canonical)
+        return objects
+
+    def _save_resolved(self, plan, resolved, *, skip_existing=False, allow_duplicate=False):
         if resolved.committed_tokens != plan.committed_tokens:
             raise OffloadLifecycleError("planned prefix does not equal the committed worker state")
         plan = replace(plan, block_ids=resolved.block_ids)
-        objects = self._objects(plan, canonical=resolved.mamba)
-        self._synchronize()
-        if objects:
+        objects, stats = self._objects_with_stats(plan, canonical=resolved.mamba)
+        to_write = objects
+        if skip_existing and objects:
+            present = self.transport.exists(obj.key for obj in objects)
+            to_write = tuple(obj for obj, exists in zip(objects, present, strict=True) if not exists)
+        stats["keys_written"] = len(to_write)
+        stats["keys_skipped"] = len(objects) - len(to_write)
+        stats["bytes_written"] = sum(obj.nbytes for obj in to_write)
+        if to_write:
+            self._synchronize()
             try:
-                self.transport.put(objects)
+                self.transport.put(to_write, allow_duplicate=allow_duplicate)
             except Exception as error:
                 if plan.version:
                     # No save receipt was published; no reader can select
                     # these private keys. A partial SDK failure poisons the
                     # transport, but bounded deletion remains cleanup-only.
                     try:
-                        self.transport.rollback_private_write(tuple(obj.key for obj in objects))
+                        self.transport.rollback_private_write(tuple(obj.key for obj in to_write))
                     except Exception as cleanup_error:
                         note = f"private swap rollback also failed: {cleanup_error}"
                         if hasattr(error, "add_note"):
@@ -640,6 +897,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                         else:  # Package still permits Python 3.10.
                             error.args = (*error.args, note)
                 raise
+        return stats
 
     def handle_preemptions(self, metadata):
         if not isinstance(metadata, OscarOffloadMetadata):
@@ -652,9 +910,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     self.namespace, metadata.session, self.world_size, self.geometry,
                     max_tokens=self.config.model_config.max_model_len)
             self._transfer_session = metadata.session
+        from ..integration.async_state_fence import (
+            clear_unscheduled_accepted,
+            wait_postprocess_done_on_current_stream,
+        )
+        wait_postprocess_done_on_current_stream(self.runner)
         self.tracker.apply_branches(self.runner, metadata.branches)
         # Native executes this before _update_states zeros any recycled page.
         for snapshot in metadata.preemptions:
+            clear_unscheduled_accepted(self.runner, snapshot.request_id)
             resolved = self.tracker.resolve(self.runner, snapshot, clone=False)
             count = resolved.committed_tokens
             key = snapshot_key(metadata.session, snapshot, count)
@@ -664,15 +928,18 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._save_resolved(plan, resolved)
                 print(f"[oscar] KV_OFFLOAD_SWAP_SAVE request={snapshot.request_id} "
                       f"tokens={count} rank={self.rank} generation={snapshot.generation} "
-                      f"version={snapshot.version}", flush=True)
+                      f"version={snapshot.version} dp_index={self.dp_index}", flush=True)
             self._acks.append(SnapshotAck(*snapshot.identity, count, self.rank, key))
             self.tracker.forget(snapshot.request_id)
 
     def after_native_update_states(self, runner, scheduler_output):
         metadata = scheduler_output.kv_connector_metadata
+        scheduled_spec_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         if not self.load_async:
             for plan in metadata.restores:
-                reset_restored_cursor(runner, plan.request_id)
+                reset_restored_cursor(
+                    runner, plan.request_id, scheduled_spec_tokens=scheduled_spec_tokens
+                )
             return
         scheduled = scheduler_output.num_scheduled_tokens
         if (self._loading_request_ids.intersection(scheduled)
@@ -688,13 +955,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if plan is not None:
                 if metadata.generations.get(rid) != plan.generation:
                     raise OffloadLifecycleError("async restore admission generation changed")
-                reset_restored_cursor(runner, rid)
+                reset_restored_cursor(
+                    runner, rid, scheduled_spec_tokens=scheduled_spec_tokens
+                )
 
     def _load_payload(self, plan, producer_event=None):
         # The plan and registered export geometry contain only immutable page
         # IDs/addresses. Build descriptors on the I/O thread while native page
         # initialization can still be running; never read runner/batch state.
-        objects = self._objects(plan, loading=True)
+        objects, stats = self._objects_with_stats(plan, loading=True)
         if producer_event is not None:
             # Recorded by the model thread AFTER native new-page zeroing.
             # Waiting on this event on the I/O thread avoids a model-thread
@@ -710,6 +979,17 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # every rank's full payload on each worker duplicates that protection
         # and unnecessarily requires external copies of already-local pages.
         self.transport.get(objects)
+        if self.rank == 0 and plan.version == 0:
+            print(
+                "[oscar-offload] PREFIX_LOAD "
+                f"dp_index={self.dp_index} rank={self.rank} "
+                f"tokens={plan.committed_tokens} local_tokens={plan.local_tokens} "
+                f"keys_loaded={stats['keys_total']} bytes_loaded={stats['bytes_total']} "
+                f"packed_bytes={stats['packed_bytes']} window_bytes={stats['window_bytes']} "
+                f"gdn_bytes={stats['gdn_bytes']} "
+                f"load_async={str(self.load_async).lower()}",
+                flush=True,
+            )
         return plan
 
     def _record_restored(self, plan):
@@ -719,10 +999,13 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         print(f"[oscar] KV_OFFLOAD_RESTORE request={plan.request_id} "
               f"tokens={plan.committed_tokens} rank={self.rank} "
               f"kind={'swap' if plan.version else 'prefix'} generation={plan.generation} "
-              f"version={plan.version} load_async={str(self.load_async).lower()}", flush=True)
+              f"version={plan.version} load_async={str(self.load_async).lower()} dp_index={self.dp_index}", flush=True)
 
     def start_load_kv(self, forward_context, **kwargs):
         metadata = self._get_connector_metadata()
+        if metadata.restores:
+            from ..integration.async_state_fence import wait_postprocess_done_on_current_stream
+            wait_postprocess_done_on_current_stream(self.runner)
         if metadata.restores and not self.load_async:
             # SDK copy streams must not race the native new-page zeroing.
             self._synchronize()
@@ -768,13 +1051,29 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 0, token_digest(()), runner.cache_config.mamba_cache_mode)
             resolved = self.tracker.resolve(runner, snapshot, clone=False)
             index_key = self._prefix_index_key(plan.base_key, metadata.prefix_view)
-            # A writer never modifies another writer's payload, including
-            # concurrent identical prefixes. Only the small checked manifest
-            # may change; either version references a complete immutable set.
-            generation = snapshot_key(metadata.session, snapshot, plan.committed_tokens)
-            plan = replace(plan, base_key=f"prefix/data/{generation}/step{metadata.step_id}",
-                           page_hashes=())
-            self._save_resolved(plan, resolved)
+            # Content-addressed deterministic prefix payload identity:
+            # FULL packed/sink/recent objects are keyed by plan.page_hashes and
+            # GDN chunks use prefix/data/<prefix_identity>, so identical prefixes
+            # across requests or DP replicas share immutable keys without creating
+            # orphan payloads. Existing objects are skipped before put; concurrent
+            # races returning -3006 are accepted as immutable duplicates.
+            plan = replace(plan, base_key=f"prefix/data/{plan.base_key}")
+            save_stats = self._save_resolved(plan, resolved, skip_existing=True, allow_duplicate=True)
+            if self.rank == 0:
+                print(
+                    "[oscar-offload] PREFIX_SAVE "
+                    f"dp_index={self.dp_index} rank={self.rank} "
+                    f"tokens={plan.committed_tokens} pages={save_stats['full_pages']} "
+                    f"keys_total={save_stats['keys_total']} "
+                    f"keys_written={save_stats['keys_written']} "
+                    f"keys_skipped={save_stats['keys_skipped']} "
+                    f"bytes_total={save_stats['bytes_total']} "
+                    f"bytes_written={save_stats['bytes_written']} "
+                    f"packed_bytes={save_stats['packed_bytes']} "
+                    f"window_bytes={save_stats['window_bytes']} "
+                    f"gdn_bytes={save_stats['gdn_bytes']}",
+                    flush=True,
+                )
             self._prefix_acks.append(PrefixReceipt(index_key, replace(plan, block_ids=()),
                                                    self.rank, metadata.prefix_view))
 

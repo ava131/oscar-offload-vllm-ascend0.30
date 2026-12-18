@@ -10,8 +10,6 @@ Archive #157-160: greedy sampling hooks keep masked rows outside the writer
 without changing random probabilities or the frozen device kernels.
 Archive #26/#127/#128: prefix checkpoints follow actual FULL/GDN alignment,
 without changing state layouts, scheduler class, token budget or native files.
-Archive #171/#179: custom offload fences the previous GDN writer before page
-copies, zeroing, block-table commit and asynchronous restore can reuse bytes.
 """
 
 import functools
@@ -44,6 +42,7 @@ class _Patch:
 
 
 _patches: list[_Patch] = []
+_cli_patches: list[_Patch] = []
 _finder = None
 _enabled = False
 _passive_only = False
@@ -63,8 +62,8 @@ def _clear_loaded_selector_cache() -> None:
         clear()
 
 
-def _patch(owner: type, name: str, builder) -> None:
-    for existing in _patches:
+def _patch_into(registry: list[_Patch], owner: type, name: str, builder) -> None:
+    for existing in registry:
         if existing.owner is owner and existing.name == name:
             if owner.__dict__.get(name) is not existing.replacement:
                 raise OscarHookConflictError(f"{owner.__name__}.{name} changed after OSCAR installation")
@@ -83,7 +82,11 @@ def _patch(owner: type, name: str, builder) -> None:
         function = descriptor
         replacement = functools.wraps(function)(builder(function))
     setattr(owner, name, replacement)
-    _patches.append(_Patch(owner, name, descriptor, replacement, had_own))
+    registry.append(_Patch(owner, name, descriptor, replacement, had_own))
+
+
+def _patch(owner: type, name: str, builder) -> None:
+    _patch_into(_patches, owner, name, builder)
 
 
 def _patch_platform(module: ModuleType) -> None:
@@ -126,6 +129,17 @@ def _patch_platform(module: ModuleType) -> None:
     _clear_loaded_selector_cache()
 
 
+def _offload_active(runner, provider=None, worker=None) -> bool:
+    """True only when OSCAR KV offload is actually configured on this runner/worker."""
+    if provider is not None and getattr(provider, "_offload_runner", None) is runner:
+        return True
+    for obj in (runner, worker):
+        vllm_config = getattr(obj, "vllm_config", None)
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            return True
+    return False
+
+
 def _patch_runner(module: ModuleType) -> None:
     cls = module.NPUModelRunner
     release_runner = "kernel_block_sizes" in inspect.signature(cls._reshape_kv_cache_tensors).parameters
@@ -145,16 +159,19 @@ def _patch_runner(module: ModuleType) -> None:
             else:
                 result = provider.allocate_kv_cache_tensors(
                     runner, kv_cache_config, lambda config: original(runner, config))
-            if getattr(provider, "_offload_runner", None) is runner:
-                _patch(cls, "_update_states_after_model_execute", completed)
             return result
         return wrapped
 
     def completed(original):
         def wrapped(runner, output_token_ids, scheduler_output):
             result = original(runner, output_token_ids, scheduler_output)
-            from .offload.hooks import worker_step_completed
-            worker_step_completed(runner, output_token_ids, scheduler_output)
+            provider = require_runtime()
+            if _offload_active(runner, provider):
+                if getattr(provider, "_offload_runner", None) is runner:
+                    from .offload.hooks import worker_step_completed
+                    worker_step_completed(runner, output_token_ids, scheduler_output)
+                from .integration.async_state_fence import record_postprocess_done_event
+                record_postprocess_done_event(runner)
             return result
         return wrapped
 
@@ -241,6 +258,16 @@ def _patch_runner(module: ModuleType) -> None:
             # model identity must agree before entering native model loading.
             from .integration.model_identity import validate_runner_model_identity
             validate_runner_model_identity(provider.config, runner)
+            if release_runner and not getattr(runner, "_oscar_topology_logged", False):
+                # Dense v0.30 replicas reset data_parallel_rank to zero. The
+                # index survives and tp_rank is local to this runner's group.
+                parallel = runner.vllm_config.parallel_config
+                offload = runner.vllm_config.kv_transfer_config is not None
+                print(f"[oscar] WORKER_TOPOLOGY dp_index={parallel.data_parallel_index} "
+                      f"dp_size={provider.config.get('data_parallel_size', 1)} "
+                      f"tp_rank={runner.tp_rank} tp_size={parallel.tensor_parallel_size} "
+                      f"device={runner.device} offload={'on' if offload else 'off'}", flush=True)
+                runner._oscar_topology_logged = True
             result = original(runner, *args, **kwargs)
             if getattr(provider, "request_windows_enabled", False):
                 provider.seal_request_windows(runner)
@@ -265,9 +292,14 @@ def _patch_runner(module: ModuleType) -> None:
     def updated(original):
         def wrapped(runner, scheduler_output):
             provider = require_runtime()
-            if getattr(provider, "_offload_runner", None) is runner:
-                from .offload.state import fence_cache_reuse
-                fence_cache_reuse(runner)
+            offload = _offload_active(runner, provider)
+            if offload:
+                from .integration.async_state_fence import (
+                    note_unscheduled_before_update_states,
+                    wait_postprocess_done_on_current_stream,
+                )
+                wait_postprocess_done_on_current_stream(runner)
+                note_unscheduled_before_update_states(runner, scheduler_output)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
@@ -284,8 +316,30 @@ def _patch_runner(module: ModuleType) -> None:
             return result  # native deferred MTP corrections must survive
         return wrapped
 
+    def synced_accepted(original):
+        def wrapped(runner, num_reqs, has_prev_mapping):
+            if not _offload_active(runner, require_runtime()):
+                return original(runner, num_reqs, has_prev_mapping)
+            from .integration.async_state_fence import sync_unscheduled_accepted_tokens
+            return sync_unscheduled_accepted_tokens(runner, original, num_reqs, has_prev_mapping)
+        return wrapped
+
+    def sampled(original):
+        def fenced(runner, *args, **kwargs):
+            result = original(runner, *args, **kwargs)
+            if _offload_active(runner, require_runtime()):
+                from .integration.async_state_fence import fence_async_output_on_postprocess
+                fence_async_output_on_postprocess(runner, result)
+            return result
+        if _observer_requested():
+            return _wrap_observer_sample(fenced)
+        return fenced
+
     for name, wrapper in (("load_model", loaded), ("synchronize_input_prep", prepared),
-                          ("_update_states", updated)):
+                          ("_update_states", updated),
+                          ("_update_states_after_model_execute", completed),
+                          ("_sync_num_accepted_tokens", synced_accepted),
+                          ("sample_tokens", sampled)):
         if hasattr(cls, name):
             _patch(cls, name, wrapper)
     _patch_passive_runner(module)
@@ -296,12 +350,15 @@ def request_window_runner_hooks_present(runner):
     return {"load_model", "synchronize_input_prep", "_update_states"} <= names
 
 
-def _request_windows_configured():
-    # EngineCore has no NPU runtime provider. Read only the explicit target
-    # flag; do not initialize torch or require_runtime in scheduler hooks.
+def _read_target_config():
+    # Cache planning and scheduler hooks can run before NPU workers start.
     path = Path(os.environ.get("OSCAR_TARGET_CONFIG",
                 Path(__file__).resolve().parents[1] / "configs/target.json"))
-    enabled = json.loads(path.read_text()).get("experimental_request_windows", False)
+    return json.loads(path.read_text())
+
+
+def _request_windows_configured():
+    enabled = _read_target_config().get("experimental_request_windows", False)
     if type(enabled) is not bool:
         raise OscarHookConflictError("experimental_request_windows must be an explicit boolean")
     return enabled
@@ -355,6 +412,13 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                 with _atomic_hook_install():
                     _patch_offload_scheduler(module)
                 connector.bind_scheduler(scheduler)
+                coordinator = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
+                if coordinator is not None and hasattr(coordinator, "skips_eagle_block_drop"):
+                    # Co-located OSCAR store caches only verified prompt checkpoints
+                    # strictly before prompt end (never remote draft/verifier windows).
+                    # Match standalone OSCAR lookup/terminal boundaries so prompts
+                    # <= 2*block_size (<= 4608 on TP4) are not zeroed out.
+                    coordinator.skips_eagle_block_drop = True
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -380,12 +444,12 @@ def _patch_prefix_checkpoint_split(module):
     def aligned(original):
         def wrapped(scheduler, request, num_new_tokens,
                     num_new_local_computed_tokens=0, num_external_computed_tokens=0):
+            local_store = getattr(getattr(scheduler, "connector", None), "_oscar_offload", False)
             if scheduler._oscar_prefix_checkpoint_policy is not None:
                 from .integration.prefix_checkpoint import split_prefix_checkpoint
                 transfer = getattr(getattr(scheduler, "vllm_config", None), "kv_transfer_config", None)
                 # A co-located store also performs cold/chunked prefills. Make
                 # its terminal joint checkpoint reachable even for kv_both.
-                local_store = getattr(getattr(scheduler, "connector", None), "_oscar_offload", False)
                 if transfer is None or not transfer.is_kv_consumer or local_store:
                     planned = split_prefix_checkpoint(scheduler, request, num_new_tokens,
                                                       num_new_local_computed_tokens,
@@ -394,6 +458,24 @@ def _patch_prefix_checkpoint_split(module):
                         num_new_tokens = planned
             # The release splitter must still enforce its own shared-prefix,
             # partial-tail and state boundaries inside our proposed chunk.
+            # For a co-located OSCAR store whose coordinator suppresses the
+            # EAGLE last-block drop, suppress the matching split backoff too.
+            if local_store:
+                coordinator = getattr(getattr(scheduler, "kv_cache_manager", None), "coordinator", None)
+                if getattr(coordinator, "skips_eagle_block_drop", False):
+                    drop_attrs = tuple(
+                        name for name in ("use_eagle", "use_eagle_block_drop")
+                        if hasattr(scheduler, name)
+                    )
+                    saved = {name: getattr(scheduler, name) for name in drop_attrs}
+                    for name in drop_attrs:
+                        setattr(scheduler, name, False)
+                    try:
+                        return original(scheduler, request, num_new_tokens,
+                                        num_new_local_computed_tokens, num_external_computed_tokens)
+                    finally:
+                        for name, value in saved.items():
+                            setattr(scheduler, name, value)
             return original(scheduler, request, num_new_tokens,
                             num_new_local_computed_tokens, num_external_computed_tokens)
         return wrapped
@@ -507,6 +589,30 @@ def _patch_attention_registration(module: ModuleType) -> None:
     _patch(module.Attention, "__init__", registered)
 
 
+def _wrap_observer_sample(original):
+    def wrapped(runner, *args, **kwargs):
+        timer = _observer_timer()
+        try:
+            with timer.phase("sample_tokens"):
+                result = original(runner, *args, **kwargs)
+        except BaseException as error:
+            timer.end_step(error)
+            raise
+        timer.end_step()
+        return result
+    return wrapped
+
+
+def _zero_meta_hook_present(runner) -> bool:
+    cls = type(runner)
+    return any(
+        patch.name == "_init_kv_zero_meta"
+        and patch.owner in cls.__mro__
+        and getattr(cls, "_init_kv_zero_meta", None) is patch.replacement
+        for patch in _patches
+    )
+
+
 def _patch_passive_runner(module: ModuleType) -> None:
     """Observe native runner boundaries without touching their arguments."""
     if os.environ.get("OSCAR_INTERNAL_BREAKDOWN_DIR"):
@@ -566,19 +672,6 @@ def _patch_passive_runner(module: ModuleType) -> None:
             return result
         return wrapped
 
-    def sample(original):
-        def wrapped(runner, *args, **kwargs):
-            timer = _observer_timer()
-            try:
-                with timer.phase("sample_tokens"):
-                    result = original(runner, *args, **kwargs)
-            except BaseException as error:
-                timer.end_step(error)
-                raise
-            timer.end_step()
-            return result
-        return wrapped
-
     def forward(original):
         def wrapped(runner, *args, **kwargs):
             with _observer_timer().phase("target_forward"):
@@ -593,7 +686,7 @@ def _patch_passive_runner(module: ModuleType) -> None:
 
     _patch(cls, "execute_model", (lambda original: flight_execute(execute(original)))
            if os.environ.get("OSCAR_FLIGHT_LOG_DIR") else execute)
-    _patch(cls, "sample_tokens", sample)
+    _patch(cls, "sample_tokens", _wrap_observer_sample)
     _patch(cls, "_model_forward", forward)
     _patch(cls, "propose_draft_token_ids", draft)
     # These CPU preparation seams exist in the pinned native runner. Observe
@@ -949,6 +1042,36 @@ _callbacks["vllm_ascend.compilation.acl_graph"]=_patch_graph_evidence
 
 def _patch_internal_profile_rpc(module):
     """Flush on serialized native worker RPC, including when inference is idle."""
+    worker_cls = getattr(module, "NPUWorker", None)
+    if (worker_cls is not None
+            and hasattr(worker_cls, "init_device")
+            and hasattr(worker_cls, "shutdown")):
+        from .integration.current_fia_stats import install_worker_hooks
+        install_worker_hooks(module, _patch)
+    if (not _passive_only and not _stats_only
+            and worker_cls is not None and hasattr(worker_cls, "initialize_from_config")):
+        # Native MRV1 worker.py only initializes the KV zeroer for Eagle3/Mamba,
+        # skipping method=mtp. Enable OSCAR's physical-page zeroer ONLY when KV
+        # offload is active (where recycled pages can be asynchronously restored
+        # across preemptions); pure local OSCAR matches vllm-v0.30-release with
+        # zero per-page Python zeroing overhead.
+        def init_from_config(original):
+            def wrapped(worker, kv_cache_config, *args, **kwargs):
+                result = original(worker, kv_cache_config, *args, **kwargs)
+                runner = getattr(worker, "model_runner", None)
+                if (runner is not None
+                        and getattr(kv_cache_config, "needs_kv_cache_zeroing", False)
+                        and hasattr(runner, "_init_kv_zero_meta")
+                        and _zero_meta_hook_present(runner)
+                        and not hasattr(runner, "_oscar_zero_components")):
+                    provider = require_runtime()
+                    if (_offload_active(runner, provider, worker)
+                            and getattr(provider, "layers", None)
+                            and not getattr(provider, "request_windows_enabled", False)):
+                        runner._init_kv_zero_meta()
+                return result
+            return wrapped
+        _patch(worker_cls, "initialize_from_config", init_from_config)
     if os.environ.get("OSCAR_ATTENTION_RUN_ID"):
         from .attention_observation import worker_control
         cls = module.NPUWorker
@@ -1130,33 +1253,62 @@ class _NativeSeamFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-def register() -> None:
-    """Install deferred hooks only when explicitly enabled by deployment.
+def _install_cli_hooks() -> None:
+    """Attach lightweight stdlib-only CLI hooks if vLLM CLI modules are loaded.
 
-    This function imports no torch, torch_npu, vllm, or vllm_ascend module.
-    It also performs no operator loading or device initialization.
+    Never imports vllm, torch, torch_npu, or vllm_ascend. Leaves OSCAR
+    disabled by default until ``--enable-oscar`` is passed to ``vllm serve``.
     """
-    global _enabled, _finder, _stats_only
-    if os.environ.get("OSCAR_ENABLED") != "1":
-        # Spawned native TP workers invoke this general-plugin entry point.
-        # They must install only observation, never the OSCAR runtime factory.
-        if os.environ.get("OSCAR_PROFILE_CONTROL"):
-            register_passive_observer()
-        elif os.environ.get("OSCAR_SERVING_STATS") == "1" and not _enabled:
-            _stats_only = True
-            _enabled = True
-            _finder = _NativeSeamFinder()
-            sys.meta_path.insert(0, _finder)
-            try:
-                for name, callback in _callbacks.items():
-                    if name in sys.modules:
-                        _apply_callback(callback, sys.modules[name])
-            except BaseException:
-                unregister()
-                raise
-        elif _diagnostic_requested():
-            register_passive_observer()
-        return
+    arg_utils = sys.modules.get("vllm.engine.arg_utils")
+    engine_args_cls = getattr(arg_utils, "EngineArgs", None) if arg_utils is not None else None
+    if engine_args_cls is not None:
+        if hasattr(engine_args_cls, "add_cli_args"):
+            def add_args(original):
+                def wrapped(parser, *args, **kwargs):
+                    parser = original(parser, *args, **kwargs)
+                    from .cli_bootstrap import add_oscar_cli_args
+                    return add_oscar_cli_args(parser)
+                return wrapped
+            _patch_into(_cli_patches, engine_args_cls, "add_cli_args", add_args)
+
+        if hasattr(engine_args_cls, "from_cli_args"):
+            def from_args(original):
+                def wrapped(cls, args, *rest, **kwargs):
+                    if getattr(args, "enable_oscar", False) or getattr(args, "kv_transfer_config", None) is not None:
+                        from .cli_bootstrap import bootstrap_from_cli_args
+                        bootstrap_from_cli_args(args)
+                    return original(cls, args, *rest, **kwargs)
+                return wrapped
+            _patch_into(_cli_patches, engine_args_cls, "from_cli_args", from_args)
+
+    serve_mod = sys.modules.get("vllm.entrypoints.cli.serve")
+    serve_cls = getattr(serve_mod, "ServeSubcommand", None) if serve_mod is not None else None
+    if serve_cls is not None:
+        if hasattr(serve_cls, "validate"):
+            def validate_serve(original):
+                def wrapped(self, args, *rest, **kwargs):
+                    result = original(self, args, *rest, **kwargs)
+                    from .cli_bootstrap import validate_oscar_cli_args
+                    validate_oscar_cli_args(args)
+                    return result
+                return wrapped
+            _patch_into(_cli_patches, serve_cls, "validate", validate_serve)
+
+        if hasattr(serve_cls, "cmd"):
+            def run_serve(original):
+                def wrapped(args, *rest, **kwargs):
+                    if hasattr(args, "model_tag") and getattr(args, "model_tag", None) is not None:
+                        args.model = args.model_tag
+                    from .cli_bootstrap import bootstrap_from_cli_args
+                    bootstrap_from_cli_args(args)
+                    return original(args, *rest, **kwargs)
+                return wrapped
+            _patch_into(_cli_patches, serve_cls, "cmd", run_serve)
+
+
+def activate_oscar() -> None:
+    """Activate OSCAR native hooks and default runtime factory in this process."""
+    global _enabled, _finder
     if _enabled:
         return
     from .integration.runtime_api import ensure_default_runtime_factory
@@ -1177,6 +1329,37 @@ def register() -> None:
     except BaseException:
         unregister()
         raise
+
+
+def register() -> None:
+    """Install CLI argument hooks and, when enabled, deferred runtime hooks.
+
+    This function imports no torch, torch_npu, vllm, or vllm_ascend module.
+    It also performs no operator loading or device initialization.
+    """
+    global _enabled, _finder, _stats_only
+    _install_cli_hooks()
+    if os.environ.get("OSCAR_ENABLED") != "1":
+        # Spawned native TP workers invoke this general-plugin entry point.
+        # They must install only observation, never the OSCAR runtime factory.
+        if os.environ.get("OSCAR_PROFILE_CONTROL"):
+            register_passive_observer()
+        elif os.environ.get("OSCAR_SERVING_STATS") == "1" and not _enabled:
+            _stats_only = True
+            _enabled = True
+            _finder = _NativeSeamFinder()
+            sys.meta_path.insert(0, _finder)
+            try:
+                for name, callback in _callbacks.items():
+                    if name in sys.modules:
+                        _apply_callback(callback, sys.modules[name])
+            except BaseException:
+                unregister()
+                raise
+        elif _diagnostic_requested():
+            register_passive_observer()
+        return
+    activate_oscar()
 
 
 def register_passive_observer() -> None:
@@ -1201,7 +1384,7 @@ def register_passive_observer() -> None:
 def unregister() -> None:
     """Restore exact original descriptors; refuse to erase another plugin."""
     global _enabled, _finder, _passive_only, _stats_only
-    for patch in _patches:
+    for patch in (*_patches, *_cli_patches):
         if patch.owner.__dict__.get(patch.name) is not patch.replacement:
             raise OscarHookConflictError(f"cannot restore externally changed {patch.owner.__name__}.{patch.name}")
     for leases in _prefix_checkpoint_leases:
@@ -1213,6 +1396,12 @@ def unregister() -> None:
         else:
             delattr(patch.owner, patch.name)
     _patches.clear()
+    for patch in reversed(_cli_patches):
+        if patch.had_own_attribute:
+            setattr(patch.owner, patch.name, patch.original)
+        else:
+            delattr(patch.owner, patch.name)
+    _cli_patches.clear()
     if _finder in sys.meta_path:
         sys.meta_path.remove(_finder)
     _finder = None

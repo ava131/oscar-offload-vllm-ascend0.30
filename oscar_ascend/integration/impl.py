@@ -275,6 +275,9 @@ class OscarAttentionImpl(AttentionImpl):
             rotation_v = getattr(state, "rotation_v_bf16", None)
             if rotation_v is None or rotation_v.dtype != torch.bfloat16:
                 raise OscarReadinessError("BF16 attention requires its preallocated natural BF16 V rotation")
+            if official_math:
+                from .official_math import reader_rotation
+                rotation_v = reader_rotation(state)
         elif cv_name == HYBRID_L1_DECODE_CV_OP:
             rotation_v = getattr(state, "rotation_v_nz", None)
             if rotation_v is None:

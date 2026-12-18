@@ -24,13 +24,50 @@ _loaded_path = None
 _kernel_library = None
 
 
+def _packaged_manifest_path():
+    return Path(__file__).resolve().parents[1] / "_ops_artifacts" / "build_manifest.json"
+
+
+def _checkout_manifest_path():
+    return Path(__file__).resolve().parents[2] / "build" / "ascendc" / "build_manifest.json"
+
+
 def _manifest_path(path=None):
     if path is not None:
         return Path(path).expanduser().resolve()
     value = os.environ.get("OSCAR_BUILD_MANIFEST")
     if value:
         return Path(value).expanduser().resolve()
-    return Path(__file__).resolve().parents[2] / "build" / "ascendc" / "build_manifest.json"
+    checkout = _checkout_manifest_path()
+    if checkout.is_file():
+        return checkout
+    packaged = _packaged_manifest_path()
+    if packaged.is_file():
+        return packaged
+    return checkout
+
+
+def _resolve_manifest_artifact(manifest_path: Path, manifest: dict, state: dict, kind: str) -> tuple[Path, str]:
+    value = manifest.get(kind)
+    if not isinstance(value, str) or not value:
+        raise OperatorUnavailable(f"AscendC {kind} path is missing")
+    if manifest.get("packaged") is True:
+        rel = Path(value)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise OperatorUnavailable(f"Packaged AscendC {kind} must be a safe relative path")
+        root = manifest_path.parent.resolve()
+        artifact = (root / rel).resolve()
+        if not artifact.is_relative_to(root):
+            raise OperatorUnavailable(f"Packaged AscendC {kind} escapes artifact directory")
+        if state.get(kind) != value:
+            raise OperatorUnavailable(f"AscendC {kind} differs from completed build evidence")
+        return artifact, value
+    if not Path(value).is_absolute():
+        raise OperatorUnavailable(f"AscendC {kind} must have an absolute artifact path")
+    artifact = Path(value).resolve()
+    if str(artifact) != state.get(kind):
+        raise OperatorUnavailable(f"AscendC {kind} differs from completed build evidence")
+    return artifact, str(artifact)
 
 
 def read_build_manifest(path=None):
@@ -71,16 +108,11 @@ def validate_build_artifacts(manifest_path=None):
     if actual_signature != signature:
         raise OperatorUnavailable("AscendC build configuration signature mismatch")
     for kind in ("extension", "kernel_library"):
-        value = manifest.get(kind)
-        if not isinstance(value, str) or not Path(value).is_absolute():
-            raise OperatorUnavailable(f"AscendC {kind} must have an absolute artifact path")
-        artifact = Path(value).resolve()
-        if str(artifact) != state.get(kind):
-            raise OperatorUnavailable(f"AscendC {kind} differs from completed build evidence")
+        artifact, hash_key = _resolve_manifest_artifact(path, manifest, state, kind)
         if not artifact.is_file():
             raise OperatorUnavailable(f"AscendC built artifact missing: {artifact}")
-        expected = manifest.get("sha256", {}).get(str(artifact))
-        if not isinstance(expected, str) or expected != state.get("sha256", {}).get(str(artifact)):
+        expected = manifest.get("sha256", {}).get(hash_key)
+        if not isinstance(expected, str) or expected != state.get("sha256", {}).get(hash_key):
             raise OperatorUnavailable(f"AscendC {kind} content hash evidence is missing/inconsistent")
         hasher = hashlib.sha256()
         with artifact.open("rb") as handle:
@@ -93,22 +125,25 @@ def validate_build_artifacts(manifest_path=None):
 
 def load_extension(manifest_path=None):
     global _loaded, _loaded_path, _kernel_library
-    manifest = validate_build_artifacts(manifest_path)
-    state_path = _manifest_path(manifest_path).parent / "oscar_build_signature.json"
-    configuration = json.loads(state_path.read_text())["configuration"]
-    source_root = Path(__file__).resolve().parents[2] / "csrc"
-    if not source_root.is_dir():
-        raise OperatorUnavailable("The source checkout is required to verify the compiled AscendC package")
-    from tools.environment import file_fingerprint
-    if file_fingerprint(source_root) != configuration.get("source"):
-        raise OperatorUnavailable("AscendC source changed since compilation; rebuild before loading")
-    extension = Path(manifest["extension"]).resolve()
-    kernels = Path(manifest["kernel_library"]).resolve()
+    resolved_manifest_path = _manifest_path(manifest_path)
+    manifest = validate_build_artifacts(resolved_manifest_path)
+    state_path = resolved_manifest_path.parent / "oscar_build_signature.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    configuration = state["configuration"]
+    if manifest.get("packaged") is not True:
+        source_root = Path(__file__).resolve().parents[2] / "csrc"
+        if not source_root.is_dir():
+            raise OperatorUnavailable("The source checkout is required to verify the compiled AscendC package")
+        from tools.environment import file_fingerprint
+        if file_fingerprint(source_root) != configuration.get("source"):
+            raise OperatorUnavailable("AscendC source changed since compilation; rebuild before loading")
+    extension, ext_key = _resolve_manifest_artifact(resolved_manifest_path, manifest, state, "extension")
+    kernels, kernel_key = _resolve_manifest_artifact(resolved_manifest_path, manifest, state, "kernel_library")
     for path in (extension, kernels):
         if not path.is_file():
             raise OperatorUnavailable(f"AscendC built artifact missing: {path}")
-    artifact_key = (str(extension),manifest["sha256"][str(extension)],
-                    str(kernels),manifest["sha256"][str(kernels)],
+    artifact_key = (str(extension),manifest["sha256"][ext_key],
+                    str(kernels),manifest["sha256"][kernel_key],
                     manifest["signature"],tuple(sorted(manifest["source_capabilities"])))
     if _loaded is not None:
         if artifact_key != _loaded_path:

@@ -40,11 +40,11 @@ def test_official_shared_selection_and_contract_are_not_legacy_aligned():
 @pytest.mark.parametrize('fault', ['prepare', 'writer', 'final', 'old_reader', 'old_prepare'])
 def test_official_call_evidence_rejects_old_or_partial_routes(fault):
     config = target()
-    calls = {'prepare_official_attention_tasks_out': 1, 'store_aligned_int2_out': 1,
+    calls = {'prepare_official_attention_tasks_out': 1, 'store_aligned_int2_runs_out': 1,
              'copy_validate_current_out': 1, 'attention_cv_official_decode_q1_out': 1}
     shared.validate_aligned_calls(calls, config)
     if fault == 'prepare': calls.pop('prepare_official_attention_tasks_out')
-    elif fault == 'writer': calls.pop('store_aligned_int2_out')
+    elif fault == 'writer': calls.pop('store_aligned_int2_runs_out')
     elif fault == 'final': calls.pop('copy_validate_current_out')
     elif fault == 'old_reader': calls['attention_cv_aligned_decode_q1_out'] = 1
     else: calls['prepare_attention_tasks_out'] = 1
@@ -119,7 +119,7 @@ def test_official_prepare_reuse_exercises_new_prepare_without_suppressing_curren
 
 def test_prefix_execute_runs_official_prepare_reader_and_final_inverse_on_fixed_buffers():
     config = {**target(), 'enable_prefix_caching': True}
-    state = prefix.allocate(torch, 'cpu', 1, bf16=True, aligned=True, official=True)
+    state = prefix.allocate(torch, 'cpu', 1, bf16=True, aligned=True, official=True, config=config)
     logical = tuple((torch.zeros((512, 1, 256), dtype=torch.bfloat16),
                      torch.zeros((512, 1, 256), dtype=torch.bfloat16)) for _ in range(2))
     inputs = prefix.make_inputs(torch, logical, ((0,), (1,)), 2)
@@ -136,14 +136,16 @@ def test_prefix_execute_runs_official_prepare_reader_and_final_inverse_on_fixed_
     def final_copy(value, lse, output, output_lse, status):
         calls.append('copy_validate_current_out')
         output.copy_(value); output_lse.copy_(lse.squeeze(-1)); status.zero_()
-    def store(*args): calls.append('store_aligned_int2_out')
+    def store(*args):
+        assert args[-2:] == (3, None)
+        calls.append('store_aligned_int2_runs_out')
     ops = SimpleNamespace(prepare_official_attention_tasks_out=prepare_op,
         copy_validate_bf16_query_out=qcopy, attention_cv_official_decode_out=reader,
-        merge_lse_out=merge, copy_validate_current_out=final_copy, store_aligned_int2_out=store)
+        merge_lse_out=merge, copy_validate_current_out=final_copy, store_aligned_int2_runs_out=store)
     pointers = {name: state[name].data_ptr() for name in ('output', 'rotated_bf16', 'inverse_bf16', 'bf16')}
     prefix.execute(ops, state, inputs, prefix.selected_reader(config), 'unused_legacy_rotate', 1)
     assert calls == ['prepare_official_attention_tasks_out', 'attention_cv_official_decode_out',
-                     'copy_validate_current_out', 'store_aligned_int2_out']
+                     'copy_validate_current_out', 'store_aligned_int2_runs_out']
     assert pointers == {name: state[name].data_ptr() for name in pointers}
     assert torch.equal(state['bf16'], torch.full_like(state['bf16'], 1.0078125))
 
@@ -156,7 +158,7 @@ def test_official_current_only_reports_require_new_readers_and_final_copy_counts
         paired = case[3]
         row.update(shared.precision_fields(config))
         row['real_operator_calls'] = {'prepare_official_attention_tasks_out': 3 if paired else 1,
-            'copy_validate_current_out': 3 if paired else 1, 'store_aligned_int2_out': 3 if paired else 1}
+            'copy_validate_current_out': 3 if paired else 1, 'store_aligned_int2_runs_out': 3 if paired else 1}
         if paired:
             row.update(ab_output='separate_BF16_native_contracts_passed', baseline='complete_rotated_current_CV')
             row['real_operator_calls'].update(attention_cv_official_decode_out=1,
@@ -182,7 +184,7 @@ def test_official_first_mtp_reports_require_current_cv_not_native_partial():
                                  'attention_cv_official_decode_q1_out': 1}
                            for side in ('baseline', 'candidate')},
             real_operator_calls={side: {'prepare_official_attention_tasks_out': 2,
-                'store_aligned_int2_out': 2, 'copy_validate_current_out': 2,
+                'store_aligned_int2_runs_out': 2, 'copy_validate_current_out': 2,
                 'attention_cv_official_pipeline_cluster16_out': 1, 'attention_cv_official_decode_q1_out': 1}
                 for side in ('baseline', 'candidate')})
         row['decode_after_store']['operator'] = 'attention_cv_official_decode_q1_out'

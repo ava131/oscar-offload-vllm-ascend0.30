@@ -13,15 +13,14 @@ import time
 
 from .phase import run_phase
 from .target_cli import ROOT, target_env
+from .device_config import validate_devices
 
 MARKER = "NPU_RESOURCE_JSON="
 DEFAULT_RELEASE_TOLERANCE = 256 * 1024 * 1024
 
 
 def _validate_snapshot(snapshot, devices):
-    if (not isinstance(devices, list) or len(devices) != 4 or len(set(devices)) != 4
-            or any(type(x) is not int or x < 0 for x in devices)):
-        raise ValueError("snapshot needs the four explicitly selected physical NPUs")
+    validate_devices(devices)
     if not isinstance(snapshot, dict) or snapshot.get("devices") != devices:
         raise ValueError("NPU resource snapshot has the wrong physical device selection")
     rows = snapshot.get("memory")
@@ -45,7 +44,7 @@ def collect_resources(devices):
     import torch
     import torch_npu  # noqa: F401
     if not torch.npu.is_available() or torch.npu.device_count() != len(devices):
-        raise RuntimeError("the four explicitly selected NPUs are not available")
+        raise RuntimeError("the explicitly selected NPUs are not available")
     memory = []
     for logical, physical in enumerate(devices):
         torch.npu.set_device(logical)
@@ -122,7 +121,7 @@ def wait_for_release(config, before, *, log_dir: Path, timeout=30.0,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--collect", action="store_true", required=True)
-    parser.add_argument("--devices", nargs=4, type=int, required=True)
+    parser.add_argument("--devices", nargs="+", type=int, required=True)
     args = parser.parse_args()
     try:
         print(MARKER + json.dumps(collect_resources(args.devices), allow_nan=False), flush=True)

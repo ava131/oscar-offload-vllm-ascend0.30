@@ -49,8 +49,22 @@ def selected_operators(target):
     return ALIGNED_OPERATORS if target.get("experimental_aligned_math", target.get("aligned_math", False)) else BF16_OPERATORS
 
 
+def target_probe_geometry(target):
+    """Validate the actual rank geometry used by the Qwen lifecycle fixtures."""
+    from .probe_native_current_fia import _target_geometry, qwen27b_geometry
+    geometry = _target_geometry(target)
+    expected = qwen27b_geometry(target["tensor_parallel_size"])
+    if geometry != expected:
+        raise RuntimeError(f"Qwen lifecycle probe requires rank geometry {expected}, got {geometry}")
+    return geometry
+
+
 def selected_writer(target):
-    return "store_aligned_int2_out" if target.get("experimental_aligned_math", False) else "rotate_clip_store_striped_out"
+    if official_enabled(target):
+        from oscar_ascend.attention_options import writer_selection
+        return writer_selection(target.get("attention_bundle", target))
+    aligned = target.get("experimental_aligned_math", target.get("aligned_math", False))
+    return "store_aligned_int2_out" if aligned else "rotate_clip_store_striped_out"
 
 
 def make_fixture(torch, shape, target, *, rotation_mode):
@@ -72,8 +86,9 @@ def precision_fields(target):
     if official_enabled(target):
         fields.update(official_math=True, cache_format="striped_rotated_fp32_v3")
         from oscar_ascend.ops.cv_dispatch import CLUSTER_PERF_FLAGS, OFFICIAL_FUSION_FLAGS, CLUSTER_PIPELINE_FLAGS
+        from oscar_ascend.attention_options import FLAGS
         fields['attention_bundle'] = {flag:target.get(flag,False) for flag in
-            (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS,*CLUSTER_PIPELINE_FLAGS,'experimental_cluster_finite_fastpath')}
+            (*CLUSTER_PERF_FLAGS,*OFFICIAL_FUSION_FLAGS,*CLUSTER_PIPELINE_FLAGS,*FLAGS.values(),'experimental_cluster_finite_fastpath')}
     return fields
 
 
@@ -116,8 +131,12 @@ def validate_aligned_calls(calls, target):
     if not target.get('experimental_aligned_math',target.get('aligned_math',False)):
         return
     allowed=set(selected_operators(target).values())
-    if not isinstance(calls,dict) or calls.get('store_aligned_int2_out',0)<1:
+    writer = selected_writer(target)
+    if not isinstance(calls,dict) or calls.get(writer,0)<1:
         raise RuntimeError('aligned lifecycle lacks actual new writer witness')
+    for other in {"store_aligned_int2_out", "store_aligned_int2_runs_out"} - {writer}:
+        if calls.get(other, 0):
+            raise RuntimeError(f'aligned lifecycle called unselected writer {other}')
     if official_enabled(target) and (calls.get(selected_prepare(target), 0) < 1 or
             calls.get("copy_validate_current_out", 0) < 1):
         raise RuntimeError("official lifecycle lacks actual prepare/final-output witnesses")
@@ -467,12 +486,12 @@ def _decode_after_store(torch, fixture, tensors, old_impl, old, new_impl, new, d
             "independent_oracle":"passed","subsequent_store_bitwise":"passed",**errors}
 
 
-def run_case(torch, target, acceptance, device, cores, case):
+def run_case(torch, target, acceptance, device, cores, case, *, query_heads, kv_heads):
     fresh,draft,slot_type,paired=case
     name=_case_name(case)
     print(f"[oscar] CURRENT_ONLY_CASE_BEGIN case={name}",flush=True)
     shape=reuse.Shape(name,(4,fresh) if paired else (fresh,),
-        (511,0) if paired else (0,),256,1,1,False)
+        (511,0) if paired else (0,),256,kv_heads,1,False,gqa_ratio=query_heads // kv_heads)
     rotation_mode = _rotation_mode(target,draft)
     fixture=make_fixture(torch,shape,target,rotation_mode=rotation_mode)
     bf16=target.get("experimental_bf16_attention",False)
@@ -550,7 +569,7 @@ def probe(config_path, acceptance_path):
     bindings=aligned_source_snapshot(target)
     if acceptance.get("frozen_before_measurement") is not True:
         raise RuntimeError("frozen acceptance is required")
-    from .probe_native_current_fia import _select_target_npu, _target_geometry
+    from .probe_native_current_fia import _select_target_npu
     _select_target_npu(target)
     import torch
     import torch_npu  # noqa: F401 -- no CPU operator substitute
@@ -560,7 +579,7 @@ def probe(config_path, acceptance_path):
     from .build_ops import normalize_soc
     if normalize_soc(torch.npu.get_device_name(0))!=target["soc_version"]:
         raise RuntimeError("selected NPU SoC differs from explicit target")
-    if _target_geometry(target)!=(6,1,256):raise RuntimeError("current-only gate requires Hq6/Hkv1/D256")
+    query_heads, kv_heads, dim = target_probe_geometry(target)
     import vllm_ascend.ops  # noqa: F401 -- initialize before native attention imports
     from oscar_ascend.ops.loader import require_capabilities,validate_build_artifacts
     from oscar_ascend.ops.cv_dispatch import STRIPED_CV_OPS
@@ -574,13 +593,14 @@ def probe(config_path, acceptance_path):
     cores=reuse._core_count(torch,target);device=torch.device("npu:0")
     rows=[]
     for case in case_plan():
-        rows.append(run_case(torch,target,acceptance,device,cores,case))
+        rows.append(run_case(torch,target,acceptance,device,cores,case,query_heads=query_heads,kv_heads=kv_heads))
         gc.collect();torch.npu.empty_cache()
     report={"status":"passed","precision":"passed","store_bitwise":"passed",
         "decode_after_store":"passed","device_completion":"passed","cases":rows,
         "artifact_signature":manifest["signature"],"artifact_sha256":manifest["sha256"],
         "graph_capture":"not_run_eager_scope","graph_replay":"not_run_eager_scope",
         "model_quality":"not_established","full_model_performance":"not_established"}
+    report["head_geometry"] = {"query": query_heads, "kv": kv_heads, "dim": dim}
     if target.get("experimental_bf16_attention",False):report.update(precision_fields(target))
     bind_aligned_evidence(report,target,bindings)
     validate_case_evidence(report,target,acceptance)

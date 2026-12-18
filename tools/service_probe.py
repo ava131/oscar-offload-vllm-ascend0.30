@@ -12,7 +12,7 @@
 # follow the uninstrumented K4 batch; the native HTTP profiler is excluded.
 # #94/#95/#125/#133: quiet startup still exposes worker failures immediately;
 # a living API-server parent does not prove its workers initialized correctly.
-"""Exercise the configured TP4/MTP service and preserve independent evidence."""
+"""Exercise the configured tensor-parallel MTP service and preserve per-rank evidence."""
 from __future__ import annotations
 
 import argparse
@@ -541,6 +541,9 @@ def read_telemetry(directory):
 def evaluate_telemetry(records, *, tensor_parallel_size, expected_layers, require_mtp=True):
     expected_ranks = set(range(tensor_parallel_size))
     errors, details = [], {}
+    observed_ranks = {r["rank"] for r in records if type(r.get("rank")) is int}
+    if observed_ranks - expected_ranks:
+        errors.append(f"unexpected TP ranks in service trace: {sorted(observed_ranks - expected_ranks)}")
     coverage = {}
     canonical = re.compile(r"(?:^|\.)model\.layers\.(\d+)\.self_attn\.attn$")
     for rank in sorted(expected_ranks):
@@ -909,8 +912,9 @@ def run_service(config_path, *, output, log_dir, serve=False, correctness_only=F
         target_env(config)  # Fail before any NPU touch when selection is absent.
         report["devices"] = config["devices"]
         report["target_config_sha256"] = hashlib.sha256(config_path.read_bytes()).hexdigest()
-        if config.get("tensor_parallel_size") != 4 or config.get("data_parallel_size") != 1:
-            raise ServiceProbeError("this acceptance probe requires the configured TP4/DP1 target")
+        tp_size = config.get("tensor_parallel_size")
+        if type(tp_size) is not int or tp_size <= 0 or config.get("data_parallel_size") != 1:
+            raise ServiceProbeError("this acceptance probe requires positive TP with DP1")
         if config.get("compilation_config", {}).get("cudagraph_mode") != "FULL_DECODE_ONLY":
             raise ServiceProbeError("target graph mode must remain FULL_DECODE_ONLY")
         speculative = config.get("speculative_config", {})
@@ -971,10 +975,10 @@ def run_service(config_path, *, output, log_dir, serve=False, correctness_only=F
                 server.check_alive()
                 time.sleep(0.2)
             records = read_telemetry(server.trace_dir)
-            report["telemetry"] = evaluate_telemetry(records, tensor_parallel_size=4, expected_layers=expected_layers)
+            report["telemetry"] = evaluate_telemetry(records, tensor_parallel_size=tp_size, expected_layers=expected_layers)
             atomic_json(log_dir / "telemetry_records.json", records)
             if report["mtp"]["status"] != "passed" or report["telemetry"]["status"] != "passed":
-                raise ServiceProbeError("HTTP completed, but mandatory TP4/FULL/graph/MTP evidence did not pass")
+                raise ServiceProbeError(f"HTTP completed, but mandatory TP{tp_size}/FULL/graph/MTP evidence did not pass")
             report["device_completion"] = "real_service_requests_completed"
             if not serve and not correctness_only:
                 try:
@@ -1195,7 +1199,7 @@ def main():
     parser.add_argument("--log-dir", type=Path, default=ROOT / "logs/service-probe")
     parser.add_argument("--serve", action="store_true", help="keep the validated owned service running until interrupted")
     parser.add_argument("--correctness-only", action="store_true",
-                        help="short startup/TP4/graph/MTP request gate without synthetic performance; automatic for BF16")
+                        help="short startup/TP/graph/MTP request gate without synthetic performance; automatic for BF16")
     parser.add_argument("--synthetic", action="store_true",
                         help="run only four synthetic 20/23/27/30K concurrent streaming requests")
     parser.add_argument("--native", action="store_true",

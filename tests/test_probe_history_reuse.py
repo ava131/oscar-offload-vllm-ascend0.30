@@ -12,6 +12,26 @@ import pytest
 from tools import probe_history_reuse as reuse
 
 
+def test_tp2_probe_respects_explicit_physical_devices(monkeypatch):
+    target = {"soc_version": "ascend910b4", "tensor_parallel_size": 2, "devices": [4, 5]}
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    reuse._active_device(target)
+    assert reuse.os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    with pytest.raises(reuse.HistoryReuseProbeError, match="differs from target"):
+        reuse._active_device({**target, "devices": [0, 1]})
+    with pytest.raises(reuse.HistoryReuseProbeError, match="requires at least"):
+        reuse._active_device({**target, "devices": [4]})
+
+
+@pytest.mark.parametrize(("heads", "kv_heads"), [(24, 4), (12, 2), (6, 1), (3, 1)])
+def test_lifecycle_history_uses_local_gqa_ratio(heads, kv_heads):
+    torch = pytest.importorskip("torch")
+    shape = reuse.Shape("local", (4,), (17,), 256, kv_heads, 1, False, gqa_ratio=heads // kv_heads)
+    fixture = reuse.make_fixture(torch, shape)
+    assert fixture["cpu"]["q"].shape == (4, heads, 256)
+    assert fixture["cpu"]["ck"].shape == (4, kv_heads, 256)
+
+
 def test_small_fixture_is_deterministic_and_uses_disjoint_physical_pages():
     torch = pytest.importorskip("torch")
     shape = reuse.Shape("small", (4, 6), (17, 65), 64, 1, 1, False)

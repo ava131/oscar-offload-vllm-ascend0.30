@@ -3,9 +3,7 @@
 Archive #37-49: scheduled counts and stored/accepted state have different
 owners. Archive #127/#128: index native physical groups, never metadata128.
 Archive #157/#163: true warm prefill uses state column zero; MTP uses only
-its accepted column. Archive #171/#179/#180/#181: finish the previous GDN writer before
-physical-page or persistent block-table reuse, including restore destinations.
-Keep previous-row accepted snapshots intact until native remapping on resume.
+its accepted column. Archive #171: copy before native physical-page reuse.
 Evidence: pinned model_runner_v1._prepare_inputs/_update_states_after_model_execute,
 mamba_utils.preprocess_mamba/postprocess_mamba_align_gpu and copy functions.
 All copies are offload-only; existing model arithmetic/CANN sources are unchanged.
@@ -166,48 +164,44 @@ def restore_canonical_mamba(runner, tensors, blocks, committed_tokens: int,
         raise OffloadLifecycleError("canonical snapshot is missing native GDN tensors")
 
 
-def reset_restored_cursor(runner, request_id: str) -> None:
-    """Reset the resumed row without modifying the previous batch snapshot.
-
-    In async MRV1, num_accepted_tokens.np still holds the preceding iteration's
-    row order until _prepare_inputs waits for D2H and remaps it. Writing the
-    restored request's CURRENT index there can overwrite a different request's
-    accepted count. Removing the restored identity from the previous mapping
-    lets the native remapper initialize its new count to one at the right seam.
-    """
+def reset_restored_cursor(runner, request_id: str, *, scheduled_spec_tokens=None) -> None:
+    """Run after native _update_states has added a resumed request row."""
     index = runner.input_batch.req_id_to_index.get(request_id)
     if index is None:
         raise OffloadLifecycleError("restored request was not added to the native input batch")
     runner.input_batch.num_accepted_tokens_cpu[index] = 1
-    # Sync mode copies the current CPU counts. Async mode must treat the
-    # resumed request as new when remapping the completed previous snapshot,
-    # exactly as native remove_request/add_request do.
+    if not getattr(runner, "use_async_scheduling", False):
+        runner.num_accepted_tokens.np[index] = 1
+    # In async scheduling mode, runner.num_accepted_tokens.np still holds the
+    # previous iteration's row order (and may be receiving an in-flight D2H
+    # copy from global_stream) until _sync_num_accepted_tokens remaps it.
+    # Popping request_id from prev_req_id_to_index and clearing any saved
+    # unscheduled count guarantees _sync_num_accepted_tokens writes 1 for this
+    # row without clobbering whichever active request previously occupied `index`.
     previous = runner.input_batch.prev_req_id_to_index
     if previous is not None:
         previous.pop(request_id, None)
+    from ..integration.async_state_fence import clear_unscheduled_accepted
+    clear_unscheduled_accepted(runner, request_id)
     request = runner.requests[request_id]
-    request.prev_num_draft_len = 0
+    # Native _update_states has already cleared any stale pre-preemption
+    # prev_num_draft_len (gpu_model_runner.py:1397) and called
+    # input_batch.update_req_spec_token_ids for the CURRENT admission step.
+    # In v0.30, resumed decode (or full-prompt prefix-hit) requests admitted
+    # into a decode batch use pad_spec_decode=True ([-1] * num_spec_tokens),
+    # and AsyncScheduler optimistically advances num_computed_tokens by
+    # 1 + num_spec_tokens. Overwriting prev_num_draft_len with 0 here disables
+    # Step T+1's async rejection correction and introduces a permanent
+    # +num_spec_tokens GPU position drift. Keep the current step's draft count.
+    if scheduled_spec_tokens is not None:
+        request.prev_num_draft_len = len(scheduled_spec_tokens.get(request_id, ()))
+    else:
+        batch_spec = getattr(runner.input_batch, "spec_token_ids", None)
+        if batch_spec is not None and index < len(batch_spec):
+            request.prev_num_draft_len = len(batch_spec[index])
+        else:
+            request.prev_num_draft_len = 0
     runner.mamba_state_idx.pop(request_id, None)
-
-
-def fence_cache_reuse(runner) -> None:
-    """Order the model stream after the previous async state postprocessor.
-
-    MRV1's existing host wait in _prepare_inputs comes AFTER block-table H2D
-    commit, and _update_states can zero/copy recycled cache pages even earlier.
-    The GDN postprocessor on global_stream still reads that persistent table
-    and writes the shared physical pool. A counter-ready wait placed later
-    cannot protect these bytes. Queue a device-side dependency before the first
-    mutation; a subsequent async-load producer event inherits it too.
-
-    The existing native host wait remains responsible for accepted CPU counts.
-    No graph tensor is replaced and no extra host synchronization is added.
-    """
-    ready = getattr(runner, "num_accepted_tokens_event", None)
-    if ready is not None:
-        import torch
-        device = getattr(torch, runner.device.type)
-        device.current_stream(runner.device).wait_event(ready)
 
 
 class WorkerCheckpointTracker:

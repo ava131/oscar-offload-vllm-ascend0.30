@@ -163,6 +163,16 @@ def test_recipe2_retained_samples_refit_to_distinct_center_cache_and_then_reuse(
     assert loaded['calibration_profile'] == expected_profile
 
 
+def test_retained_capture_keeps_its_original_tp_when_service_tp_changes(environment):
+    old,new,fingerprint=environment
+    _,capture=publish_old(old,fingerprint)
+    new={**new,'tensor_parallel_size':4}
+    report=prepare(new,capture_runner=forbid_capture,testing=True)
+    assert report['capture_reused'] is True
+    _,_,artifact=verified_pair_files(Path(report['artifact']).parent)
+    assert artifact['capture_manifest']['tp_size']==capture['tp_size']
+
+
 @pytest.mark.parametrize('missing', ['artifact', 'manifest', 'rank_file', 'rank_hash'])
 def test_unavailable_retained_samples_trigger_one_normal_new_recipe_capture(environment, missing):
     old, new, fingerprint = environment

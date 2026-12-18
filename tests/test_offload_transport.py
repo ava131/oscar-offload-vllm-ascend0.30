@@ -737,6 +737,25 @@ def test_sdk_deadline_kills_worker_even_when_c_call_holds_python_gil():
     assert "in-flight DMA buffers" in completed.stderr
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_device_probe_requires_one_receipt_per_tp_rank(tp):
+    from tools.probe_kv_offload import _rank_results
+
+    def gather(rows, local):
+        rows[:] = [dict(local, rank=rank) for rank in range(tp)]
+
+    receipt = dict(rank=0, status="passed", remote_object_cleanup="passed", remote_object_cleanup_count=5)
+    report = dict(receipt, world_size=tp)
+    distributed = SimpleNamespace(all_gather_object=gather) if tp > 1 else None
+    assert _rank_results(report, distributed) == [dict(receipt, rank=rank) for rank in range(tp)]
+
+    def duplicate(rows, local):
+        rows[:] = [local] * tp
+
+    with pytest.raises(RuntimeError, match="incomplete TP"):
+        _rank_results(dict(report, rank=1), SimpleNamespace(all_gather_object=duplicate))
+
+
 def test_device_probe_reports_failure_with_no_npu_and_keeps_real_exit_code(tmp_path, monkeypatch, capsys):
     from tools import probe_kv_offload
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())

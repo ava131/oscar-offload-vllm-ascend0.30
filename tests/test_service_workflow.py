@@ -57,9 +57,9 @@ def configured(tmp_path):
     return config, path
 
 
-def telemetry_records():
+def telemetry_records(tp_size):
     records = []
-    for rank in range(4):
+    for rank in range(tp_size):
         for layer in ("language_model.model.layers.3.self_attn.attn", "mtp.layers.0.self_attn.attn"):
             records.append({"event": "cache_layout", "rank": rank, "layer": layer,
                 "gdn_reshape": "native", "physical_blocks": 8, "physical_block_tokens": 2816,
@@ -149,7 +149,7 @@ def fake_command(tmp_path, config, mode="good"):
     program = tmp_path / "fake_server.py"
     program.write_text(FAKE_SERVER)
     records = tmp_path / "fake_telemetry.json"
-    records.write_text(json.dumps(telemetry_records()))
+    records.write_text(json.dumps(telemetry_records(config["tensor_parallel_size"])))
     return [sys.executable, str(program), str(config["port"]), mode, str(records)]
 
 
@@ -172,12 +172,15 @@ def test_exact_prompt_uses_local_encoded_ids_and_no_special_tokens():
         exact_prompt(Tokenizer(), 0)
 
 
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
 @pytest.mark.parametrize("automatic", [False, True])
-def test_correctness_only_keeps_real_short_request_graph_mtp_and_cleanup(tmp_path, monkeypatch, automatic):
+def test_correctness_only_keeps_real_short_request_graph_mtp_and_cleanup(tmp_path, monkeypatch, automatic, tp_size):
     config, path = configured(tmp_path)
+    devices = list(range(40, 40 + tp_size))
+    config.update(tensor_parallel_size=tp_size, devices=devices)
     if automatic:
         config["experimental_bf16_attention"] = True
-        path.write_text(json.dumps(config))
+    path.write_text(json.dumps(config))
     monkeypatch.setattr(service_probe, "run_synthetic_mixed",
                         lambda *a, **k: pytest.fail("correctness-only must not run synthetic performance"))
     report, observations = invoke(tmp_path, path, fake_command(tmp_path, config),
@@ -185,6 +188,8 @@ def test_correctness_only_keeps_real_short_request_graph_mtp_and_cleanup(tmp_pat
     assert report["status"] == "passed"
     assert len(report["requests"]) == 1 and report["requests"][0]["prompt_tokens"] == 128
     assert report["mtp"]["status"] == report["telemetry"]["status"] == "passed"
+    assert set(report["telemetry"]["ranks"]) == {str(rank) for rank in range(tp_size)}
+    assert all(observed == devices for observed in observations)
     assert report["server"]["cleanup_complete"] is True
     assert report["resource_release"] == "passed" and len(observations) >= 2
     assert report["performance"] == "not_run_user_requested"
@@ -457,14 +462,23 @@ def test_memory_not_released_turns_successful_requests_into_failed_probe(tmp_pat
     assert report["server"]["cleanup_complete"]
 
 
-def test_per_rank_layer_graph_checks_do_not_reduce_to_http_200():
-    records = telemetry_records()
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+def test_per_rank_layer_graph_checks_do_not_reduce_to_http_200(tp_size):
+    records = telemetry_records(tp_size)
     expected = ["model.layers.3.self_attn.attn"]
-    assert evaluate_telemetry(records, tensor_parallel_size=4, expected_layers=expected)["status"] == "passed"
-    broken = [r for r in records if not (r["rank"] == 3 and r["event"] == "graph_replay_launch_return")]
-    assert "rank 3 graph replay" in " ".join(evaluate_telemetry(broken, tensor_parallel_size=4, expected_layers=expected)["errors"])
-    broken = [r for r in records if not (r["rank"] == 1 and "mtp" in r.get("layer", "") and r["event"] == "attention_dispatched")]
-    assert evaluate_telemetry(broken, tensor_parallel_size=4, expected_layers=expected)["status"] == "failed"
+    assert evaluate_telemetry(records, tensor_parallel_size=tp_size, expected_layers=expected)["status"] == "passed"
+    last_rank = tp_size - 1
+    broken = [r for r in records if not (r["rank"] == last_rank and r["event"] == "graph_replay_launch_return")]
+    assert f"rank {last_rank} graph replay" in " ".join(evaluate_telemetry(broken, tensor_parallel_size=tp_size, expected_layers=expected)["errors"])
+    broken = [r for r in records if not (r["rank"] == last_rank and "mtp" in r.get("layer", "") and r["event"] == "attention_dispatched")]
+    assert evaluate_telemetry(broken, tensor_parallel_size=tp_size, expected_layers=expected)["status"] == "failed"
+
+
+def test_tp2_rejects_tp4_service_evidence():
+    report = evaluate_telemetry(telemetry_records(4), tensor_parallel_size=2,
+                                expected_layers=["model.layers.3.self_attn.attn"])
+    assert report["status"] == "failed"
+    assert "unexpected TP ranks in service trace: [2, 3]" in report["errors"]
 
 
 def test_malformed_trace_is_a_failure_with_source_location(tmp_path):

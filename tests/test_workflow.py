@@ -161,8 +161,15 @@ def test_target_command_preserves_graph_mtp_and_dtype(tmp_path):
     # Model declarations do not override the supported 910B4 BF16 GDN route.
     model = tmp_path / "model"
     model.mkdir()
-    (model / "config.json").write_bytes(
-        (ROOT / "reports/official_alignment_20261018/official_qwen38_config.json").read_bytes())
+    (model / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_next",
+        "text_config": {
+            "num_hidden_layers": 64,
+            "full_attention_interval": 4,
+            "head_dim": 256,
+            "dtype": "bfloat16",
+        },
+    }))
     config["model"] = str(model)
     argv = serve_argv(config)
     assert json.loads(argv[argv.index("--compilation-config")+1])["cudagraph_mode"] == "FULL_DECODE_ONLY"

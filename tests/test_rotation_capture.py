@@ -66,6 +66,18 @@ def test_afterwarmup_capture_excludes_padding_and_restores_native_method(worker)
     assert instance.oscar_rotation_capture_abort()['status']=='not_armed'
 
 
+def test_capture_accepts_native_tp8_replicated_kv_geometry(worker):
+    instance,impl,spec=worker
+    impl.num_heads=3;impl.num_kv_heads=1
+    spec.update(tp_size=8,global_q_heads=24,global_kv_heads=4)
+    instance.oscar_rotation_capture_start(spec)
+    collector=instance._oscar_rotation_capture[2][3]
+    assert collector.geometry['local_q_heads']==3 and collector.geometry['local_kv_heads']==1
+    impl.forward(None,torch.zeros(3,24),torch.zeros(3,8),torch.ones(3,8),None,metadata())
+    assert collector.count==3
+    instance.oscar_rotation_capture_abort()
+
+
 @pytest.mark.parametrize('case',['warmup','decode','history','chunked','duplicate','key-short'])
 def test_nonprefill_and_repeat_frames_never_enter_samples(worker,case):
     instance,impl,spec=worker;instance.oscar_rotation_capture_start(spec);q,k,v=tensors();meta=metadata()

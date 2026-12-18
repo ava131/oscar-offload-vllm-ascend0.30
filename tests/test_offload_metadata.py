@@ -616,6 +616,7 @@ def test_connector_all_tp_receipts_publish_through_rpc_with_one_payload_check(
         rpc, bridge_module, outcome):
     store, transport, _, client = rpc
     sender = bridge_module.OscarAscendStoreConnector.__new__(bridge_module.OscarAscendStoreConnector)
+    sender.dp_index = 0
     sender.namespace = "joint-model-geometry"
     sender.world_size = 2
     sender.geometry = (
@@ -816,9 +817,10 @@ def test_target_maximum_length_complete_manifest_roundtrips_over_real_ipc(rpc, p
     manifest = {"namespace": "target-model-namespace", "committed_tokens": tokens,
                 "base_key": plan.base_key, "index_key": "prefix", "keys": list(keys)}
     encoded = encode_manifest(manifest)
-    assert len(keys) == world * (17 * (tokens // physical_block) + 48 * 2)
-    if physical_block == 768:
-        assert len(encoded) > 1024 * 1024  # Reproduces the former hard failure.
+    # Packed v2 groups all 17 FULL layers into 1 key per logical page (+1 tail
+    # recent key; sink=0 in this synthetic geometry) and 48 GDN layers into
+    # 3 chunks of 16 layers, dramatically shrinking manifest size well under 1 MiB.
+    assert len(keys) == world * ((tokens // physical_block) + 1 + 3)
     assert len(encoded) < MAX_HOST_OBJECT_BYTES
     assert decode_manifest(encoded) == manifest
     store, _, server, _ = rpc

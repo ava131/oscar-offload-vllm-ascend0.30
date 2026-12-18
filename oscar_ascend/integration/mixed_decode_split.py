@@ -16,7 +16,7 @@ from dataclasses import dataclass,replace
 import torch
 from ..ops.cv_dispatch import ATTENTION_QUERY_ROWS
 from .metadata import slice_window_map
-from .prepare_reuse import PrepareRegion, immutable_query_starts
+from .prepare_reuse import PrepareRegion, immutable_query_starts, partition_query_starts
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,7 @@ def plan_mixed_decode(metadata,tokens,*,query_heads=6,kv_heads=1,immutable_start
 
 
 def _slice_metadata(metadata,request_begin,request_end,token_begin,token_end,original,segment,
-                    *,prepare_reuse=False):
+                    *,prepare_reuse=False,layer_name=None):
     region=None
     if prepare_reuse:
         starts=immutable_query_starts(metadata)
@@ -77,7 +77,8 @@ def _slice_metadata(metadata,request_begin,request_end,token_begin,token_end,ori
         ends=tuple(cpu[1:].tolist())
         lengths=cpu[1:]-cpu[:-1];longest=int(lengths.max())
     return replace(metadata,
-        query_start_loc=metadata.query_start_loc[request_begin:request_end+1]-token_begin,
+        query_start_loc=partition_query_starts(
+            metadata,layer_name,request_begin,request_end,token_begin,enabled=prepare_reuse),
         query_start_loc_cpu=cpu,seq_lens=metadata.seq_lens[request_begin:request_end],
         block_tables=metadata.block_tables[request_begin:request_end],
         slot_mapping=metadata.slot_mapping[token_begin:token_end],
@@ -109,10 +110,12 @@ def dispatch_mixed_decode(impl,layer,query,key,value,kv_cache,metadata,output,pl
     state=impl.provider.layer_state(layer.layer_name);ops=impl.provider.ops
     state.workspace.validate(query.shape[0],impl.num_heads,impl.num_kv_heads,impl.head_size)
     guard_mixed_metadata(ops,state.workspace,metadata,plan,query.shape[0])
+    share_starts=prepare_reuse and impl.provider.config.get("experimental_official_math",False)
     for rb,re,tb,te,segment in (
         (0,plan.prefix_requests,0,plan.prefix_tokens,'short_prefix'),
         (plan.prefix_requests,metadata.num_reqs,plan.prefix_tokens,plan.actual_tokens,'long_suffix')):
-        child=_slice_metadata(metadata,rb,re,tb,te,plan.original_tokens,segment,prepare_reuse=prepare_reuse)
+        child=_slice_metadata(metadata,rb,re,tb,te,plan.original_tokens,segment,
+                              prepare_reuse=prepare_reuse,layer_name=layer.layer_name if share_starts else None)
         impl.forward(layer,query[tb:te],key[tb:te],value[tb:te],kv_cache,child,output=output[tb:te])
     if plan.actual_tokens<query.shape[0]:output[plan.actual_tokens:].zero_()
     return output

@@ -47,8 +47,10 @@ class RotationCaptureWorker:
                 dim, hq, hk = impl.head_size, impl.num_heads, impl.num_kv_heads
                 if dim != spec["head_dim"] or hq * spec["tp_size"] != spec["global_q_heads"]:
                     raise RuntimeError("calibration Q geometry differs from the model")
-                if hk * spec["tp_size"] != spec["global_kv_heads"]:
-                    raise RuntimeError("Qwen27B calibration requires disjoint TP KV shards")
+                from oscar_ascend.tensor_parallel import kv_head_indices
+                expected_heads = kv_head_indices(spec["global_kv_heads"], rank, spec["tp_size"])
+                if hk != len(expected_heads) or hq % hk:
+                    raise RuntimeError("calibration local KV/GQA geometry differs from native TP shards/replicas")
                 collector = OfflineLayerAccumulator(head_dim=dim, local_kv_heads=hk,
                     local_q_heads=hq, token_budget=spec["token_count"])
                 original = impl.forward

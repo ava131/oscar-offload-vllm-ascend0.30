@@ -1,8 +1,0 @@
-[network.stream2.task0]
-	stream_id = 2
-	task_id = 0
-	start_cycle = 834
-	end_cycle = 3541140
-	duration = 3540306
-	num_thread_subtasks = 1
-	wait_cycle = 4250

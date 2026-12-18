@@ -1,0 +1,9 @@
+{
+  "oscar_ascend/integration/current_only_dispatch.py": [
+    ["from .prepare_reuse import partition_query_starts\n", ""],
+    [
+      "        starts=partition_query_starts(\n            metadata, layer.layer_name, r, r+plan.fresh_requests, cut,\n            enabled=official_math and impl.provider.config.get(\"experimental_prepare_reuse\", False))",
+      "        starts=metadata.query_start_loc[r:r+plan.fresh_requests+1]-cut"
+    ]
+  ]
+}

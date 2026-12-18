@@ -1,7 +1,0 @@
-[ 33%] Building CXX object CMakeFiles/oscar_bf16_clusters_cpu.dir/tmp/oscar-bf16-clusters-20261016/csrc/kernels/attention_cv_bf16_cluster4.cpp.o
-[ 33%] Building CXX object CMakeFiles/oscar_bf16_clusters_cpu.dir/probe.cpp.o
-[ 50%] Building CXX object CMakeFiles/oscar_bf16_clusters_cpu.dir/tmp/oscar-bf16-clusters-20261016/csrc/kernels/attention_cv_bf16_cluster16.cpp.o
-[ 66%] Building CXX object CMakeFiles/oscar_bf16_clusters_cpu.dir/tmp/oscar-bf16-clusters-20261016/csrc/kernels/attention_tasks.cpp.o
-[ 83%] Building CXX object CMakeFiles/oscar_bf16_clusters_cpu.dir/tmp/oscar-bf16-clusters-20261016/csrc/kernels/merge_lse.cpp.o
-[100%] Linking CXX executable oscar_bf16_clusters_cpu
-[100%] Built target oscar_bf16_clusters_cpu

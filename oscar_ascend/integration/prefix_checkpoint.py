@@ -9,8 +9,6 @@ Evidence: native scheduler.py:_mamba_block_aligned_split used CacheConfig's
 768 after OSCAR changed FULL to 2304; AscendMambaManager queries the LCM.
 Archive #37-49/#171: retain the existing prompt checkpoint with native pool
 references until its request is freed. Never copy or manufacture GDN states.
-Archive #179: a private offload restore can start inside a native state block.
-Materialize its next boundary before the running page can receive that hash.
 """
 
 from dataclasses import dataclass
@@ -158,28 +156,33 @@ def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
     policy = scheduler._oscar_prefix_checkpoint_policy
     computed = (request.num_computed_tokens + num_new_local_computed_tokens
                 + num_external_computed_tokens)
-    if num_new_tokens <= 0 or computed >= max(request.num_prompt_tokens, request.num_tokens - 1):
+    prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+    if num_new_tokens <= 0 or computed >= prefill_end:
         return None  # Preserve the original normal-decode exclusion.
     # Encoder scheduling has already constrained indivisible input spans;
     # do not apply a second, different splitter to those spans here.
     if getattr(request, "has_encoder_inputs", False):
         return None
+    # Mid-block resumption (e.g., preemption at an unaligned token count in
+    # kv_both mode where Ascend's consumer bypass skips native alignment):
+    # stop at the next GDN state-block boundary so cache_blocks never hashes
+    # a block whose recurrent state was skipped mid-chunk.
     if computed % policy.state_block_tokens:
-        # A private swap can restore any committed position, e.g. 25278.
-        # The kv_both consumer splitter returns early for a computed prefix.
-        # Crossing 25344 without stopping leaves the old running page holding
-        # state(25278), while MambaManager can hash it as state(25344).
-        # Finish that state block before moving to a later running page.
-        # A single real tail token may have native 1+K verifier padding; keep
-        # that complete window, whose speculative rows are not prompt work.
-        if request.num_tokens - computed <= 1:
-            return None
-        boundary = (computed // policy.state_block_tokens + 1) * policy.state_block_tokens
-        return min(num_new_tokens, boundary - computed)
+        next_state_boundary = (computed // policy.state_block_tokens + 1) * policy.state_block_tokens
+        if next_state_boundary < computed + num_new_tokens:
+            return next_state_boundary - computed
+        return None
     terminal = policy.terminal_position(request.num_tokens)
     if computed >= terminal:
         return None  # Keep native tail/state alignment after the joint checkpoint.
     end = computed + num_new_tokens
+    # Honor aligned shared-prefix junctions even on Chunk 2+ where kv_both's
+    # consumer bypass would otherwise skip native junction stops.
+    junction = int(getattr(request, "shared_prefix_boundary", 0) or 0)
+    if computed < junction < end and junction <= terminal:
+        aligned_junction = junction // policy.alignment_tokens * policy.alignment_tokens
+        if computed < aligned_junction < end:
+            return aligned_junction - computed
     if end >= terminal:
         return terminal - computed
     aligned_end = end // policy.alignment_tokens * policy.alignment_tokens

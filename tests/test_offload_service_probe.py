@@ -124,10 +124,10 @@ def test_geometry_requires_same_mamba_mode_on_every_worker():
         read_geometry("\n".join("KV_OFFLOAD_GEOMETRY " + json.dumps(value) for value in values))
 
 
-def swap_logs(version="1", missing_rank=None):
+def swap_logs(version="1", missing_rank=None, world_size=4):
     return "\n".join(
         f"KV_OFFLOAD_{event} request=req-a tokens=2307 rank={rank} generation=3 version={ver}{kind}"
-        for rank in range(4) if rank != missing_rank
+        for rank in range(world_size) if rank != missing_rank
         for event, ver, kind in (("SWAP_SAVE", "1", ""), ("RESTORE", version, " kind=swap")))
 
 
@@ -202,14 +202,18 @@ def test_service_probe_requires_generated_token_ids_not_only_text(monkeypatch):
         _request(None, {"served_model_name": "model"}, [1, 2], output_tokens=16, label="proof", timeout=5)
 
 
-def test_service_workflow_sizes_pressure_after_observing_baseline_and_preserves_geometry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_service_workflow_sizes_pressure_after_observing_baseline_and_preserves_geometry(tmp_path, monkeypatch, tp):
     """Fake only external services; exercise actual evidence readers and orchestration."""
     from contextlib import contextmanager
     from types import SimpleNamespace
     import tools.probe_kv_offload_service as probe
 
     root = Path(__file__).resolve().parents[1]
-    config_path = root / "configs/target.json"
+    target = json.loads((root / "configs/target.json").read_text())
+    target.update(tensor_parallel_size=tp, devices=list(range(max(tp, 4))))
+    config_path = tmp_path / "target.json"
+    config_path.write_text(json.dumps(target))
     launches = []
     completed_serial = []
     monkeypatch.setattr(probe, "target_env", lambda config: {})
@@ -231,7 +235,7 @@ def test_service_workflow_sizes_pressure_after_observing_baseline_and_preserves_
         log = directory / "server.log"
         observed = dict(geometry(mode), num_blocks=config.get("offload_probe_num_gpu_blocks", 600))
         log.write_text("\n".join("KV_OFFLOAD_GEOMETRY " + json.dumps(dict(observed, rank=rank))
-                                  for rank in range(4)) + "\n")
+                                  for rank in range(tp)) + "\n")
         yield SimpleNamespace(log=log, base_url="http://unit-test.invalid")
 
     def request(server, config, tokens, *, output_tokens, label, timeout):
@@ -241,12 +245,12 @@ def test_service_workflow_sizes_pressure_after_observing_baseline_and_preserves_
             events.append(pool_log([dict(row, request=label) for row in records]))
             completed_serial.append(label)
         elif "pressure" in label:
-            events.append(swap_logs().replace("req-a", label))
+            events.append(swap_logs(world_size=tp).replace("req-a", label))
         elif label == "prefix-first":
             events.append("KV_OFFLOAD_PREFIX_PUBLISHED request=prefix tokens=2304")
         elif label == "prefix-external":
             events.extend(f"KV_OFFLOAD_RESTORE request=prefix tokens=2304 kind=prefix rank={rank}"
-                          for rank in range(4))
+                          for rank in range(tp))
         with server.log.open("a") as stream:
             stream.write("\n".join(events) + "\n")
         return {"generated_token_ids": [tokens[0]] * output_tokens}

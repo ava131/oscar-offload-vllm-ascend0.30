@@ -1,4 +1,4 @@
-"""Real short TP4/MTP service offload acceptance; never a CPU substitute.
+"""Real short TP/MTP service offload acceptance; never a CPU substitute.
 
 Archive #27/#37-49/#127/#128/#157/#163/#171: verify external-prefix and
 active-request resume through actual HTTP generation and native preemption.
@@ -311,10 +311,11 @@ def run_probe(config_path: Path, output_dir: Path, *, request_timeout=300.0) -> 
         base = json.loads(config_path.read_text())
         if offload_options(base) is None:
             raise ServiceProbeError("explicit kv_offload.enabled configuration is required")
-        if (base.get("tensor_parallel_size") != 4 or base.get("data_parallel_size") != 1
+        world_size = base.get("tensor_parallel_size")
+        if (type(world_size) is not int or world_size <= 0 or base.get("data_parallel_size") != 1
                 or base.get("speculative_config", {}).get("num_speculative_tokens") != 3
                 or base.get("compilation_config", {}).get("cudagraph_mode") != "FULL_DECODE_ONLY"):
-            raise ServiceProbeError("probe requires the configured TP4/MTP3/FULL_DECODE_ONLY target")
+            raise ServiceProbeError("probe requires positive TP with DP1/MTP3/FULL_DECODE_ONLY")
         target_env(base)
         tokenizer = load_tokenizer(base["model"])
         with _probe_environment():
@@ -323,7 +324,7 @@ def run_probe(config_path: Path, output_dir: Path, *, request_timeout=300.0) -> 
                 config = _mode_config(base, mode)
                 directory = output_dir / mode
                 with _owned(config, directory / "baseline", arm["baseline"]) as server:
-                    geometry = read_geometry(server.log.read_text())
+                    geometry = read_geometry(server.log.read_text(), world_size)
                     arm["geometry"] = geometry
                     workload = pressure_workload(geometry, mode)
                     if workload["prompt_tokens"] + OUTPUT_TOKENS > config["max_model_len"]:
@@ -371,14 +372,14 @@ def run_probe(config_path: Path, output_dir: Path, *, request_timeout=300.0) -> 
                         arm["prefix"] = {"first": first, "external": second,
                                          "chunked_prompt_exceeds_budget": prompt_size > CHUNK_BUDGET,
                                          "committed_chunk_publications": publications,
-                                         "evidence": require_prefix_evidence(events)}
+                                         "evidence": require_prefix_evidence(events, world_size)}
                 atomic_json(result_path, report)
                 pressure = copy.deepcopy(config)
                 # none-mode native Mamba geometry depends on max_model_len.
                 # Keep every baseline setting except physical pool capacity.
                 pressure["offload_probe_num_gpu_blocks"] = plan["num_gpu_blocks"]
                 with _owned(pressure, directory / "pressure", arm["pressure"]) as server:
-                    observed = read_geometry(server.log.read_text())
+                    observed = read_geometry(server.log.read_text(), world_size)
                     if (observed["groups"] != geometry["groups"]
                             or observed["mamba_cache_mode"] != mode):
                         raise ServiceProbeError("pressure geometry differs from the measured baseline")
@@ -399,7 +400,7 @@ def run_probe(config_path: Path, output_dir: Path, *, request_timeout=300.0) -> 
                         stream.seek(offset)
                         events = stream.read().decode(errors="replace")
                     arm["pressure"]["requests"] = actual
-                    arm["pressure"]["swap_evidence"] = require_swap_evidence(events, before, after)
+                    arm["pressure"]["swap_evidence"] = require_swap_evidence(events, before, after, world_size)
                     mtp = evaluate_mtp_metrics(parse_mtp_metrics(before), parse_mtp_metrics(after))
                     if mtp["status"] != "passed":
                         raise ServiceProbeError("native MTP execution was not observed under offload pressure")

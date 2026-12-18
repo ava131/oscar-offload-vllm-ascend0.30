@@ -385,19 +385,21 @@ class StrictMemcacheTransport:
             self._failure = error
             raise error from exc
 
-    def _statuses(self, result: Any, keys: Sequence[str], operation: str, *, existence: bool = False) -> tuple[int, ...]:
+    def _statuses(self, result: Any, keys: Sequence[str], operation: str, *,
+                  existence: bool = False, allow_duplicate: bool = False) -> tuple[int, ...]:
         try:
             values = tuple(result)
         except (TypeError, ValueError):
             self._fail(TransferError(f"{operation}: expected one explicit status per key, got {result!r}"))
         if len(values) != len(keys):
             self._fail(TransferError(f"{operation}: expected {len(keys)} statuses, got {len(values)}"))
+        accepted = (0, 1) if existence else ((0, -3006) if allow_duplicate else (0,))
         invalid = [
             (key, value)
             for key, value in zip(keys, values)
             if isinstance(value, bool)
             or not isinstance(value, Integral)
-            or (int(value) not in (0, 1) if existence else int(value) != 0)
+            or int(value) not in accepted
         ]
         if invalid:
             self._fail(TransferError(f"{operation}: invalid/failed object statuses {invalid!r}"))
@@ -596,7 +598,8 @@ class StrictMemcacheTransport:
             lengths.append(segment.length)
         return addresses, lengths
 
-    def _transfer(self, objects: Sequence[TransferObject], *, load: bool) -> TransferReceipt:
+    def _transfer(self, objects: Sequence[TransferObject], *, load: bool,
+                  allow_duplicate: bool = False) -> TransferReceipt:
         method = "batch_get_into_layers" if load else "batch_put_from_layers"
         for batch in self._batches(objects):
             # SDK/watchdog use stays serial. put retains its outer operation
@@ -608,16 +611,16 @@ class StrictMemcacheTransport:
                 addresses = [item[0] for item in vectors]
                 lengths = [item[1] for item in vectors]
                 result = self._call(method, keys, addresses, lengths, COPY_G2L if load else COPY_L2G)
-                self._statuses(result, keys, method)
+                self._statuses(result, keys, method, allow_duplicate=allow_duplicate and not load)
         return TransferReceipt(tuple(obj.key for obj in objects), tuple(obj.nbytes for obj in objects))
 
-    def put(self, objects: Iterable[TransferObject]) -> TransferReceipt:
+    def put(self, objects: Iterable[TransferObject], *, allow_duplicate: bool = False) -> TransferReceipt:
         """Save complete objects. Caller synchronizes producers before entry."""
         with self._lock:
             self._healthy()
             objects = self._objects(objects)
             self._last_write_keys = frozenset(obj.key for obj in objects)
-            return self._transfer(objects, load=False)
+            return self._transfer(objects, load=False, allow_duplicate=allow_duplicate)
 
     def rollback_private_write(self, keys: Iterable[str]) -> tuple[bool, ...]:
         """Cleanup only an unpublished private write, preserving its failure.
