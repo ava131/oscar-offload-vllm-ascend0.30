@@ -7,12 +7,6 @@ __pycache__/
 build/
 dist/
 logs/
-!reports/vm/logs/
-!reports/vm/logs/**
-!reports/vm/guest/logs/
-!reports/vm/guest/logs/**
+reports/
 artifacts/
 references/
-reports/reference_fingerprints.json
-reports/vm-shortq/
-reports/vm-kv128/

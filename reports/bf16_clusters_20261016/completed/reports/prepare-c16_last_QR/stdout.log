@@ -1,9 +1,0 @@
-[TmSim]: Run in serial mode.
-[TmSim]: Run in serial mode.
-[TmSim]: Run in serial mode.
-[SUCCESS][CORE_0][pid 703720] exit success!
-[TmSim]: Run in serial mode.
-[SUCCESS][CORE_1][pid 703721] exit success!
-[SUCCESS][CORE_2][pid 703722] exit success!
-[SUCCESS][CORE_3][pid 703723] exit success!
-{"status":"prepared_only","attention_numerics":"not_run","tasks":1008}

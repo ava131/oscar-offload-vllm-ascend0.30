@@ -1,7 +1,0 @@
-{
-  "build": "passed",
-  "scope": "Lima CANN9.1 Ascend910B4 compiler-only VM",
-  "signature": "cc1c3534bba475ed8e2625e7166a792aec28ce16544003c41ed1ec26027ae5e3",
-  "device_completion": "not_run_by_this_build",
-  "report": "reports/vm/guest/reports/build.json"
-}

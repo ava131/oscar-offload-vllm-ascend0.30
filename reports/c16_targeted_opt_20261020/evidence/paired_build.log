@@ -1,7 +1,0 @@
-[ 16%] Building CXX object CMakeFiles/c16_tuned_paired_cpu.dir/tmp/oscar-c16-targeted-20261020/csrc/kernels/attention_cv_aligned_cluster16.cpp.o
-[ 33%] Building CXX object CMakeFiles/c16_tuned_paired_cpu.dir/probe.cpp.o
-[ 50%] Building CXX object CMakeFiles/c16_tuned_paired_cpu.dir/tmp/oscar-c16-targeted-20261020/csrc/kernels/attention_cv_aligned_cluster16_control.cpp.o
-[ 66%] Building CXX object CMakeFiles/c16_tuned_paired_cpu.dir/tmp/oscar-c16-targeted-20261020/csrc/kernels/attention_tasks.cpp.o
-[ 83%] Building CXX object CMakeFiles/c16_tuned_paired_cpu.dir/tmp/oscar-c16-targeted-20261020/csrc/kernels/merge_lse.cpp.o
-[100%] Linking CXX executable c16_tuned_paired_cpu
-[100%] Built target c16_tuned_paired_cpu
