@@ -325,6 +325,7 @@ class LayerState:
     key_mean_bf16: Any = None
     key_clip_ratio: float | None = None
     attention_counters: Any = None
+    is_identity_rotation: bool = False
 
 
 @dataclass(frozen=True)
@@ -564,6 +565,17 @@ class AscendRuntimeProvider:
             from .internal_breakdown import wrap_ops
             self.ops = wrap_ops(self.ops)
         self._ready = True
+        from .opt_log import BRANCH_TAG, emit_opt_once
+        emit_opt_once(
+            "OPT_SUITE_ACTIVE",
+            branch=BRANCH_TAG,
+            guard_copy_elim=True,
+            mtp_identity_bypass=True,
+            batch_page_zero=True,
+            mtp_fused_discard=True,
+            current_only_prepare_reuse=True,
+            host_fastpath=True,
+        )
 
     def get_impl_cls(self):
         from .integration.impl import OscarAttentionImpl
@@ -973,21 +985,28 @@ class AscendRuntimeProvider:
             rotation = rotations[name]
             rk = rotation.key_transposed.transpose(-1, -2)
             rv = rotation.inverse_value_transposed
+            canonical = canonical_rotation_name(name)
+            is_identity = (
+                canonical is None
+                and not rotation.hadamard
+                and self.config.get("experimental_official_math", False)
+            )
             self.layers[name] = LayerState(byte_raw, packed, spec, snapshots, wk, wv, tags,
                                           rk, rv, rotation.key_transposed, rotation.value_transposed,
                                           rotation.hadamard, blocks, workspace, self._cache_format,
                                           window_map, window_status,
-                                          self.hybrid_rotations[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]
+                                          self.hybrid_rotations[(str(runner.device), spec.head_size)][canonical]
                                           if self.config.get("experimental_hybrid_l1_decode", False)
                                           and not self.config.get("experimental_bf16_attention", False) else None,
-                                          self.bf16_rotations[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]
+                                          self.bf16_rotations[(str(runner.device), spec.head_size)][canonical]
                                           if self.config.get("experimental_bf16_attention", False) else None,
-                                          self.bf16_key_rotations[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]
+                                          self.bf16_key_rotations[(str(runner.device), spec.head_size)][canonical]
                                           if self.config.get("experimental_aligned_math",False) else None,
-                                          self.bf16_key_means[(str(runner.device), spec.head_size)][canonical_rotation_name(name)]
+                                          self.bf16_key_means[(str(runner.device), spec.head_size)][canonical]
                                           if self.config.get("experimental_official_math",False) else None,
                                           getattr(rotation, "key_clip_ratio", None),
-                                          self._attention_counters(name))
+                                          self._attention_counters(name),
+                                          is_identity)
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,

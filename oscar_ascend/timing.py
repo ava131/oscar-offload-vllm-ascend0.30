@@ -31,7 +31,20 @@ def _enabled(name: str) -> bool:
 
 
 def enabled() -> bool:
+    env = os.environ
+    if (env.get("OSCAR_TIMING", "0") == "0"
+            and env.get("OSCAR_PROFILER", "0") == "0"
+            and env.get("OSCAR_DEBUG_SYNC", "0") == "0"):
+        return False
     return _enabled("OSCAR_TIMING") or _enabled("OSCAR_PROFILER") or _enabled("OSCAR_DEBUG_SYNC")
+
+
+def any_active() -> bool:
+    """Fast O(1) predicate for hot-path callers before constructing phase dicts."""
+    return (enabled()
+            or diagnostic_timer.active()
+            or passive_timing.active()
+            or device_timing.active())
 
 
 def _write(record):

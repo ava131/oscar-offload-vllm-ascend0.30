@@ -108,7 +108,8 @@ def test_writer_crop_requires_live_prefill_with_complete_host_lengths():
     assert eager_write_extent(meta, 4, True) is None
 
 
-def test_final_inverse_rounds_only_after_fp32_merge_and_preserves_fixed_buffers():
+def test_final_inverse_rounds_only_after_fp32_merge_and_preserves_fixed_buffers(monkeypatch):
+    from oscar_ascend.integration import guard_diag
     w=workspace(n=1);s=state(w);s.rotation_v_bf16=torch.eye(256,dtype=torch.bfloat16)
     # Independent analytical 3+2 split case: FP32 weighted merge rounds to1,
     # while premature per-segment BF16 rounding yields1.0078125.
@@ -117,14 +118,18 @@ def test_final_inverse_rounds_only_after_fp32_merge_and_preserves_fixed_buffers(
     addresses=[b.data_ptr() for b in (w.query_input,w.query_rot_bf16,w.final_status,w.final_lse)]
     for value in (merged,torch.zeros_like(merged)):
         finalize_output(Ops(),s,value,torch.zeros(1,6),output)
-        guard_final_output(Ops(),s,1,capture=True)
         assert torch.equal(output,value.bfloat16())
         assert addresses==[b.data_ptr() for b in (w.query_input,w.query_rot_bf16,w.final_status,w.final_lse)]
-    s.rotation_v_bf16.fill_(float('nan'))
-    finalize_output(Ops(),s,merged,torch.zeros(1,6),output)
-    assert bool(w.final_status.ne(0).all())
-    with pytest.raises(RuntimeError,match='final inverse trap'):
-        guard_final_output(Ops(),s,1,capture=True)
+    monkeypatch.setenv("OSCAR_GUARD_HOST_SYNC", "1")
+    monkeypatch.setattr(guard_diag, "_ENABLED", None)
+    try:
+        s.rotation_v_bf16.fill_(float('nan'))
+        finalize_output(Ops(),s,merged,torch.zeros(1,6),output)
+        assert bool(w.final_status.ne(0).all())
+        with pytest.raises(RuntimeError,match='final inverse trap'):
+            guard_final_output(Ops(),s,1,capture=True)
+    finally:
+        monkeypatch.setattr(guard_diag, "_ENABLED", None)
 
 
 def test_official_current_buffers_cover_full_input_even_with_bounded_history_capacity():

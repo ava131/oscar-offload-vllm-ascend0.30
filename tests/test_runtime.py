@@ -796,9 +796,14 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
                               draft_index=1 if later_draft else 0), output)
     assert result is output and bool(torch.all(result == 7))
     if _official:
-        assert calls==["official_prepare","native_bf16_matmul","bf16_copy",
-            "native_bf16_matmul","native_bf16_matmul",_bf16_expected,"merge",
-            "native_bf16_inverse","final_copy","aligned_store","guard","guard"]
+        if os.environ.get("OSCAR_GUARD_HOST_SYNC") == "1":
+            assert calls==["official_prepare","native_bf16_matmul","bf16_copy",
+                "native_bf16_matmul","native_bf16_matmul",_bf16_expected,"merge",
+                "native_bf16_inverse","final_copy","aligned_store","guard","guard"]
+        else:
+            assert calls==["official_prepare","native_bf16_matmul",
+                "native_bf16_matmul","native_bf16_matmul",_bf16_expected,"merge",
+                "native_bf16_inverse","aligned_store"]
         return
     if _aligned:
         assert calls==["prepare","native_bf16_matmul","bf16_copy",_bf16_expected,"merge", "native_bf16_matmul","native_bf16_matmul","aligned_store","guard"]

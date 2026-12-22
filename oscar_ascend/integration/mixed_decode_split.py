@@ -89,15 +89,17 @@ def _slice_metadata(metadata,request_begin,request_end,token_begin,token_end,ori
         window_map=slice_window_map(metadata, request_begin, request_end),prepare_region=region)
 
 
-def guard_mixed_metadata(ops,workspace,metadata,plan,padded_tokens):
-    """The same per-layer device guards serve production and its short probe."""
+def guard_mixed_metadata(ops,workspace,metadata,plan,padded_tokens,*,official_math=False):
+    """Run device boundary/padding guards when in legacy or explicit trap-diag mode."""
+    from .guard_diag import guard_diag_enabled, run_status_guard
+    if official_math and not guard_diag_enabled():
+        return
     empty=workspace.store_status[:0].view(-1)
     # All checks remain on the device and precede any store. Never move a
     # sequence boundary to the CPU or hide a live trailing padding slot.
     starts=metadata.query_start_loc
     boundaries=torch.stack((starts[0],starts[plan.prefix_requests]-plan.prefix_tokens,
                             starts[metadata.num_reqs]-plan.actual_tokens))
-    from .guard_diag import run_status_guard
     run_status_guard(ops,'mixed_decode.boundaries',[("boundaries",(boundaries!=0).to(torch.int32)),
                                                     ("rotate",empty),("merge",empty),("store",empty)])
     if plan.actual_tokens<padded_tokens:
@@ -108,9 +110,10 @@ def guard_mixed_metadata(ops,workspace,metadata,plan,padded_tokens):
 
 def dispatch_mixed_decode(impl,layer,query,key,value,kv_cache,metadata,output,plan,*,prepare_reuse=False):
     state=impl.provider.layer_state(layer.layer_name);ops=impl.provider.ops
+    official_math=getattr(impl.provider,"config",{}).get("experimental_official_math",False)
     state.workspace.validate(query.shape[0],impl.num_heads,impl.num_kv_heads,impl.head_size)
-    guard_mixed_metadata(ops,state.workspace,metadata,plan,query.shape[0])
-    share_starts=prepare_reuse and impl.provider.config.get("experimental_official_math",False)
+    guard_mixed_metadata(ops,state.workspace,metadata,plan,query.shape[0],official_math=official_math)
+    share_starts=prepare_reuse and official_math
     for rb,re,tb,te,segment in (
         (0,plan.prefix_requests,0,plan.prefix_tokens,'short_prefix'),
         (plan.prefix_requests,metadata.num_reqs,plan.prefix_tokens,plan.actual_tokens,'long_suffix')):

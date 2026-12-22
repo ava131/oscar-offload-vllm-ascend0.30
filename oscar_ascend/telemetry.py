@@ -15,6 +15,11 @@ _lock=threading.Lock()
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 5.0
 
 
+def trace_active() -> bool:
+    """True only when worker trace emission is explicitly enabled."""
+    return bool(os.environ.get("OSCAR_TRACE_DIR"))
+
+
 def _record(event, fields):
     torch=sys.modules.get("torch")
     distributed=getattr(torch,"distributed",None)

@@ -21,15 +21,43 @@ from vllm.v1.attention.backend import AttentionImpl
 from .current_attention import (guard_current_slots, native_current_partial,
                                 suppress_current_source_tasks, use_native_current,
                                 write_current_partial)
-from .guard_diag import run_status_guard
-from .official_math import project_inputs
+from .guard_diag import guard_diag_enabled, run_status_guard
+from .official_math import _direct_inverse_input, project_inputs
 from .prepare_reuse import (can_reuse_prepare, invalidate_prepare_reuse,
                             mixed_prepare_eligible, prepare_views, registered_prepare_owner,
                             remember_prepared, reused_slots)
 from .runtime_api import OscarReadinessError, require_runtime
-from ..telemetry import emit_once, emit_throttled
-from ..timing import phase
+from ..opt_log import emit_opt_once
+from ..telemetry import emit_once, emit_throttled, trace_active
+from ..timing import _NOOP as _NOOP_PHASE, any_active as timing_any_active, phase
 from ..ops.cv_dispatch import CLUSTER_CV_OPS, select_cv_op
+
+
+def _log_forward_opt_milestones(layer_name, state, attn_metadata, tokens,
+                                is_prefill, direct_output):
+    if attn_metadata.capture_origin or attn_metadata.dummy_origin:
+        return
+    stage = "draft" if attn_metadata.is_draft else ("prefill" if is_prefill else "decode")
+    if getattr(state, "is_identity_rotation", False):
+        emit_opt_once(
+            "OPT_MTP_IDENTITY_BYPASS",
+            layer=layer_name,
+            tokens=tokens,
+            draft_index=attn_metadata.draft_index,
+            skipped_ops=5,
+            direct_output_write=direct_output,
+        )
+    else:
+        emit_opt_once(
+            "OPT_GUARD_COPY_ELIM",
+            layer=layer_name,
+            stage=stage,
+            tokens=tokens,
+            skipped_query_validate_copy=True,
+            skipped_output_validate_copy=True,
+            skipped_status_guards=True,
+            direct_output_inverse=direct_output,
+        )
 
 
 class OscarAttentionImpl(AttentionImpl):
@@ -142,14 +170,18 @@ class OscarAttentionImpl(AttentionImpl):
                 finally:
                     if not reuse_mixed:
                         invalidate_prepare_reuse(state.workspace)
-        timing_fields = {"stage": "draft" if attn_metadata.is_draft else
+        timing_on = timing_any_active()
+        diag_guard = guard_diag_enabled()
+        identity_bypass = official_math and getattr(state, "is_identity_rotation", False) and not diag_guard
+        timing_fields = ({"stage": "draft" if attn_metadata.is_draft else
                          ("prefill" if native_prefill_stage else "decode"),
                          "is_draft": attn_metadata.is_draft,
                          "draft_index": attn_metadata.draft_index,
                          "max_seq_len": attn_metadata.max_seq_len,
                          "max_query_len": attn_metadata.max_query_len}
+                         if timing_on else None)
         workspace = state.workspace
-        if getattr(attn_metadata, "mixed_split_segment", None) is not None:
+        if timing_on and getattr(attn_metadata, "mixed_split_segment", None) is not None:
             timing_fields["mixed_segment"] = attn_metadata.mixed_split_segment
         workspace.validate(n, h, hk, d)
         g = workspace.geometry
@@ -161,7 +193,7 @@ class OscarAttentionImpl(AttentionImpl):
                    (self.provider.config.get("experimental_mixed_decode_split", False) and
                     getattr(attn_metadata, "mixed_split_segment", None) in {"short_prefix", "long_suffix"}))):
             raise OscarReadinessError("CV split shape requires a qualified partition and original padded capacity")
-        else:
+        elif timing_on:
             timing_fields["cv_shape_tokens"] = split_tokens
         source_splits = g.splits_for_tokens(split_tokens)
         splits = 3 * source_splits
@@ -193,11 +225,11 @@ class OscarAttentionImpl(AttentionImpl):
             cached_slots = None
             tasks, positions, slot_output = (workspace.tasks[:task_count],
                                             workspace.positions[:n],workspace.slots[:n])
-        with phase("prepare", layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
-                   source_splits=source_splits, **timing_fields):
+        with (phase("prepare", layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
+                    source_splits=source_splits, **timing_fields) if timing_on else _NOOP_PHASE):
             q, k, v = project_inputs(
                 state, attn_metadata, query, key, value, h, hk, d,
-                allow_strided=(official_math and not native_current
+                allow_strided=(official_math and not identity_bypass and not native_current
                                and self.provider.config.get("experimental_strided_projection", False)))
             slots = attn_metadata.slot_mapping[:n] if cached_slots is None else cached_slots
             # #157: the metadata builder isolates only explicitly discarded
@@ -221,14 +253,14 @@ class OscarAttentionImpl(AttentionImpl):
             # Preserve CV task errors and padding. Only the healthy current
             # source has an empty KV interval; history/window still execute in
             # the same fused INT2 CV kernel. No path restores BF16 history.
-            with phase("current_source_suppress", layer=layer.layer_name, tokens=n,
-                       requests=attn_metadata.num_reqs, **timing_fields):
+            with (phase("current_source_suppress", layer=layer.layer_name, tokens=n,
+                        requests=attn_metadata.num_reqs, **timing_fields) if timing_on else _NOOP_PHASE):
                 suppress_current_source_tasks(tasks, n, hk, source_splits)
         if reuse_prepare and cached_slots is None:
             remember_prepared(workspace, attn_metadata, layer.layer_name,
                               prepare_geometry, prepare_stream, slots, prepare_context)
-        with phase("rotate", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,
-                   requests=attn_metadata.num_reqs, **timing_fields):
+        with (phase("rotate", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,
+                    requests=attn_metadata.num_reqs, **timing_fields) if timing_on else _NOOP_PHASE):
             # Frozen rotate_out remains the baseline; the shared candidate
             # preset explicitly selects the separately registered vector-Init path.
             rotate_name = ("rotate_vector_init_out" if self.provider.config.get(
@@ -286,9 +318,9 @@ class OscarAttentionImpl(AttentionImpl):
         request_args = (window_map,) if expected_format == REQUEST_FORMAT else ()
         request_attrs = ((state.snapshots.max_num_seqs, state.snapshots.position_bits)
                          if expected_format == REQUEST_FORMAT else ())
-        with phase("fia", layer=layer.layer_name, tokens=n, splits=source_splits,
-                   cube_cores=g.cube_cores, tasks=task_count, requests=attn_metadata.num_reqs,
-                   cv_operator=cv_name, **timing_fields):
+        with (phase("fia", layer=layer.layer_name, tokens=n, splits=source_splits,
+                    cube_cores=g.cube_cores, tasks=task_count, requests=attn_metadata.num_reqs,
+                    cv_operator=cv_name, **timing_fields) if timing_on else _NOOP_PHASE):
             cv_op = getattr(ops, cv_name)
             if cv_name == "attention_cv_aligned_cluster16_out" and os.environ.get("OSCAR_C16_BREAKDOWN_DIR"):
                 from .c16_breakdown import wrap
@@ -322,38 +354,54 @@ class OscarAttentionImpl(AttentionImpl):
             cumulative = attn_metadata.current_cumulative
             if not isinstance(cumulative, tuple) or not cumulative or cumulative[-1] != active:
                 raise OscarReadinessError("native CPU current lengths were not prepared for this step")
-            with phase("current_slot_guard", layer=layer.layer_name, tokens=active,
-                       requests=attn_metadata.num_reqs, **timing_fields):
+            with (phase("current_slot_guard", layer=layer.layer_name, tokens=active,
+                        requests=attn_metadata.num_reqs, **timing_fields) if timing_on else _NOOP_PHASE):
                 guard_current_slots(ops, workspace.merge_status, slots, active)
-            with phase("current_native_fia", layer=layer.layer_name, tokens=active,
-                       requests=attn_metadata.num_reqs, source_splits=source_splits, **timing_fields):
+            with (phase("current_native_fia", layer=layer.layer_name, tokens=active,
+                        requests=attn_metadata.num_reqs, source_splits=source_splits, **timing_fields) if timing_on else _NOOP_PHASE):
                 current_out, current_lse = native_current_partial(
                     q[:active], k[:active], v[:active], cumulative,
                     heads=h, kv_heads=hk, scale=self.scale)
                 write_current_partial(partial, partial_lse, current_out, current_lse,
                                       active, source_splits)
-        with phase("merge", layer=layer.layer_name, tokens=n, splits=splits,
-                   requests=attn_metadata.num_reqs, **timing_fields):
+        direct_output_write = False
+        with (phase("merge", layer=layer.layer_name, tokens=n, splits=splits,
+                    requests=attn_metadata.num_reqs, **timing_fields) if timing_on else _NOOP_PHASE):
             merged_bf16 = official_math and self.provider.config.get("experimental_merge_bf16_output", False)
-            merge_output = workspace.query_input[:n] if merged_bf16 else workspace.output[:n]
-            merge_op = ops.merge_lse_bf16_out if merged_bf16 else ops.merge_lse_out
-            merge_op(
-                partial.view(n * h, splits, d), partial_lse.view(n * h, splits),
-                merge_output.view(n * h, d), workspace.lse[:n].view(n * h),
-                workspace.merge_status[:n].view(n * h))
-            if official_math:
-                from .official_math import finalize_output, finalize_rounded_output
-                if merged_bf16:
-                    finalize_rounded_output(ops,state,merge_output,workspace.lse[:n],output)
-                else:
-                    finalize_output(ops,state,merge_output,workspace.lse[:n],output)
+            out_view = output.view(n, h, d)
+            direct_identity_merge = (
+                merged_bf16 and identity_bypass and out_view.is_contiguous()
+                and _direct_inverse_input(workspace.query_input[:n], out_view, torch)
+            )
+            if direct_identity_merge:
+                ops.merge_lse_bf16_out(
+                    partial.view(n * h, splits, d), partial_lse.view(n * h, splits),
+                    out_view.view(n * h, d), workspace.lse[:n].view(n * h),
+                    workspace.merge_status[:n].view(n * h))
+                direct_output_write = True
             else:
-                output.view(n, h, d).copy_(workspace.output[:n])
+                merge_output = workspace.query_input[:n] if merged_bf16 else workspace.output[:n]
+                merge_op = ops.merge_lse_bf16_out if merged_bf16 else ops.merge_lse_out
+                merge_op(
+                    partial.view(n * h, splits, d), partial_lse.view(n * h, splits),
+                    merge_output.view(n * h, d), workspace.lse[:n].view(n * h),
+                    workspace.merge_status[:n].view(n * h))
+                if official_math:
+                    from .official_math import finalize_output, finalize_rounded_output
+                    if merged_bf16:
+                        finalize_rounded_output(ops,state,merge_output,workspace.lse[:n],output)
+                    else:
+                        finalize_output(ops,state,merge_output,workspace.lse[:n],output,
+                                        copy_elision=self.provider.config.get(
+                                            "experimental_inverse_copy_elision", False))
+                    direct_output_write = not diag_guard and out_view.is_contiguous()
+                else:
+                    out_view.copy_(workspace.output[:n])
         # Read before write is essential for a chunk longer than the ring:
         # every query sees the previous exact window until attention completes.
         # Current K/V was read directly; only now publish the new physical data.
-        with phase("phase1_stores", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,
-                   requests=attn_metadata.num_reqs, **timing_fields):
+        with (phase("phase1_stores", layer=layer.layer_name, tokens=n, hadamard=state.hadamard,
+                    requests=attn_metadata.num_reqs, **timing_fields) if timing_on else _NOOP_PHASE):
             write_tokens = None
             if official_math and self.provider.config.get("experimental_skip_negative_slots"):
                 from .official_math import eager_write_extent
@@ -363,30 +411,36 @@ class OscarAttentionImpl(AttentionImpl):
                           window_map, self.provider.config,
                           rotated_kv=(attention_k,attention_v) if official_math else None,
                           eager_active_tokens=write_tokens)
-        with phase("status_guard", layer=layer.layer_name, tokens=n,
-                   requests=attn_metadata.num_reqs, **timing_fields):
-            run_status_guard(ops, f"forward:{layer.layer_name}",
-                             [("attention", statuses), ("rotate", workspace.rotate_status[:n]),
-                              ("merge", workspace.merge_status[:n]), ("store", workspace.store_status[:n])],
-                             capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
-            if official_math:
-                from .official_math import guard_final_output
-                guard_final_output(ops,state,n,
-                    capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
-        emit_once("attention_dispatched", key=(layer.layer_name, n, attn_metadata.max_query_len),
-                  layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
-                  max_query_len=attn_metadata.max_query_len,
-                  max_seq_len=attn_metadata.max_seq_len,
-                  source_splits=source_splits,
-                  cv_operator=cv_name, cache_format=expected_format,
-                  current_source="native_fia" if native_current else "ascendc_cv",
-                  capture_origin=attn_metadata.capture_origin,
-                  route="ascendc_int2_cv", device_completion="not_observed_here")
-        emit_throttled("attention_progress", key=layer.layer_name,
-                       layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
-                       max_query_len=attn_metadata.max_query_len,
-                       max_seq_len=attn_metadata.max_seq_len,
-                       cv_operator=cv_name, cache_format=expected_format,
-                       current_source="native_fia" if native_current else "ascendc_cv",
-                       route="ascendc_int2_cv", device_completion="not_observed_here")
+        if not official_math or diag_guard:
+            with (phase("status_guard", layer=layer.layer_name, tokens=n,
+                        requests=attn_metadata.num_reqs, **timing_fields) if timing_on else _NOOP_PHASE):
+                run_status_guard(ops, f"forward:{layer.layer_name}",
+                                 [("attention", statuses), ("rotate", workspace.rotate_status[:n]),
+                                  ("merge", workspace.merge_status[:n]), ("store", workspace.store_status[:n])],
+                                 capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
+                if official_math:
+                    from .official_math import guard_final_output
+                    guard_final_output(ops,state,n,
+                        capture=attn_metadata.capture_origin or attn_metadata.dummy_origin)
+        else:
+            _log_forward_opt_milestones(
+                layer.layer_name, state, attn_metadata, n, native_prefill_stage, direct_output_write
+            )
+        if trace_active():
+            emit_once("attention_dispatched", key=(layer.layer_name, n, attn_metadata.max_query_len),
+                      layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
+                      max_query_len=attn_metadata.max_query_len,
+                      max_seq_len=attn_metadata.max_seq_len,
+                      source_splits=source_splits,
+                      cv_operator=cv_name, cache_format=expected_format,
+                      current_source="native_fia" if native_current else "ascendc_cv",
+                      capture_origin=attn_metadata.capture_origin,
+                      route="ascendc_int2_cv", device_completion="not_observed_here")
+            emit_throttled("attention_progress", key=layer.layer_name,
+                           layer=layer.layer_name, tokens=n, requests=attn_metadata.num_reqs,
+                           max_query_len=attn_metadata.max_query_len,
+                           max_seq_len=attn_metadata.max_seq_len,
+                           cv_operator=cv_name, cache_format=expected_format,
+                           current_source="native_fia" if native_current else "ascendc_cv",
+                           route="ascendc_int2_cv", device_completion="not_observed_here")
         return output

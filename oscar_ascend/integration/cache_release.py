@@ -1,9 +1,242 @@
 """v0.30 host adapters for the perf branch's physical-page ABI (#17–20/#127–129)."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import prod
+from typing import Any
 
+from ..opt_log import emit_opt_once
 from .runtime_api import OscarReadinessError
+
+
+@dataclass(frozen=True)
+class _CoalescedPageSegment:
+    view: Any
+    fill: int
+    base_addr: int
+    payload_bytes: int
+    stride_bytes: int
+    storage_ptr: int
+
+
+@dataclass
+class _BatchPageZeroPlan:
+    raw_count: int
+    zero_segments: tuple[_CoalescedPageSegment, ...]
+    tag_segments: tuple[_CoalescedPageSegment, ...]
+    triton_enabled: bool = False
+    ids_pinned: Any = None
+    ids_gpu: Any = None
+    id_cap: int = 0
+    zero_addrs: Any = None
+    zero_sizes_i32: Any = None
+    zero_strides_i32: Any = None
+    zero_max_chunks: int = 0
+    zero_blk_size: int = 0
+    zero_kernel: Any = None
+    tag_addrs: Any = None
+    tag_sizes_i64: Any = None
+    tag_strides_i64: Any = None
+    tag_max_chunks: int = 0
+    tag_blk_size: int = 512
+    tag_kernel: Any = None
+    get_vector_cores: Any = None
+
+
+_TRITON_TAG_KERNEL = None
+
+
+def _get_triton_tag_kernel():
+    global _TRITON_TAG_KERNEL
+    if _TRITON_TAG_KERNEL is not None:
+        return _TRITON_TAG_KERNEL
+    from vllm.triton_utils import tl, triton
+
+    @triton.jit
+    def _fill_oscar_tags_neg1_kernel(
+        seg_addrs_ptr,
+        seg_page_elems_ptr,
+        seg_page_strides_ptr,
+        block_ids_ptr,
+        n_blocks,
+        N_SEGS: tl.constexpr,
+        MAX_CHUNKS: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        GRID_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        work_per_block = N_SEGS * MAX_CHUNKS
+        total_work = n_blocks * work_per_block
+        for work_idx in range(pid, total_work, GRID_SIZE):
+            block_index = work_idx // work_per_block
+            remainder = work_idx % work_per_block
+            seg_index = remainder // MAX_CHUNKS
+            chunk_index = remainder % MAX_CHUNKS
+            page_elems = tl.load(seg_page_elems_ptr + seg_index)
+            base_col = chunk_index * BLOCK_SIZE
+            if base_col < page_elems:
+                block_id = tl.load(block_ids_ptr + block_index).to(tl.int64)
+                seg_addr = tl.load(seg_addrs_ptr + seg_index)
+                ptr = tl.cast(seg_addr, tl.pointer_type(tl.int64))
+                page_stride_el = tl.load(seg_page_strides_ptr + seg_index).to(tl.int64)
+                cols = base_col.to(tl.int64) + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+                mask = cols < page_elems
+                tl.store(
+                    ptr + block_id * page_stride_el + cols,
+                    tl.full([BLOCK_SIZE], -1, dtype=tl.int64),
+                    mask=mask,
+                )
+
+    _TRITON_TAG_KERNEL = _fill_oscar_tags_neg1_kernel
+    return _TRITON_TAG_KERNEL
+
+
+def _make_flat_segment(torch, tensor, fill: int, blocks: int) -> _CoalescedPageSegment | None:
+    page0 = tensor[0]
+    if not page0.is_contiguous():
+        return None
+    el = tensor.element_size()
+    payload_bytes = page0.numel() * el
+    stride_bytes = tensor.stride(0) * el
+    if payload_bytes <= 0 or stride_bytes < payload_bytes:
+        return None
+    storage = tensor.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    base_addr = tensor.data_ptr()
+    offset_bytes = base_addr - storage_ptr
+    if fill == 0:
+        owner_u8 = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+            storage, 0, (storage.nbytes(),), (1,)
+        )
+        view = owner_u8.as_strided((blocks, payload_bytes), (stride_bytes, 1), offset_bytes)
+    elif fill == -1 and tensor.dtype == torch.int64 and offset_bytes % 8 == 0 and stride_bytes % 8 == 0:
+        owner_i64 = torch.empty(0, dtype=torch.int64, device=tensor.device).set_(
+            storage, 0, (storage.nbytes() // 8,), (1,)
+        )
+        view = owner_i64.as_strided((blocks, payload_bytes // 8), (stride_bytes // 8, 1), offset_bytes // 8)
+    else:
+        view = tensor
+    return _CoalescedPageSegment(
+        view=view,
+        fill=fill,
+        base_addr=base_addr,
+        payload_bytes=payload_bytes,
+        stride_bytes=stride_bytes,
+        storage_ptr=storage_ptr,
+    )
+
+
+def _coalesce_segments(torch, components, blocks: int) -> list[_CoalescedPageSegment] | None:
+    merged: list[_CoalescedPageSegment] = []
+    for tensor, fill in components:
+        seg = _make_flat_segment(torch, tensor, fill, blocks)
+        if seg is None:
+            return None
+        if merged:
+            prev = merged[-1]
+            if (prev.fill == seg.fill == 0
+                    and prev.storage_ptr == seg.storage_ptr
+                    and prev.stride_bytes == seg.stride_bytes
+                    and prev.base_addr + prev.payload_bytes == seg.base_addr
+                    and prev.payload_bytes + seg.payload_bytes <= prev.stride_bytes):
+                combined_bytes = prev.payload_bytes + seg.payload_bytes
+                storage = tensor.untyped_storage()
+                owner_u8 = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+                    storage, 0, (storage.nbytes(),), (1,)
+                )
+                offset_bytes = prev.base_addr - prev.storage_ptr
+                view = owner_u8.as_strided((blocks, combined_bytes), (prev.stride_bytes, 1), offset_bytes)
+                merged[-1] = _CoalescedPageSegment(
+                    view=view,
+                    fill=0,
+                    base_addr=prev.base_addr,
+                    payload_bytes=combined_bytes,
+                    stride_bytes=prev.stride_bytes,
+                    storage_ptr=prev.storage_ptr,
+                )
+                continue
+        merged.append(seg)
+    return merged
+
+
+def _build_batch_zero_plan(runner, components, blocks: int) -> _BatchPageZeroPlan | None:
+    import torch
+
+    if not components or blocks <= 0:
+        return None
+    coalesced = _coalesce_segments(torch, components, blocks)
+    if coalesced is None:
+        return None
+    zero_segs = tuple(s for s in coalesced if s.fill == 0)
+    tag_segs = tuple(s for s in coalesced if s.fill == -1)
+    if len(zero_segs) + len(tag_segs) != len(coalesced):
+        return None
+    plan = _BatchPageZeroPlan(
+        raw_count=len(components),
+        zero_segments=zero_segs,
+        tag_segments=tag_segs,
+    )
+    device = components[0][0].device
+    if device.type != "npu":
+        return plan
+    if any(s.payload_bytes % 4 != 0 or s.stride_bytes % 4 != 0 for s in zero_segs):
+        return plan
+    if any(s.payload_bytes % 8 != 0 or s.stride_bytes % 8 != 0 or s.base_addr % 8 != 0 for s in tag_segs):
+        return plan
+    try:
+        from vllm.utils.math_utils import largest_power_of_2_divisor
+        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+        from vllm_ascend.worker.utils import _zero_kv_blocks_kernel
+        tag_kernel = _get_triton_tag_kernel() if tag_segs else None
+    except Exception:
+        return plan
+
+    cap = max(blocks, 64)
+    pin_memory = bool(getattr(runner, "pin_memory", False))
+    plan.id_cap = cap
+    plan.ids_pinned = torch.empty(cap, dtype=torch.int64, pin_memory=pin_memory)
+    plan.ids_gpu = torch.empty(cap, dtype=torch.int64, device=device)
+    plan.get_vector_cores = get_vectorcore_num
+
+    if zero_segs:
+        sizes_i32 = [s.payload_bytes // 4 for s in zero_segs]
+        strides_i32 = [s.stride_bytes // 4 for s in zero_segs]
+        blk_size = min(min(largest_power_of_2_divisor(sz) for sz in sizes_i32), 8192)
+        if blk_size < 16:
+            return plan
+        plan.zero_addrs = torch.tensor([s.base_addr for s in zero_segs], dtype=torch.uint64, device=device)
+        plan.zero_sizes_i32 = torch.tensor(sizes_i32, dtype=torch.int64, device=device)
+        plan.zero_strides_i32 = torch.tensor(strides_i32, dtype=torch.int64, device=device)
+        plan.zero_blk_size = blk_size
+        plan.zero_max_chunks = max(sizes_i32) // blk_size
+        plan.zero_kernel = _zero_kv_blocks_kernel
+
+    if tag_segs:
+        sizes_i64 = [s.payload_bytes // 8 for s in tag_segs]
+        strides_i64 = [s.stride_bytes // 8 for s in tag_segs]
+        tag_blk = 512
+        plan.tag_addrs = torch.tensor([s.base_addr for s in tag_segs], dtype=torch.uint64, device=device)
+        plan.tag_sizes_i64 = torch.tensor(sizes_i64, dtype=torch.int64, device=device)
+        plan.tag_strides_i64 = torch.tensor(strides_i64, dtype=torch.int64, device=device)
+        plan.tag_blk_size = tag_blk
+        plan.tag_max_chunks = (max(sizes_i64) + tag_blk - 1) // tag_blk
+        plan.tag_kernel = tag_kernel
+
+    plan.triton_enabled = True
+    return plan
+
+
+def _contiguous_runs(page_ids: tuple[int, ...]) -> tuple[tuple[int, int], ...]:
+    ordered = sorted(page_ids)
+    runs: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for pid in ordered[1:]:
+        if pid == prev + 1:
+            prev = pid
+        else:
+            runs.append((start, prev + 1))
+            start = prev = pid
+    runs.append((start, prev + 1))
+    return tuple(runs)
 
 
 def init_release_zero_meta(runner, original, layers):
@@ -27,6 +260,17 @@ def init_release_zero_meta(runner, original, layers):
     finally:
         runner.runner_only_attn_layers = previous
     runner._oscar_zero_components = tuple(components)
+    plan = _build_batch_zero_plan(runner, components, blocks)
+    runner._oscar_zero_plan = plan
+    if plan is not None:
+        emit_opt_once(
+            "OPT_BATCH_PAGE_ZERO_READY",
+            layers=len(layers),
+            raw_components=plan.raw_count,
+            coalesced_zero_segs=len(plan.zero_segments),
+            tag_segs=len(plan.tag_segments),
+            backend="triton" if plan.triton_enabled else "coalesced_slice",
+        )
     return result
 
 
@@ -44,9 +288,98 @@ def zero_release_cache_blocks(runner, block_ids, original):
         raise OscarReadinessError("OSCAR zero page ID exceeds physical pool")
     unique_ids = tuple(dict.fromkeys(block_ids))
     result = original(runner, block_ids)
-    # Clear each physical page via its contiguous slice instead of index_fill_
-    # on a strided multi-page KV pool view (avoids temporary device allocations
-    # and non-contiguous index_fill_ overhead/restrictions on NPU).
+    plan: _BatchPageZeroPlan | None = getattr(runner, "_oscar_zero_plan", None)
+    n_pages = len(unique_ids)
+    legacy_launches = len(components) * n_pages
+
+    if plan is not None and plan.triton_enabled:
+        import torch
+
+        if n_pages > plan.id_cap:
+            plan.id_cap = n_pages * 2
+            pin_memory = bool(getattr(runner, "pin_memory", False))
+            plan.ids_pinned = torch.empty(plan.id_cap, dtype=torch.int64, pin_memory=pin_memory)
+            plan.ids_gpu = torch.empty(plan.id_cap, dtype=torch.int64, device=plan.ids_gpu.device)
+        plan.ids_pinned[:n_pages].copy_(torch.tensor(unique_ids, dtype=torch.int64))
+        idx = plan.ids_gpu[:n_pages]
+        idx.copy_(plan.ids_pinned[:n_pages], non_blocking=True)
+        vcores = int(plan.get_vector_cores())
+        launches = 0
+        if plan.zero_segments:
+            n_segs = len(plan.zero_segments)
+            total_work = n_pages * n_segs * plan.zero_max_chunks
+            grid = min(total_work, vcores) if total_work > 0 else 0
+            if grid > 0:
+                plan.zero_kernel[(grid,)](
+                    plan.zero_addrs,
+                    plan.zero_sizes_i32,
+                    idx,
+                    n_pages,
+                    plan.zero_strides_i32,
+                    N_SEGS=n_segs,
+                    MAX_CHUNKS=plan.zero_max_chunks,
+                    BLOCK_SIZE=plan.zero_blk_size,
+                    GRID_SIZE=grid,
+                )
+                launches += 1
+        if plan.tag_segments:
+            n_tsegs = len(plan.tag_segments)
+            total_twork = n_pages * n_tsegs * plan.tag_max_chunks
+            tgrid = min(total_twork, vcores) if total_twork > 0 else 0
+            if tgrid > 0:
+                plan.tag_kernel[(tgrid,)](
+                    plan.tag_addrs,
+                    plan.tag_sizes_i64,
+                    plan.tag_strides_i64,
+                    idx,
+                    n_pages,
+                    N_SEGS=n_tsegs,
+                    MAX_CHUNKS=plan.tag_max_chunks,
+                    BLOCK_SIZE=plan.tag_blk_size,
+                    GRID_SIZE=tgrid,
+                )
+                launches += 1
+        emit_opt_once(
+            "OPT_BATCH_PAGE_ZERO_EXEC",
+            pages=n_pages,
+            launches=launches,
+            legacy_launches=legacy_launches,
+            saved_launches=max(0, legacy_launches - launches),
+            backend="triton",
+        )
+        return result
+
+    if plan is not None:
+        runs = _contiguous_runs(unique_ids)
+        launches = 0
+        for seg in (*plan.zero_segments, *plan.tag_segments):
+            dense_pages = seg.payload_bytes == seg.stride_bytes
+            if dense_pages:
+                for start, end in runs:
+                    span = seg.view[start:end]
+                    if seg.fill == 0:
+                        span.zero_()
+                    else:
+                        span.fill_(seg.fill)
+                    launches += 1
+            else:
+                for page_id in unique_ids:
+                    page = seg.view[page_id]
+                    if seg.fill == 0:
+                        page.zero_()
+                    else:
+                        page.fill_(seg.fill)
+                    launches += 1
+        emit_opt_once(
+            "OPT_BATCH_PAGE_ZERO_EXEC",
+            pages=n_pages,
+            launches=launches,
+            legacy_launches=legacy_launches,
+            saved_launches=max(0, legacy_launches - launches),
+            backend="coalesced_slice",
+        )
+        return result
+
     for tensor, fill in components:
         for page_id in unique_ids:
             page = tensor[page_id]

@@ -64,11 +64,12 @@ def _validate_model(model, context, flags, groups):
     if not supports_first_draft_current_only(config):
         _fail("requires ordinary eager padded nonparallel Qwen3.5 MTP with PCP/DCP=1")
     parallel = config.parallel_config
-    for name in ("data_parallel_size", "pipeline_parallel_size"):
-        if type(getattr(parallel, name, None)) is not int or getattr(parallel, name) != 1:
-            _fail("requires DP=PP=1")
+    dp = getattr(parallel, "data_parallel_size", None)
+    pp = getattr(parallel, "pipeline_parallel_size", None)
+    if type(dp) is not int or dp <= 0 or type(pp) is not int or pp != 1:
+        _fail("requires DP>=1 and PP=1")
     tp = getattr(parallel, "tensor_parallel_size", None)
-    if type(tp) is not int or tp <= 0 or groups != (1, 1, tp):
+    if type(tp) is not int or tp <= 0 or groups != (dp, 1, tp):
         _fail("native DP/PP/TP groups differ from the model configuration")
     release = flags.keys() == set(_RELEASE_FALSE_FLAGS)
     if (not release and flags.keys() != set(_NATIVE_FALSE_FLAGS)) or any(value is not False for value in flags.values()):
@@ -115,6 +116,9 @@ def _validate_model(model, context, flags, groups):
 
 
 def _tail_slot_guard(provider, slots, begin, end):
+    from .guard_diag import guard_diag_enabled
+    if not guard_diag_enabled():
+        return
     import torch
     if slots.device.type != "npu" or slots.dtype not in (torch.int32, torch.int64):
         _fail("tail-slot guard requires the real NPU slot buffer")
@@ -194,6 +198,16 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
         result = original(model, **call)
         if result.ndim != 2 or result.shape != (b, hidden.shape[1]):
             _fail("dense Qwen3.5 MTP returned an unexpected hidden-state shape")
+        from .guard_diag import guard_diag_enabled
+        from ..opt_log import emit_opt_once
+        emit_opt_once(
+            "OPT_MTP_COMPACT",
+            draft_index=rows[0].draft_index,
+            padded_tokens=n,
+            compacted_tokens=b,
+            dp_size=groups[0] if groups else 1,
+            skipped_tail_guard=not guard_diag_enabled(),
+        )
         # Native later consumers are arange(B) and hidden[:B] (1299/1332).
         # No re-expansion to N is required without SP/DP/graph gather paths.
         return result

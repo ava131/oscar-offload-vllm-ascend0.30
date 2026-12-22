@@ -29,6 +29,10 @@ def _rotation_out(state, name, value, target, torch, *, inverse=False):
             or matrix.device != value.device or value.shape[1] % heads):
         raise OscarReadinessError(f"official per-head {name} differs from local KV/GQA geometry")
     group = value.shape[1] // heads
+    if value.shape[0] == 1 and value.is_contiguous() and target.is_contiguous():
+        rot = matrix.transpose(1, 2) if inverse else matrix
+        torch.bmm(value.view(heads, group, dim), rot, out=target.view(heads, group, dim))
+        return
     for head in range(heads):
         rotation = matrix[head].T if inverse else matrix[head]
         selection = slice(head * group, (head + 1) * group)
@@ -91,18 +95,42 @@ def _center_key(state, key, torch):
 
 def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
     import torch
+    from .guard_diag import guard_diag_enabled
     workspace = state.workspace
     n, h, dim = query.shape
     qbuf, kbuf, vbuf = (workspace.query_rot_bf16, workspace.key_rot_bf16,
                         workspace.value_rot_bf16)
     if any(buffer is None or buffer.shape[0] < n for buffer in (qbuf, kbuf, vbuf)):
         raise OscarReadinessError("official rotation requires full current-step buffers before profiling")
-    qr = workspace.query_input[:n] if current_only else workspace.query_rot[:n]
-    if qr.shape != query.shape:
-        raise OscarReadinessError("official rotated query capacity differs")
-    _rotation_out(state, "rotation_k_bf16", query, qbuf[:n], torch)
-    ops.copy_validate_bf16_query_out(qbuf[:n], slots, qr, workspace.rotate_status[:n],
-                                     workspace.geometry.cube_cores)
+    if getattr(state, "is_identity_rotation", False) and not guard_diag_enabled():
+        qr = query if query.is_contiguous() else workspace.projection(query, workspace.query_input, n, h, dim)
+        kr = key if key.is_contiguous() else workspace.projection(key, workspace.key_input, n, key.shape[1], dim)
+        vr = value if value.is_contiguous() else workspace.projection(value, workspace.value_input, n, value.shape[1], dim)
+        return qr, kr, vr
+    diag = guard_diag_enabled()
+    if current_only:
+        qr = workspace.query_input[:n]
+        if qr.shape != query.shape:
+            raise OscarReadinessError("official rotated query capacity differs")
+        if diag:
+            _rotation_out(state, "rotation_k_bf16", query, qbuf[:n], torch)
+            ops.copy_validate_bf16_query_out(qbuf[:n], slots, qr, workspace.rotate_status[:n],
+                                             workspace.geometry.cube_cores)
+        elif _direct_inverse_input(query, qr, torch):
+            _rotation_out(state, "rotation_k_bf16", query, qr, torch)
+        else:
+            qr = qbuf[:n]
+            _rotation_out(state, "rotation_k_bf16", query, qr, torch)
+    else:
+        qr = workspace.query_rot[:n]
+        if qr.shape != query.shape:
+            raise OscarReadinessError("official rotated query capacity differs")
+        if diag:
+            _rotation_out(state, "rotation_k_bf16", query, qbuf[:n], torch)
+            ops.copy_validate_bf16_query_out(qbuf[:n], slots, qr, workspace.rotate_status[:n],
+                                             workspace.geometry.cube_cores)
+        else:
+            _rotation_out(state, "rotation_k_bf16", query, qr, torch)
     _rotation_out(state, "rotation_k_bf16", _center_key(state, key, torch), kbuf[:n], torch)
     _rotation_out(state, "rotation_v_bf16", value, vbuf[:n], torch)
     return qr, kbuf[:n], vbuf[:n]
@@ -162,13 +190,13 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
 
 
 def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
-    """Consume the sole post-merge BF16 round without another tensor copy.
+    """Apply post-merge BF16 inverse rotation directly into caller output.
 
-    Archive #145/#164 and D.4: the inverse and its validation still run in the
-    original order using the fixed workspace. This accepts only a disjoint
-    BF16 input; it never changes the inverse output address during replay.
+    Retains the legacy scratch+validate copy only when explicit trap-diagnostic
+    guard mode (OSCAR_GUARD_HOST_SYNC=1) is active.
     """
     import torch
+    from .guard_diag import guard_diag_enabled
     n, h, dim = rounded.shape
     workspace = state.workspace
     if workspace.final_status is None or workspace.query_rot_bf16.shape[0] < n:
@@ -179,8 +207,20 @@ def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
         raise OscarReadinessError("official inverse destination requires contiguous BF16")
     if not _direct_inverse_input(rounded, inverse, torch):
         raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
+    target_out = output.view(n, h, dim)
+    if getattr(state, "is_identity_rotation", False) and not guard_diag_enabled():
+        if target_out.data_ptr() != rounded.data_ptr():
+            target_out.copy_(rounded)
+        return
+    if not guard_diag_enabled():
+        if target_out.is_contiguous() and _direct_inverse_input(rounded, target_out, torch):
+            _rotation_out(state, "rotation_v_bf16", rounded, target_out, torch, inverse=True)
+            return
+        _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
+        target_out.copy_(inverse)
+        return
     _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
-    ops.copy_validate_current_out(inverse, lse.view(n, h, 1), output.view(n, h, dim),
+    ops.copy_validate_current_out(inverse, lse.view(n, h, 1), target_out,
                                   workspace.final_lse[:n], workspace.final_status[:n])
 
 

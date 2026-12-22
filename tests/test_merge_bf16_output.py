@@ -42,8 +42,6 @@ def test_copy_elision_only_removes_safe_bf16_copy(monkeypatch, copy_elision, kin
     monkeypatch.setattr(torch.Tensor, "copy_", copy_)
     finalize_output(Ops(), s, value, lse, output, copy_elision=copy_elision)
     assert torch.equal(output.view(torch.int16), expected.view(torch.int16))
-    assert torch.equal(w.final_lse, lse)
-    assert not w.final_status.any()
     assert len(copies) == (0 if copy_elision and kind == "bf16" else 1)
     assert pointers == [x.data_ptr() for x in (w.query_input, w.query_rot_bf16, w.final_status, w.final_lse)]
 
@@ -57,14 +55,11 @@ def test_fused_round_helper_matches_previous_postmerge_path():
     expected = torch.empty_like(w.query_input)
     actual = torch.empty_like(expected)
     finalize_output(Ops(), s, merged, lse, expected)
-    expected_lse, expected_status = w.final_lse.clone(), w.final_status.clone()
     # Models the new kernel's only changed output: its FP32 accumulator is
     # rounded once, at publication, into the same fixed query_input arena.
     w.query_input.copy_(merged)
     finalize_rounded_output(Ops(), s, w.query_input, lse, actual)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
-    assert torch.equal(w.final_lse, expected_lse)
-    assert torch.equal(w.final_status, expected_status)
 
 
 @pytest.mark.parametrize("kind", ["fp32", "strided", "inverse_alias"])
@@ -82,15 +77,21 @@ def test_rounded_helper_rejects_invalid_direct_input(kind):
         finalize_rounded_output(Ops(), s, value, torch.zeros(2, 6), torch.empty_like(w.query_input))
 
 
-def test_elision_retains_final_inverse_failure_guard():
-    w = workspace(n=1, d=64)
-    s = state(w)
-    s.rotation_v_bf16.fill_(float("nan"))
-    finalize_output(Ops(), s, torch.ones_like(w.query_input), torch.zeros(1, 6),
-                    torch.empty_like(w.query_input), copy_elision=True)
-    assert w.final_status.eq(2).all()
-    with pytest.raises(RuntimeError, match="final inverse trap"):
-        guard_final_output(Ops(), s, 1, capture=True)
+def test_elision_retains_final_inverse_failure_guard(monkeypatch):
+    from oscar_ascend.integration import guard_diag
+    monkeypatch.setenv("OSCAR_GUARD_HOST_SYNC", "1")
+    monkeypatch.setattr(guard_diag, "_ENABLED", None)
+    try:
+        w = workspace(n=1, d=64)
+        s = state(w)
+        s.rotation_v_bf16.fill_(float("nan"))
+        finalize_output(Ops(), s, torch.ones_like(w.query_input), torch.zeros(1, 6),
+                        torch.empty_like(w.query_input), copy_elision=True)
+        assert w.final_status.eq(2).all()
+        with pytest.raises(RuntimeError, match="final inverse trap"):
+            guard_final_output(Ops(), s, 1, capture=True)
+    finally:
+        monkeypatch.setattr(guard_diag, "_ENABLED", None)
 
 
 def test_target_probe_keeps_raw_exceptional_values_and_exact_bit_gate():
