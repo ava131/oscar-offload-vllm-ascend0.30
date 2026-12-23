@@ -186,8 +186,11 @@ class TestOptLogAndVerificationScript(unittest.TestCase):
     def test_check_oscar_opt_logs_parses_full_multiworker_server_log(self) -> None:
         sample_log = "\n".join([
             "INFO 12-22 16:30:01 [engine.py:120] Starting vLLM engine...",
-            "[oscar-opt] OPT_SUITE_ACTIVE pid=1001 branch=oscar-optimize-gemini guard_copy_elim=true mtp_identity_bypass=true batch_page_zero=true mtp_fused_discard=true current_only_prepare_reuse=true host_fastpath=true",
-            "[oscar-opt] OPT_SUITE_ACTIVE pid=1002 branch=oscar-optimize-gemini guard_copy_elim=true mtp_identity_bypass=true batch_page_zero=true mtp_fused_discard=true current_only_prepare_reuse=true host_fastpath=true",
+            "[oscar-opt] OPT_SUITE_ACTIVE pid=1001 branch=oscar-optimize-gemini guard_copy_elim=true mtp_identity_bypass=true batch_page_zero=true mtp_fused_discard=true current_only_prepare_reuse=true host_fastpath=true cpp_kernels_v2=true wv_weight_fusion=true qk_fused_rotation=true",
+            "[oscar-opt] OPT_SUITE_ACTIVE pid=1002 branch=oscar-optimize-gemini guard_copy_elim=true mtp_identity_bypass=true batch_page_zero=true mtp_fused_discard=true current_only_prepare_reuse=true host_fastpath=true cpp_kernels_v2=true wv_weight_fusion=true qk_fused_rotation=true",
+            "[oscar-opt] OPT_CPP_KERNELS_V2 pid=1001 kernel_opt_level=2 unpack_fast=true task_min_tile_align=true empty_split_shortcircuit=true merge_batched_dma=true quant_recip_mul=true",
+            "[oscar-opt] OPT_WV_WEIGHT_FUSION pid=1001 fused_layers=16 target_layers=16 npu_weight_formats=29 saved_cube_gemms_per_step=16",
+            "[oscar-opt] OPT_QK_FUSED_ROTATION pid=1001 tokens=4 combined_rows=28 v_pre_rotated=true backend=triton",
             "[oscar-opt] OPT_BATCH_PAGE_ZERO_READY pid=1001 layers=17 raw_components=68 coalesced_zero_segs=34 tag_segs=17 backend=triton",
             "[oscar-opt] OPT_BATCH_PAGE_ZERO_EXEC pid=1001 pages=29 launches=2 legacy_launches=1972 saved_launches=1970 backend=triton",
             "[oscar-opt] OPT_CURRENT_ONLY_PREPARE_REUSE pid=1001 layer=model.layers.7.self_attn.attn fresh_tokens=2048 fresh_requests=1 skipped_prepare_kernel=true",
@@ -213,6 +216,8 @@ class TestOptLogAndVerificationScript(unittest.TestCase):
             human_text = out_buf.getvalue()
             self.assertIn("✅ 优化分支已生效", human_text)
             self.assertIn("单次省 1970 次", human_text)
+            self.assertIn("kernel_opt_level=2", human_text)
+            self.assertIn("每步省 16 次 Cube GEMM", human_text)
 
             json_buf = io.StringIO()
             with patch("sys.stdout", json_buf):
@@ -221,7 +226,7 @@ class TestOptLogAndVerificationScript(unittest.TestCase):
             parsed = json.loads(json_buf.getvalue())
             self.assertTrue(parsed["effective"])
             self.assertEqual(parsed["worker_pids"], [1001, 1002])
-            self.assertEqual(parsed["total_opt_lines"], 9)
+            self.assertEqual(parsed["total_opt_lines"], 12)
             statuses = {item["id"]: item["status"] for item in parsed["items"]}
             for key in (
                 "suite_active",
@@ -230,6 +235,9 @@ class TestOptLogAndVerificationScript(unittest.TestCase):
                 "current_only_prepare_reuse",
                 "mtp_identity_bypass",
                 "mtp_fused_and_compact",
+                "cpp_kernels_v2",
+                "wv_weight_fusion",
+                "qk_fused_rotation",
             ):
                 self.assertEqual(statuses[key], "active_verified")
 
@@ -246,6 +254,7 @@ class TestOptLogAndVerificationScript(unittest.TestCase):
             startup_only = Path(tmp) / "startup.log"
             startup_only.write_text(
                 "[oscar-opt] OPT_SUITE_ACTIVE pid=99 branch=oscar-optimize-gemini guard_copy_elim=true\n"
+                "[oscar-opt] OPT_CPP_KERNELS_V2 pid=99 kernel_opt_level=2 unpack_fast=true\n"
                 "[oscar-opt] OPT_BATCH_PAGE_ZERO_READY pid=99 layers=17 raw_components=68 coalesced_zero_segs=34 tag_segs=17 backend=triton\n",
                 encoding="utf-8",
             )
@@ -485,6 +494,254 @@ class TestHotPathStaticAndHostContracts(unittest.TestCase):
         # Mismatched native group (1, 1, 4) when config says DP=2 still fails closed!
         with self.assertRaises(OscarReadinessError):
             compact._validate_model(model, context, flags, (1, 1, 4))
+
+    def test_cpp_ascendc_phase2_safety_and_capability_contracts(self) -> None:
+        from oscar_ascend.ops.contracts import SOURCE_CAPABILITIES
+        import re
+
+        # 1. Verify no production AscendC kernel in csrc/kernels uses MTE2_MTE3.
+        for cpp_path in sorted((ROOT / "csrc/kernels").rglob("*")):
+            if cpp_path.suffix not in {".h", ".cpp"}:
+                continue
+            content = cpp_path.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "MTE2_MTE3",
+                content,
+                f"{cpp_path.name} must not use HardEvent::MTE2_MTE3 on A2 UB",
+            )
+
+        # 2. Verify torch_bindings.cpp exports kernel_opt_level=2 while keeping
+        #    SOURCE_CAPABILITIES 100% synced with CMakeLists.txt.
+        bindings_src = (ROOT / "csrc/torch_bindings.cpp").read_text(encoding="utf-8")
+        self.assertIn('m.def("kernel_opt_level",[]{return 2;});', bindings_src)
+        cmake_src = (ROOT / "csrc/CMakeLists.txt").read_text(encoding="utf-8")
+        m_cmake = re.search(r'\\"source_capabilities\\":\s*\[([^\]]+)\]', cmake_src)
+        self.assertIsNotNone(m_cmake)
+        cmake_caps = {s.strip().strip('\\"') for s in m_cmake.group(1).split(",") if s.strip()}
+        self.assertEqual(cmake_caps, set(SOURCE_CAPABILITIES))
+
+        # 3. Verify Unpack dropped hot-path ValidateMetadata calls.
+        unpack_src = (ROOT / "csrc/kernels/attention_aligned_unpack.h").read_text(encoding="utf-8")
+        unpack_body = unpack_src.split("void Unpack(", 1)[1]
+        self.assertNotIn("ValidateMetadata", unpack_body)
+
+        # 4. Verify PublishEmptySplit short-circuit exists in all 3 active official CV kernels.
+        for fname in (
+            "attention_cv_official_decode.cpp",
+            "attention_cv_official_resident_cluster4.cpp",
+            "attention_cv_official_pipeline_cluster16.cpp",
+        ):
+            ksrc = (ROOT / "csrc/kernels" / fname).read_text(encoding="utf-8")
+            self.assertIn("PublishEmptySplit", ksrc, fname)
+
+        # 5. Verify 256-KV tile-aligned minWidth in prepare_official_attention_tasks,
+        #    batched 32-split DMA in merge_lse_bf16, and reciprocal invScale in ClipQuantize.
+        tasks_src = (ROOT / "csrc/kernels/attention_official_tasks.cpp").read_text(encoding="utf-8")
+        self.assertIn("minWidth=(kind==2)?256:512", tasks_src)
+        merge_src = (ROOT / "csrc/kernels/merge_lse_bf16.cpp").read_text(encoding="utf-8")
+        self.assertIn("kBatchSplits=32", merge_src)
+        quant_src = (ROOT / "csrc/kernels/aligned_writer_quantizer.h").read_text(encoding="utf-8")
+        self.assertIn("invScale=1.0F/scale", quant_src)
+        self.assertNotIn("Div(work", quant_src)
+
+    def test_workspace_geometry_retains_exact_zero_extra_bytes(self) -> None:
+        from oscar_ascend.runtime import WorkspaceGeometry
+
+        g = WorkspaceGeometry(
+            16384,
+            6,
+            1,
+            256,
+            splits=20,
+            cube_cores=20,
+            history_cluster_size=16,
+            history_token_capacity=512,
+            c4_member_pipeline=True,
+            c16_l1_reuse=True,
+            aligned_math=True,
+            official_math=True,
+        )
+        # Exact byte budget must match the frozen 495,535,360 bytes (0 extra bytes!)
+        self.assertEqual(g.total_bytes, 495535360)
+        self.assertEqual(
+            WorkspaceGeometry(
+                66048, 6, 1, 256, cube_cores=20, history_cluster_size=16, history_token_capacity=16896
+            ).total_bytes,
+            923761920,
+        )
+        self.assertEqual(g.buffer_bytes["query_input"], 16384 * 6 * 256 * 2)
+        self.assertEqual(g.buffer_bytes["key_input"], 16384 * 1 * 256 * 2)
+        self.assertEqual(g.buffer_bytes["query_rot_bf16"], 16384 * 6 * 256 * 2)
+        self.assertEqual(g.buffer_bytes["key_rot_bf16"], 16384 * 1 * 256 * 2)
+
+    def test_wv_weight_fusion_handles_fractal_nz_roundtrip_and_idempotency(self) -> None:
+        from oscar_ascend.runtime import AscendRuntimeProvider
+        from oscar_ascend.integration.runtime_api import OscarReadinessError
+
+        class _MiniMat:
+            """Minimal 2D/3D matrix double verifying W_v <- R_v.T @ W_v and FRACTAL_NZ roundtrip."""
+
+            def __init__(self, rows, dtype="bf16", device_type="npu", fmt=2, ptr=0x5000):
+                self.rows = rows  # list[list[float]]
+                self.dtype = dtype
+                self.device = SimpleNamespace(type=device_type)
+                self.fmt = fmt
+                self._ptr = ptr
+                self.shape = (len(rows), len(rows[0]))
+                self.ndim = 2
+
+            def data_ptr(self):
+                return self._ptr
+
+            def numel(self):
+                return self.shape[0] * self.shape[1]
+
+            def clone(self):
+                return _MiniMat([list(r) for r in self.rows], self.dtype, self.device.type, self.fmt, self._ptr + 0x100)
+
+            def contiguous(self):
+                return self
+
+            def to(self, device=None, dtype=None):
+                return _MiniMat([list(r) for r in self.rows], dtype or self.dtype, self.device.type, self.fmt, self._ptr)
+
+            @property
+            def T(self):
+                trans = [[self.rows[r][c] for r in range(self.shape[0])] for c in range(self.shape[1])]
+                return _MiniMat(trans, self.dtype, self.device.type, self.fmt, self._ptr)
+
+            def __getitem__(self, item):
+                if isinstance(item, tuple) and isinstance(item[0], slice):
+                    sub = self.rows[item[0]]
+                    return _MiniView(self, len(self.rows) + item[0].start if item[0].start < 0 else item[0].start, len(sub))
+                raise TypeError(item)
+
+        class _MiniView:
+            def __init__(self, parent: _MiniMat, row_start: int, count: int):
+                self.parent = parent
+                self.row_start = row_start
+                self.count = count
+
+            def view(self, hk: int, hd: int, _hidden: int):
+                assert hk * hd == self.count
+                return [_MiniHeadSlice(self.parent, self.row_start + h * hd, hd) for h in range(hk)]
+
+        class _MiniHeadSlice:
+            def __init__(self, parent: _MiniMat, start: int, count: int):
+                self.parent = parent
+                self.start = start
+                self.count = count
+
+            def to(self, dtype=None):
+                return _MiniMat([list(r) for r in self.parent.rows[self.start : self.start + self.count]], dtype or "f32")
+
+            def copy_(self, other: _MiniMat):
+                for i in range(self.count):
+                    self.parent.rows[self.start + i] = [float(v) for v in other.rows[i]]
+                return self
+
+        class _NoGrad:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        fake_torch = ModuleType("torch")
+        fake_torch.bfloat16 = "bf16"
+        fake_torch.float32 = "f32"
+        fake_torch.no_grad = lambda: _NoGrad()
+        fake_torch.is_tensor = lambda obj: isinstance(obj, _MiniMat)
+
+        def _matmul(a: _MiniMat, b: _MiniMat) -> _MiniMat:
+            m, k = a.shape
+            k2, n = b.shape
+            assert k == k2
+            out = [[sum(a.rows[i][p] * b.rows[p][j] for p in range(k)) for j in range(n)] for i in range(m)]
+            return _MiniMat(out, "f32", a.device.type, 2)
+
+        fake_torch.matmul = _matmul
+
+        cast_history = []
+        fake_torch_npu = ModuleType("torch_npu")
+        fake_torch_npu.get_npu_format = lambda t: t.fmt
+
+        def _npu_format_cast(t: _MiniMat, target_fmt: int) -> _MiniMat:
+            cast_history.append((t.fmt, target_fmt))
+            return _MiniMat([list(r) for r in t.rows], t.dtype, t.device.type, target_fmt, t._ptr)
+
+        fake_torch_npu.npu_format_cast = _npu_format_cast
+
+        # D=2 synthetic check: Q(2 rows) + K(2 rows) + V(2 rows) = 6 rows, hidden=2
+        # R_v = [[0.6, -0.8], [0.8, 0.6]]; W_v = [[1.0, 2.0], [3.0, 4.0]]
+        # Expected W_v_new = R_v.T @ W_v = [[0.6*1+0.8*3, 0.6*2+0.8*4], [-0.8*1+0.6*3, -0.8*2+0.6*4]]
+        #                                = [[3.0, 4.4], [1.0, 0.8]]
+        w_init = _MiniMat(
+            [
+                [10.0, 11.0],  # Q0 (must remain untouched)
+                [12.0, 13.0],  # Q1 (must remain untouched)
+                [20.0, 21.0],  # K0 (must remain untouched)
+                [22.0, 23.0],  # K1 (must remain untouched)
+                [1.0, 2.0],    # V0
+                [3.0, 4.0],    # V1
+            ],
+            dtype="bf16",
+            device_type="npu",
+            fmt=29,  # ACL_FORMAT_FRACTAL_NZ
+        )
+        rv_mat = _MiniMat([[0.6, -0.8], [0.8, 0.6]], dtype="f32", device_type="npu", fmt=2, ptr=0x9000)
+        AscendUnquantizedLinearMethod = type("AscendUnquantizedLinearMethod", (), {})
+        qkv_proj = SimpleNamespace(
+            quant_method=AscendUnquantizedLinearMethod(),
+            precast_fp32_weight=False,
+            weight=SimpleNamespace(data=w_init),
+            bias=None,
+            num_heads=1,
+            num_kv_heads=1,
+            head_size=2,
+            v_head_size=2,
+        )
+        layer_name = "model.layers.3.self_attn.attn"
+        attn_holder = SimpleNamespace(attn=SimpleNamespace(layer_name=layer_name), qkv_proj=qkv_proj)
+        fake_model = SimpleNamespace(named_modules=lambda: [("layers.3.self_attn", attn_holder)])
+        fake_runner = SimpleNamespace(model=fake_model)
+        full_specs = {layer_name: SimpleNamespace(num_kv_heads=1, head_size=2)}
+        rotations = {layer_name: SimpleNamespace(inverse_value_transposed=rv_mat)}
+
+        provider = object.__new__(AscendRuntimeProvider)
+        provider.config = {"experimental_official_math": True}
+
+        log_buf = io.StringIO()
+        with patch.dict(sys.modules, {"torch": fake_torch, "torch_npu": fake_torch_npu}), patch("sys.stdout", log_buf):
+            absorbed = provider._maybe_absorb_wv_rotations(fake_runner, full_specs, rotations)
+            self.assertEqual(absorbed, {layer_name: 29})
+            # Format cast roundtrip: 29 (FRACTAL_NZ) -> 2 (ND) -> 29 (FRACTAL_NZ)
+            self.assertEqual(cast_history, [(29, 2), (2, 29)])
+            self.assertEqual(qkv_proj.weight.data.fmt, 29)
+            # Q and K rows untouched:
+            self.assertEqual(qkv_proj.weight.data.rows[:4], [[10.0, 11.0], [12.0, 13.0], [20.0, 21.0], [22.0, 23.0]])
+            # V rows transformed by R_v.T @ W_v:
+            self.assertAlmostEqual(qkv_proj.weight.data.rows[4][0], 3.0, places=5)
+            self.assertAlmostEqual(qkv_proj.weight.data.rows[4][1], 4.4, places=5)
+            self.assertAlmostEqual(qkv_proj.weight.data.rows[5][0], 1.0, places=5)
+            self.assertAlmostEqual(qkv_proj.weight.data.rows[5][1], 0.8, places=5)
+            self.assertIn("OPT_WV_WEIGHT_FUSION", log_buf.getvalue())
+
+            # Second call with same rotation is idempotent (no double rotation!)
+            cast_history.clear()
+            absorbed_again = provider._maybe_absorb_wv_rotations(fake_runner, full_specs, rotations)
+            self.assertEqual(absorbed_again, {layer_name: 29})
+            self.assertEqual(cast_history, [])
+            self.assertAlmostEqual(qkv_proj.weight.data.rows[4][0], 3.0, places=5)
+
+            # Different rotation pointer on already-mutated weight fails closed!
+            other_rv = _MiniMat([[1.0, 0.0], [0.0, 1.0]], dtype="f32", device_type="npu", fmt=2, ptr=0x9999)
+            with self.assertRaises(OscarReadinessError):
+                provider._maybe_absorb_wv_rotations(
+                    fake_runner,
+                    full_specs,
+                    {layer_name: SimpleNamespace(inverse_value_transposed=other_rv)},
+                )
 
 
 if __name__ == "__main__":

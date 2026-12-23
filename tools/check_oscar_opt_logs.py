@@ -63,6 +63,27 @@ OPTIMIZATION_ITEMS: tuple[dict[str, Any], ...] = (
         "exec_tags": ("OPT_MTP_FUSED_DISCARD", "OPT_MTP_COMPACT"),
         "required": False,
     },
+    {
+        "id": "cpp_kernels_v2",
+        "title": "7. AscendC C++ 核心算子 V2 (去 V_S 阻塞 / 最小 Tile 切分 / 空 Split 短路 / 批量归并)",
+        "ready_tags": ("OPT_CPP_KERNELS_V2",),
+        "exec_tags": ("OPT_CPP_KERNELS_V2",),
+        "required": True,
+    },
+    {
+        "id": "wv_weight_fusion",
+        "title": "8. W_v 投影权重离线预吸收 R_v 旋转 (兼容昇腾 FRACTAL_NZ，每步省 16 次 Cube GEMM)",
+        "ready_tags": ("OPT_SUITE_ACTIVE",),
+        "exec_tags": ("OPT_WV_WEIGHT_FUSION",),
+        "required": False,
+    },
+    {
+        "id": "qk_fused_rotation",
+        "title": "9. 零额外显存 Q + 中心化 K 单次 [7*N,256]@R_k 融合旋转",
+        "ready_tags": ("OPT_SUITE_ACTIVE",),
+        "exec_tags": ("OPT_QK_FUSED_ROTATION",),
+        "required": True,
+    },
 )
 
 
@@ -226,6 +247,42 @@ def _summarize_item_detail(item_id: str, events_by_tag: dict[str, list[dict[str,
                 f"dp_size={c0.get('dp_size')}, skip_tail_guard={c0.get('skipped_tail_guard')})"
             )
         return "；".join(parts) if parts else "套件已就绪（MTP draft_index>=1 投机步触发）"
+
+    if item_id == "cpp_kernels_v2":
+        rows = events_by_tag.get("OPT_CPP_KERNELS_V2", ())
+        if not rows:
+            return "未检测到 OPT_CPP_KERNELS_V2（请在昇腾机器重新执行 pip install --no-build-isolation . 编译最新 C++ 算子）"
+        sample = rows[0]
+        return (
+            f"C++ 算子 V2 已加载: kernel_opt_level={sample.get('kernel_opt_level')}, "
+            f"unpack_fast={sample.get('unpack_fast')}, "
+            f"task_min_tile_align={sample.get('task_min_tile_align')}, "
+            f"empty_split_shortcircuit={sample.get('empty_split_shortcircuit')}, "
+            f"merge_batched_dma={sample.get('merge_batched_dma')}"
+        )
+
+    if item_id == "wv_weight_fusion":
+        rows = events_by_tag.get("OPT_WV_WEIGHT_FUSION", ())
+        if not rows:
+            return "套件已就绪（未量化 BF16 QKVParallelLinear 模型加载后自动预吸收）"
+        sample = rows[0]
+        return (
+            f"已离线融合 {sample.get('fused_layers')}/{sample.get('target_layers')} 层 W_v 权重 "
+            f"(npu_weight_formats={sample.get('npu_weight_formats')}, "
+            f"每步省 {sample.get('saved_cube_gemms_per_step')} 次 Cube GEMM)"
+        )
+
+    if item_id == "qk_fused_rotation":
+        rows = events_by_tag.get("OPT_QK_FUSED_ROTATION", ())
+        if not rows:
+            return "套件已就绪，等待主模型 FULL 层首次旋转触发"
+        sample = rows[0]
+        return (
+            f"已实跑触发: tokens={sample.get('tokens')}, "
+            f"combined_rows={sample.get('combined_rows')}, "
+            f"v_pre_rotated={sample.get('v_pre_rotated')}, "
+            f"backend={sample.get('backend')}"
+        )
 
     return ""
 

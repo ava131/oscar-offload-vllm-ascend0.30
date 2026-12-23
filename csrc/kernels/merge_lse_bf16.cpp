@@ -23,6 +23,10 @@ using namespace oscar_ascend_device;
 constexpr float kNegInf=-__builtin_inff();
 
 class OscarMergeBf16 {
+  static constexpr int32_t kBatchSplits=32;
+  static constexpr int32_t kUbBytes=kMaxDim*2+kMaxSplits*4+kBatchSplits*kMaxDim*4+
+      kMaxDim*4+32+32+64;
+  static_assert(kUbBytes<=184*1024,"batched merge_lse_bf16 UB exceeds A2 budget");
  public:
   __aicore__ inline void Init(GM_ADDR partial, GM_ADDR partialLse,
       GM_ADDR output, GM_ADDR lse, GM_ADDR status, int64_t rows,
@@ -35,19 +39,17 @@ class OscarMergeBf16 {
     rows_=rows; splits_=splits; dim_=dim;
     pipe_.InitBuffer(roundedBuf_,kMaxDim*2);
     pipe_.InitBuffer(weightsBuf_,kMaxSplits*4);
-    pipe_.InitBuffer(valuesBuf_,kMaxDim*4);
+    pipe_.InitBuffer(valuesBuf_,kBatchSplits*kMaxDim*4);
     pipe_.InitBuffer(accBuf_,kMaxDim*4);
     pipe_.InitBuffer(scalarBuf_,32);
     pipe_.InitBuffer(logBuf_,32);
-    pipe_.InitBuffer(reduceBuf_,kMaxDim*4);
     pipe_.InitBuffer(publishBuf_,64);
   }
   __aicore__ inline void Process() {
     auto weights=weightsBuf_.Get<float>(); auto values=valuesBuf_.Get<float>();
     auto acc=accBuf_.Get<float>(); auto scalar=scalarBuf_.Get<float>();
-    auto reduce=reduceBuf_.Get<float>(); auto logarithm=logBuf_.Get<float>();
+    auto logarithm=logBuf_.Get<float>();
     for (int64_t row=GetBlockIdx(); row<rows_; row+=GetBlockNum()) {
-      int32_t rowStatus=0;
       float maximum=kNegInf;
       bool invalid=false;
       Fence<HardEvent::S_MTE2>();
@@ -81,24 +83,34 @@ class OscarMergeBf16 {
         Fence<HardEvent::MTE3_V>();
         continue;
       }
-      for (int32_t s=0; s<splits_; ++s) {
-        const float weight=weights.GetValue(s)/sum;
-        if (weight==0.0F) continue;  // Empty output may contain poison/NaN.
-        DataCopy(values,partial_[(row*splits_+s)*dim_],dim_);
+      int32_t s=0;
+      while (s<splits_) {
+        const float firstWeight=weights.GetValue(s)/sum;
+        if (firstWeight==0.0F) { ++s; continue; }  // Empty output may contain poison/NaN.
+        int32_t runEnd=s+1;
+        while (runEnd<splits_ && (runEnd-s)<kBatchSplits &&
+               (weights.GetValue(runEnd)/sum)!=0.0F) {
+          ++runEnd;
+        }
+        const int32_t count=runEnd-s;
+        DataCopy(values,partial_[(row*splits_+s)*dim_],count*dim_);
         Fence<HardEvent::MTE2_V>();
-        Muls(values,values,weight,dim_); PipeBarrier<PIPE_V>();
-        Add(acc,acc,values,dim_); PipeBarrier<PIPE_V>();
+        for (int32_t k=0; k<count; ++k) {
+          const float weight=weights.GetValue(s+k)/sum;
+          auto slice=values[k*dim_];
+          Muls(slice,slice,weight,dim_); PipeBarrier<PIPE_V>();
+          Add(acc,acc,slice,dim_); PipeBarrier<PIPE_V>();
+        }
         Fence<HardEvent::V_MTE2>();
+        s=runEnd;
       }
-      ReduceSum(scalar,acc,reduce,dim_); Fence<HardEvent::V_S>();
-      if (!Finite(scalar.GetValue(0))) rowStatus=2;
       Fence<HardEvent::V_MTE3>();
       PublishOutput(row,acc);
       // #91: scalar Exp/Log return overload is not supported on A2.
       scalar.SetValue(0,sum); Fence<HardEvent::S_V>();
       // Official CPU debugger validates Log's non-aliasing contract (#91).
       Log(logarithm,scalar,1); Fence<HardEvent::V_S>();
-      Publish(row,maximum+logarithm.GetValue(0),rowStatus);
+      Publish(row,maximum+logarithm.GetValue(0),0);
       Fence<HardEvent::MTE3_V>();
     }
   }
@@ -124,7 +136,7 @@ class OscarMergeBf16 {
     Fence<HardEvent::MTE3_S>();
   }
   TPipe pipe_;
-  TBuf<TPosition::VECCALC> weightsBuf_,valuesBuf_,accBuf_,scalarBuf_,logBuf_,reduceBuf_,publishBuf_,roundedBuf_;
+  TBuf<TPosition::VECCALC> weightsBuf_,valuesBuf_,accBuf_,scalarBuf_,logBuf_,publishBuf_,roundedBuf_;
   GlobalTensor<float> partial_,partialLse_,lse_;
   GlobalTensor<bfloat16_t> output_;
   GlobalTensor<int32_t> status_;

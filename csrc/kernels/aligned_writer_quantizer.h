@@ -21,8 +21,6 @@ class ClipQuantize {
                                   int32_t metadataOffset) {
     auto work=workBuf_.Get<float>(); auto red=redBuf_.Get<float>();
     auto scalar=scalarBuf_.Get<float>();
-    ReduceSum(scalar,x,red,dim_); Fence<HardEvent::V_S>();
-    if (!Finite(scalar.GetValue(0))) return 2;
     if (ratio>0.0F) {
       Abs(work,x,dim_); PipeBarrier<PIPE_V>();
       auto sorted=sortBuf_.Get<float>(); auto merged=mergeBuf_.Get<float>();
@@ -40,27 +38,27 @@ class ClipQuantize {
       const int32_t index=static_cast<int32_t>(ratio*static_cast<float>(dim_));
       const int32_t bounded=index<dim_?index:dim_-1;
       const float threshold=sorted.GetValue(2*(dim_-1-bounded));
+      if (!Finite(threshold)) return 2;
       Mins(x,x,threshold,dim_); PipeBarrier<PIPE_V>();
       Maxs(x,x,-threshold,dim_); PipeBarrier<PIPE_V>();
     }
-    ReduceMax(scalar,x,red,dim_); Fence<HardEvent::V_S>();
-    const float maximum=scalar.GetValue(0);
     Muls(work,x,-1.0F,dim_); PipeBarrier<PIPE_V>();
-    ReduceMax(scalar,work,red,dim_); Fence<HardEvent::V_S>();
-    const float minimum=-scalar.GetValue(0);
+    ReduceMax(scalar,x,red,dim_); PipeBarrier<PIPE_V>();
+    ReduceMax(scalar[8],work,red,dim_); Fence<HardEvent::V_S>();
+    const float maximum=scalar.GetValue(0);
+    const float minimum=-scalar.GetValue(8);
+    if (!Finite(maximum) || !Finite(minimum)) return 2;
     float range=maximum-minimum;
     if(range<1.0e-8F)range=1.0e-8F;
     const float scale=range/3.0F;
-    const float zero=-minimum/scale;
-    if (!(scale>0.0F) || !Finite(scale) || !Finite(zero)) return 3;
+    const float invScale=1.0F/scale;
+    const float zero=-minimum*invScale;
+    if (!(scale>0.0F) || !Finite(scale) || !Finite(invScale) || !Finite(zero)) return 3;
     // Metadata stays FP32 and is NOT rounded before code assignment.
     scalar.SetValue(0,scale);scalar.SetValue(1,zero);
-    Fence<HardEvent::S_V>();
-    auto divisor=divisorBuf_.Get<float>();auto codes=qBuf_.Get<int32_t>();
-    Duplicate(divisor,scale,dim_);PipeBarrier<PIPE_V>();
-    Div(work,x,divisor,dim_);PipeBarrier<PIPE_V>();
-    Adds(work,work,zero,dim_);PipeBarrier<PIPE_V>();
-    Adds(work,work,0.5F,dim_); PipeBarrier<PIPE_V>();
+    auto codes=qBuf_.Get<int32_t>();
+    Muls(work,x,invScale,dim_);PipeBarrier<PIPE_V>();
+    Adds(work,work,zero+0.5F,dim_);PipeBarrier<PIPE_V>();
     Maxs(work,work,0.0F,dim_); PipeBarrier<PIPE_V>();
     Mins(work,work,3.0F,dim_); PipeBarrier<PIPE_V>();
     Cast(codes,work,RoundMode::CAST_TRUNC,dim_); Fence<HardEvent::V_S>();

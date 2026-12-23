@@ -230,7 +230,8 @@ class OscarAttentionImpl(AttentionImpl):
             q, k, v = project_inputs(
                 state, attn_metadata, query, key, value, h, hk, d,
                 allow_strided=(official_math and not identity_bypass and not native_current
-                               and self.provider.config.get("experimental_strided_projection", False)))
+                               and self.provider.config.get("experimental_strided_projection", False)),
+                fused_qk=(official_math and not diag_guard and not identity_bypass and not native_current))
             slots = attn_metadata.slot_mapping[:n] if cached_slots is None else cached_slots
             # #157: the metadata builder isolates only explicitly discarded
             # native rows, once per draft step. Invalid live slots must reach

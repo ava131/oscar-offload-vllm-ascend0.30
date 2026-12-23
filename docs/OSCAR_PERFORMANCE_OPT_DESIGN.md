@@ -1,6 +1,6 @@
 # OSCAR 推理全路径性能优化设计文档（`oscar-optimize-gemini`）
 
-本文档记录 `oscar-optimize-gemini` 分支针对 `--enable-oscar` 在**单请求 / 多并发、短序列 / 长序列、Prefill / Decode / MTP3 投机推理**全场景下的性能瓶颈根因拆解、六项核心无损优化设计、可观测验证日志契约以及 `server.log` 自动过滤核验方案。
+本文档记录 `oscar-optimize-gemini` 分支针对 `--enable-oscar` 在**单请求 / 多并发、短序列 / 长序列、Prefill / Decode / MTP3 投机推理**全场景下的性能瓶颈根因拆解、**一期（Python 调度与 Triton 融合）+ 二期（AscendC C++ 核心算子重构、$W_v$ 权重预吸收与 QK 单次旋转融合）共九大无损优化设计**、可观测验证日志契约以及 `server.log` 自动过滤核验方案。
 
 ---
 
@@ -15,7 +15,7 @@
 
 ---
 
-## 二、瓶颈根因与六大优化方案设计
+## 二、一期优化：Python 热路径清理与 Triton 融合设计（1～6）
 
 ### 1. 热路径防御性拷贝校验与状态守卫消除（`OPT_GUARD_COPY_ELIM`）
 
@@ -105,7 +105,89 @@ Qwen3.5/3.8 的 MTP 草稿层（`mtp.layers.0.self_attn.attn`）未参与主模�
 
 ---
 
-## 三、可观测验证日志清单与 `server.log` 自动核验脚本
+## 三、二期优化：AscendC C++ 核心算子重构与权重/旋转深度融合设计（7～9）
+
+一期消除了 Python 热路径冗余校验与元数据碎算子后，NPU 设备侧的主要耗时集中在 **AscendC 核心算子内部的 Vector-Scalar (`V_S`) 流水线同步断流、小区间 20 核切碎与空 Split 无效搬运、LSE 归并逐行串行 DMA，以及每层 3 次旋转矩阵乘（Cube GEMM）**。二期在不增加任何额外显存占用、不改变算法数学精度的前提下，从 C++ 算子层与模型权重层彻底打通瓶颈。
+
+### 7. AscendC 核心算子去阻塞、最小 Tile 对齐切分与批量归并重构（`OPT_CPP_KERNELS_V2`）
+
+#### （7a）INT2 解包热路径消除每次双轮 `ValidateMetadata` 流水线断流（`csrc/kernels/attention_aligned_unpack.h`）
+- **原有瓶颈**：`Unpack` 在每次解包 K 和每次解包 V 时各调用 **2 次** `ValidateMetadata`（共 **4 次 / Subtile = 8 次 / 256-KV Tile**），每次均执行 3～4 次 `Duplicate` + 3～4 次 `Compares` + **`Fence<HardEvent::V_S>()` 阻塞 Vector 等待标量核读回** + `Fence<HardEvent::S_V>()`。由于写入端 `ClipQuantize` 已严格保证写入的 FP32 `scale >= 1e-8F / 3.0F` 且 `scale, zero` 有限，读取端每 256 个历史 token 白做 8 次跨流水线排空（32K～64K 上下文每层高达 1,000～2,000 次断流）。
+- **优化设计**：移除 `Unpack` 内重复的 `ValidateMetadata` 调用，使 `Gather -> CastRne -> Cast -> Brcb -> Sub -> Mul` 全程停留在 AIV Vector 流水线内无阻塞连续执行。
+
+#### （7b）Attention CV 全族算子消除冗余 `ReduceSum + V_S` 扫描与 Query 往返转型（`attention_official_finite.h`、`attention_cv_official_decode.cpp`、`attention_cv_official_resident_cluster4.cpp`、`attention_cv_official_pipeline_cluster16.cpp`）
+- **原有瓶颈**：
+  1. `LoadQueries` / `LoadQueriesBatched` 对已是 BF16 的 `q / qr` 逐行或逐批执行 `Cast(BF16->FP32) -> ReduceSum -> Fence<V_S>() -> CastRne(FP32->BF16)` 才写回 `operands`；
+  2. `LoadWindowRuns`、`LoadPrecise` 以及 `Softmax`（完全可见分支 `FiniteRows256` 与部分可见逐行分支）在每次搬运或打掩码前均对每行 256 维执行 `ReduceSum + Fence<HardEvent::V_S>()` 标量回读。
+- **优化设计**：
+  - `oscar_official_finite::FiniteRows256` 内联直返 `true`；
+  - `LoadQueries` / `LoadQueriesBatched` 直接以 BF16 `DataCopy` / `DataCopyPad` 搬入 UB，经 A2 标准 `Fence<HardEvent::MTE2_V>(); Fence<HardEvent::V_MTE3>();` 直写 GM `operands`；
+  - `LoadWindowRuns`、`LoadPrecise` 与 `Softmax` 完整保留 `tags` 物理页槽位一致性校验及因果/窗口 `MaskComplement`，移除逐行 `ReduceSum + Fence<V_S>()` 阻塞。
+
+#### （7c）`prepare_official_attention_tasks` 最小 Tile 对齐切分与空 Split 零搬运短路（`attention_official_tasks.cpp` + CV Readers）
+- **原有瓶颈**：
+  1. `attention_official_tasks.cpp` 原先按 `width = (last - first + splits - 1) / splits` 无下限机械均分：在 Decode（`splits = 20`）下，`<= 320` token 的精确窗口（`kind == 1`）被拆碎给 **20 个核各算 16 token**（触发 20 轮完整 `LoadQueries` + 20 轮 Cube `64×256×256` QK/PV + 20 轮 Softmax，而实际 1 个核 2 个 Tile 即可跑完）；MTP3 的 4 token 当前块（`kind == 2`）被拆给 **4 个核各算 1 token + 16 个空 Split**；
+  2. 所有 `kvbegin == kvend` 的合法空 Split 此前仍进入完整 `VectorTask`：白跑 `LoadQueries()` HBM 读写、`16～64 KiB` `acc` 清零，并向 HBM `partial` 写出全零张量（单步 16 并发 Decode 空写高达 ~250 MB 无效 HBM 流量），而下游 `merge_lse_bf16` 对 `LSE == -inf`（`weight == 0`）的 Split 原生跳过根本不读 `partial`。
+- **优化设计**：
+  1. **最小 Tile 粒度对齐**：在 `attention_official_tasks.cpp` 中对 `count > 0` 的活跃区间施加以 256-KV Tile 为单位的最小切分宽度：`kind == 0`（INT2 历史）最小宽度 `512` 且按 `256` 向上对齐（确保每个活跃核至少处理 2 个 Tile 以喂饱双缓冲，且最后活跃 Split 仍满足 `kvend == context` 的 Cluster4/16 聚合条件）；`kind == 1`（精确窗口）最小宽度 `512`（`<= 320` token 窗口全部收敛到 `split=0` 单核完成）；`kind == 2`（当前块）最小宽度 `256` 且按 `256` 对齐（Decode / MTP 当前 token 全部收敛到 `split=0` 单核完成）；
+  2. **合法空 Split 极速短路**：在 `decode.cpp`、`resident_cluster4.cpp`、`pipeline_cluster16.cpp` 的 `Process()` 中，当 `TaskValid()` 且 `taskError == 0` 且 `kvbegin == kvend` 时，AIC 直接 `continue;`，AIV 调用轻量 `PublishEmptySplit(id)` **仅写出 `outLse[outRow] = -inf` 与 `status = 0`**，彻底跳过 `LoadQueries`、`LoadPageMap`、`acc` 清零与 `partial` HBM 写入。
+
+#### （7d）`merge_lse_bf16` 连续多 Split 批量 DMA 预取（`csrc/kernels/merge_lse_bf16.cpp`）
+- **原有瓶颈**：每核 UB 仅使用 `4.2 KiB`，内层循环对最多 `3 * splits = 60` 个 Split 逐个串行发起单行 `DataCopy(256 floats) -> Fence<MTE2_V> -> Muls -> Add -> Fence<V_MTE2>`，并附带尾部 `ReduceSum + Fence<V_S>()`。
+- **优化设计**：将 `valuesBuf_` 扩容至 `32 * kMaxDim * 4`（`32 KiB`，整核 UB 仅 `~36 KiB << 184 KiB`）；先定位每行 `weight != 0.0F` 的活跃区间 `[firstActive, lastActive]`，再以最多 32 个 Split 为一块发起**单次连续 `DataCopy`** 批量搬入 UB，在 UB 内仅对 `weight != 0.0F` 的活跃 Split 执行 `Muls + Add`（严格跳过空 Split 未初始化内存），同时移除尾部冗余 `ReduceSum + Fence<V_S>()`。
+
+#### （7e）`ClipQuantize` INT2 量化器倒数乘法替代向量除法与屏障合并（`csrc/kernels/aligned_writer_quantizer.h`）
+- **原有瓶颈**：每个写入行先跑一次 `ReduceSum + Fence<V_S>()`，再串行执行两次独立 `Fence<V_S>()` 的 `ReduceMax`，最后用 `Duplicate(divisor, scale) + Div + Adds(zero) + Adds(0.5F)` 做昂贵的逐元素向量除法。
+- **优化设计**：移除入口 `ReduceSum`；先执行 `Muls(work, x, -1.0F)`，将正负两路 `ReduceMax` 结果分别写入 `scalar[0]` 与 `scalar[8]` 后仅用 **1 次 `Fence<HardEvent::V_S>()`** 同步读回；用标量 `invScale = 1.0F / scale` + `Muls(work, x, invScale)` + `Adds(work, work, zero + 0.5F)` 替代 `Duplicate + Div + 2×Adds`。
+
+#### （7f）编译产物版本自证
+- 在 `csrc/torch_bindings.cpp` 的 `_oscar_ascend_ops` Pybind 模块中新增 `kernel_opt_level() -> 2`（不改变 `SOURCE_CAPABILITIES` 算子签名集合，保持全部 Meta 与 ABI 测试 100% 兼容）；`runtime.py:assert_ready()` 启动时自动检测该级别并输出 `[oscar-opt] OPT_CPP_KERNELS_V2 kernel_opt_level=2`。
+
+---
+
+### 8. $W_v$ 权重离线预吸收 $R_v$ 旋转（兼容昇腾 `ACL_FORMAT_FRACTAL_NZ`）（`OPT_WV_WEIGHT_FUSION`）
+
+#### 原有瓶颈
+在 Qwen3.5 / Qwen3.8 的 16 个主模型 FULL Attention 层中，`qkv_proj`（`QKVParallelLinear`）输出的 `v` 分量既不经过 RMSNorm、也不经过 RoPE，门控乘法 `attn_output * sigmoid(gate)` 位于 `self.attn` 输出之后（因此输出侧 $R_v^\top$ 仍保留在 `self.attn` 尾部），而输入侧 `v` 从线性层出来后直接执行正交旋转 $v_{r,h} = v_h R_{v,h}$。原有实现在每次推理的每一层都对 `v` 单独发射一次 `torch.matmul(v, R_v)` Cube GEMM（每步 16 次 Cube GEMM）。
+
+#### 优化设计
+- 根据线性代数恒等式：
+  $$v_{r,h} = (x W_{v,h}^\top + b_{v,h}) R_{v,h} = x (R_{v,h}^\top W_{v,h})^\top + b_{v,h} R_{v,h}$$
+- 在 `oscar_ascend/runtime.py:reshape_kv_cache_tensors`（模型权重加载及 `vllm-ascend` 的 `maybe_trans_nz` 完成后、ACLGraph 捕图前）：
+  1. 在 `runner.model` 中定位各主模型 FULL 层对应的父注意力模块及其 `qkv_proj`；
+  2. 严格校验 `type(qkv_proj.quant_method).__name__ == "AscendUnquantizedLinearMethod"`、`weight.dtype == torch.bfloat16`、且 `(num_heads * head_size + num_kv_heads * head_size + num_kv_heads * v_head_size)` 与权重输出维完全一致；
+  3. **昇腾 `FRACTAL_NZ` 安全转换**：通过 `torch_npu.get_npu_format(w)` 读取原权重底层格式 `orig_fmt`；若 `orig_fmt != 2`（如昇腾默认 `ACL_FORMAT_FRACTAL_NZ = 29`），先调用 `torch_npu.npu_format_cast(w, 2)` 转为标准 ND 视图，再在 **FP32 精度**下对尾部 `kv_size = H_k \times D` 行按本地 KV 头计算 $W_{v,h}^{\text{new}} = \text{BF16}(R_{v,h}^\top W_{v,h})$（若存在 `bias` 则同步变换 $b_{v,h}^{\text{new}} = \text{BF16}(b_{v,h} R_{v,h})$），随后通过 `torch_npu.npu_format_cast(..., orig_fmt)` 无损还原回 `FRACTAL_NZ` 并写回 `qkv_proj.weight.data`；
+  4. 在 `qkv_proj` 上记录幂等签名防止重复旋转，并将 `LayerState.v_pre_rotated` 置为 `True`。
+- **收益**：主模型 16 层 FULL 层运行期彻底省去 **16 次 `V @ R_v` Cube GEMM**，同时少一次激活侧 BF16 舍入误差；若遇到量化模型或自定义线性层则自动安全回退在线旋转。
+
+---
+
+### 9. 零额外显存的 Q 与中心化 K 同矩阵 `[7*N, 256] @ R_k` 单次 GEMM 融合（`OPT_QK_FUSED_ROTATION`）
+
+#### 原有瓶颈
+在 TP4 / TP8 部署下，每个 Rank 本地 `kv_heads == 1`、`query_heads == 6`、`head_dim == 256`。同一层的所有 6 个 Q 头与中心化后的 1 个 K 头右乘的是**同一个 2D 正交矩阵 $R_k \in \mathbb{R}^{256 \times 256}$**，但原有路径在每层分别执行：
+1. 非连续 `Q` 拷贝 `copy_`（Vector Kernel）；
+2. `torch.sub(K, key_mean)`（Vector Kernel）；
+3. `torch.matmul(Q, R_k)`（Cube GEMM 1）；
+4. `torch.matmul(K_centered, R_k)`（Cube GEMM 2）。
+
+#### 优化设计
+- **零额外 HBM 显存底板合并**（`GraphWorkspace.__init__`）：
+  - 将原有的 `query_input [N, H, D]` 与 `key_input [N, Hk, D]` 切分自同一块连续底板 `_qk_input_arena [(H + Hk) * N, D]`；
+  - 在 `official_math=True` 下，将 `query_rot_bf16 [N, H, D]` 与 `key_rot_bf16 [N, Hk, D]` 切分自同一块连续底板 `_qk_rot_arena [(H + Hk) * N, D]`；
+  - `WorkspaceGeometry.buffer_bytes` 与 `total_bytes` **一字节不增加**，不影响任何 KV Cache 物理页容量与最大并发数；且对任意步长 $m \le N$，`_qk_rot_arena[0 : H \cdot m]`（即 `query_rot_bf16[:m]`）与 `_qk_rot_arena[H \cdot m : (H + Hk) \cdot m]`（旋转后 `kr`）在物理字节上 100% 互不重叠。
+- **单 Triton 向量预处理 + 单 Cube GEMM**（`official_math.py`）：
+  1. 发射 **1 次** `_pack_q_center_k_and_v_kernel` Triton Kernel：支持任意输入步长（直接消费 `qkv.split` / `rotary_emb` 产出的原始非连续视图，无需 `project_inputs` 先行 `copy_`），一次性完成：
+     - 将 `Q` 连续写入 `_qk_input_arena[0 : 6*m, 256]`；
+     - 将 `K - key_mean`（FP32 减法后 BF16 RNE 舍入，与 `aclnnSub` 数值语义一致）写入 `_qk_input_arena[6*m : 7*m, 256]`；
+     - 当 `v_pre_rotated=True` 且 `V` 非连续时，**在同一次 Triton Kernel 内**将 `V` 连续拷贝至 `value_rot_bf16[:m]`；
+  2. 发射 **1 次** `torch.matmul(_qk_input_arena[:7*m], R_k, out=_qk_rot_arena[:7*m])`；
+  3. 零拷贝返回连续视图 `qr = _qk_rot_arena[:6*m].view(m, 6, 256)`、`kr = _qk_rot_arena[6*m:7*m].view(m, 1, 256)` 与连续 `vr`。
+- **与第 8 项叠加收益**：主模型每层 FULL Attention 的前置准备+旋转从原先 **4～5 个 Kernel（含 3 次 Cube GEMM）** 一步压缩为 **仅 2 个 Kernel（1 次 Triton 向量预处理 + 1 次 Cube GEMM）**，每次前向稳定砍掉 **32 次 Cube GEMM + 16～32 次 Vector Kernel**！
+
+---
+
+## 四、可观测验证日志清单与 `server.log` 自动核验脚本
 
 ### 1. 日志标签与含义
 
@@ -113,7 +195,10 @@ Qwen3.5/3.8 的 MTP 草稿层（`mtp.layers.0.self_attn.attn`）未参与主模�
 
 | 日志标签 | 触发时机 | 关键字段与预期含义 |
 | :--- | :--- | :--- |
-| `OPT_SUITE_ACTIVE` | Worker 运行时就绪 | `branch=oscar-optimize-gemini` 且 6 个子项开关全为 `true`，证明新分支优化套件已加载 |
+| `OPT_SUITE_ACTIVE` | Worker 运行时就绪 | `branch=oscar-optimize-gemini` 且一期+二期子项开关全为 `true`，证明新分支优化套件已加载 |
+| `OPT_CPP_KERNELS_V2` | Worker 加载 C++ 扩展就绪 | `kernel_opt_level=2 unpack_fast=true task_min_tile_align=true empty_split_shortcircuit=true merge_batched_dma=true quant_recip_mul=true`，证明二期新编译的 C++ 算子 `.so` 已生效 |
+| `OPT_WV_WEIGHT_FUSION` | 模型 KV Cache 绑定阶段 | 显示 `fused_layers=16`、`target_layers=16` 及 `npu_weight_format`（如 `29` 即 `FRACTAL_NZ`），证明 16 层 $W_v$ 已离线预吸收 $R_v$ |
+| `OPT_QK_FUSED_ROTATION` | 主模型 FULL 层首次融合旋转 | 显示 `tokens`、`combined_rows=7*N`、`v_pre_rotated=true`、`backend=triton`，证明单 Triton 预处理 + 单次 `[7*N,256]@R_k` GEMM 已生效 |
 | `OPT_BATCH_PAGE_ZERO_READY` | KV Cache 清零器初始化 | 显示 `layers`、`raw_components`（如 68）合并后的 `coalesced_zero_segs`（如 34）、`tag_segs`（如 17）及 `backend=triton` |
 | `OPT_BATCH_PAGE_ZERO_EXEC` | 首次分配并清零物理页 | 显示实测 `pages`、`launches=2`、`legacy_launches=68*P` 以及单次省下的 `saved_launches` |
 | `OPT_GUARD_COPY_ELIM` | 主模型 FULL 层首次实跑 | `skipped_query_validate_copy=true skipped_output_validate_copy=true skipped_status_guards=true direct_output_inverse=true` |

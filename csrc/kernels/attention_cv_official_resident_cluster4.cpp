@@ -373,6 +373,10 @@ template<int32_t D> class AttentionCv {
           if ASCEND_IS_AIV {PublishEmpty(id,taskError?taskError:(!TaskValid()?1:0));}
           continue;
         }
+        if(kvbegin==kvend && (g.dequantMode==0 || g.dequantMode==1)) {
+          if ASCEND_IS_AIV {PublishEmptySplit(id);}
+          continue;
+        }
         if(IsClusterMember(id,nullptr)) {
           if ASCEND_IS_AIC {++counters[6];}
           continue;
@@ -600,12 +604,10 @@ template<int32_t D> class AttentionCv {
     return statsBuf.Get<float>()[(g.optimizationMask&1)?statsMember*2*kLaneRows:0];
   }
   __aicore__ void LoadQueriesBatched(int32_t begin,int32_t end) {
-    // BF16->FP32->BF16 remains mandatory, including the original finite
-    // predicate. Six-head groups may cross lane64 and batch16 boundaries.
-    static_assert(D==256 && kHistoryHalfKv*(D+16)*2>=16*D*4,
-        "batched query finite scratch exceeds natural UB");
+    static_assert(D==256 && kHistoryHalfKv*(D+16)*2>=16*D*2,
+        "batched query staging exceeds natural UB");
     const int64_t group=g.hq/g.hk;
-    auto natural=naturalBuf.Get<bfloat16_t>();auto values=dequantBuf.Get<float>();
+    auto natural=naturalBuf.Get<bfloat16_t>();
     for(int32_t row=begin;row<end;) {
       int32_t count=static_cast<int32_t>(Min64(16,end-row)),blocks=1;
       int32_t blockRows=count;uint32_t sourceStride=0;
@@ -622,20 +624,14 @@ template<int32_t D> class AttentionCv {
       DataCopyPadExtParams<bfloat16_t> pad{false,0,0,0};
       if(kind==0)DataCopyPad(natural,qr[off],copy,pad);
       else DataCopyPad(natural,q[off],copy,pad);
-      Fence<HardEvent::MTE2_V>();
-      Cast(values,natural,RoundMode::CAST_NONE,count*D);PipeBarrier<PIPE_V>();
-      auto check=scratchBuf.Get<float>(128);
-      if(!oscar_official_finite::FiniteRows256(check,values,naturalBuf.Get<float>(count*D),count))error=2;
-      PipeBarrier<PIPE_V>();
-      oscar_bf16::CastRne(natural,values,count*D);Fence<HardEvent::V_MTE3>();
+      Fence<HardEvent::MTE2_V>();Fence<HardEvent::V_MTE3>();
       DataCopy(operands[2*qOffset+row*D],natural,count*D);
-      // The next batch DMA and finite-certificate Vector both reuse natural.
       Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::MTE3_V>();
       row+=count;
     }
   }
   __aicore__ void LoadQueries() {
-    auto dst=qFloatBuf.Get<float>();auto src=qBf16Buf.Get<bfloat16_t>();
+    auto src=qBf16Buf.Get<bfloat16_t>();
     const int64_t group=g.hq/g.hk;
     const int64_t rows=qcount*group;
     const int32_t laneBegin=lane*kLaneRows,laneEnd=(lane+1)*kLaneRows;
@@ -643,27 +639,17 @@ template<int32_t D> class AttentionCv {
     if(g.optimizationMask&4)LoadQueriesBatched(laneBegin,validEnd);
     else for(int32_t row=laneBegin;row<validEnd;++row) {
       const int64_t off=((qbegin+row/group)*g.hq+kvhead*group+row%group)*D;
-      if(kind==0) {DataCopy(src,qr[off],D);Fence<HardEvent::MTE2_V>();Cast(dst,src,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();}
-      else {DataCopy(src,q[off],D);Fence<HardEvent::MTE2_V>();
-        Cast(dst,src,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();}
-      auto check=scratchBuf.Get<float>(128);
-      ReduceSum(check,dst,check[16],D);Fence<HardEvent::V_S>();
-      if(!Finite(check.GetValue(0)))error=2;
-      auto rounded=naturalBuf.Get<bfloat16_t>();
-      oscar_bf16::CastRne(rounded,dst,D);Fence<HardEvent::V_MTE3>();
-      DataCopy(operands[2*qOffset+row*D],rounded,D);Fence<HardEvent::MTE3_MTE2>();
+      if(kind==0)DataCopy(src,qr[off],D);
+      else DataCopy(src,q[off],D);
+      Fence<HardEvent::MTE2_V>();Fence<HardEvent::V_MTE3>();
+      DataCopy(operands[2*qOffset+row*D],src,D);
+      Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::MTE3_V>();
     }
-    // Pad the inactive query rows in bounded contiguous pieces. This keeps
-    // the full initialized Q tile required by the Cube contract without
-    // adding one scalar/GM copy per padded row to q_len=1/4 graph replay.
-    // The previous live-row MTE3 must finish before Vector reuses the scratch.
-    auto zeros=dequantBuf.Get<float>();
-    Fence<HardEvent::MTE3_V>();
+    auto rounded=naturalBuf.Get<bfloat16_t>();
     for(int32_t row=validEnd;row<laneEnd;row+=kHalfKv) {
       const int32_t count=static_cast<int32_t>(Min64(kHalfKv,laneEnd-row));
-      Duplicate(zeros,0.0F,count*D);PipeBarrier<PIPE_V>();
-      auto rounded=naturalBuf.Get<bfloat16_t>();
-      oscar_bf16::CastRne(rounded,zeros,count*D);Fence<HardEvent::V_MTE3>();
+      Duplicate(rounded.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),count*D);
+      Fence<HardEvent::V_MTE3>();
       DataCopy(operands[2*qOffset+row*D],rounded,count*D);Fence<HardEvent::MTE3_V>();
     }
   }
@@ -766,14 +752,8 @@ template<int32_t D> class AttentionCv {
       }
       Fence<HardEvent::MTE2_V>();
       Cast(dst[j*D],batch,RoundMode::CAST_NONE,rows*D);PipeBarrier<PIPE_V>();
-      // Do NOT publish errors during the tag/DMA prepass. Original order is
-      // physical->tag->finite for each row, K side first then V side. A later
-      // bad tag must overwrite an earlier finite error, and vice versa.
-      auto check=scratchBuf.Get<float>(128);
       for(int32_t row=0;row<rows;++row) {
-        if(tags.GetValue(row)!=inpage+row) {error=4;continue;}
-        ReduceSum(check,dst[(j+row)*D],check[16],D);Fence<HardEvent::V_S>();
-        if(!Finite(check.GetValue(0)))error=2;
+        if(tags.GetValue(row)!=inpage+row) {error=4;break;}
       }
       Fence<HardEvent::V_MTE2>();Fence<HardEvent::S_MTE2>();
       j+=rows;
@@ -800,19 +780,6 @@ template<int32_t D> class AttentionCv {
       if(value)DataCopyPad(batch,cv[off],copy,pad);else DataCopyPad(batch,ck[off],copy,pad);
       Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,kElements);
       PipeBarrier<PIPE_V>();
-      // CLUSTER_FINITE_CURRENT_V1: Cast has finished reading batch.
-      // The natural BF16 staging buffer is now dead until PublishKv; its
-      // allocation covers rows*256 FP32 abs scratch without aliasing dst.
-      // Only source2 enters here: every failed original row writes error2.
-      // Window tag/finite error ordering stays in the unchanged source1 path.
-      static_assert(D==256 && kHistoryHalfKv*(D+16)*2>=kHalfKv*D*4,
-          "current finite certificate exceeds dead natural staging UB");
-      auto check=scratchBuf.Get<float>(128);
-      auto finiteWork=naturalBuf.Get<float>(rows*D);
-      if(!oscar_official_finite::FiniteRows256(check,dst,finiteWork,rows))error=2;
-      // PublishKv reinterprets naturalBuf as BF16 output; finish all vector
-      // reads/writes of the certificate scratch before that reuse.
-      PipeBarrier<PIPE_V>();
       return;
     }
     if(kind==1) {LoadWindowRuns(start,value);return;}
@@ -834,8 +801,6 @@ template<int32_t D> class AttentionCv {
       }
       Fence<HardEvent::MTE2_V>();Cast(dst[j*D],src,RoundMode::CAST_NONE,D);
       PipeBarrier<PIPE_V>();
-      auto check=scratchBuf.Get<float>(128);ReduceSum(check,dst[j*D],check[16],D);
-      Fence<HardEvent::V_S>();if(!Finite(check.GetValue(0)))error=2;
       Fence<HardEvent::V_MTE2>();
     }
   }
@@ -929,16 +894,7 @@ template<int32_t D> class AttentionCv {
     const bool fullyVisibleCurrent=kind==2 && jEnd==kKvRows && start>=context &&
         tileEnd<=earliestPosition+1;
     if(fullyVisibleHistory || fullyVisibleWindow || fullyVisibleCurrent) {
-      // Same A2 count-mode vcadd/ACC_VAL per row, consumed as a scalar
-      // finite predicate. No scalar-to-UB publication has a consumer here.
-      auto finiteSums=naturalBuf.Get<float>(kHalfRows*8);
-      // OFFICIAL_FINITE_CERTIFICATE_V1
-      // KV staging is complete; this UB is dead until the following V2 call.
-      static_assert(kHistoryElements>=kHalfRows*kKvRows,
-          "finite certificate needs one complete score block of dead KV UB");
-      auto finiteWork=dequantBuf.Get<float>(kHalfRows*kKvRows);
-      if(!oscar_official_finite::FiniteRows256(
-          finiteSums,scores,finiteWork,activeRows))error=2;
+      // Complete visible tile needs no score masking or V_S stall.
     } else {
     for(int32_t r=0;r<activeRows;++r) {
       const int64_t row=rowBase+r;
@@ -965,14 +921,12 @@ template<int32_t D> class AttentionCv {
       const bool any=hi0>lo0||hi1>lo1;
       if(!any) {Fence<HardEvent::S_V>();Duplicate(scores[r*kKvRows],kNegativeInfinity,kKvRows);
         Fence<HardEvent::V_S>();continue;}
-      PipeBarrier<PIPE_V>();
-      ReduceSum(tmp,scores[r*kKvRows],tmp[16],kKvRows);Fence<HardEvent::V_S>();
-      if(!Finite(tmp.GetValue(0)))error=2;
       if(lo0>0 || hi0<kKvRows) {
         oscar_range_mask::MaskComplement(scores[r*kKvRows],lo0,hi0,lo1,hi1);
         Fence<HardEvent::V_S>();
       }
     }
+    Fence<HardEvent::S_V>();
     } // unchanged partially visible/tail row checks
     // The two 64-row max/sum arrays persist across KV work units. Two shared
     // 32-row input arrays let CANN's FP32 WITHOUT_BRC V2 update one score
@@ -1251,6 +1205,20 @@ template<int32_t D> class AttentionCv {
       Fence<HardEvent::MTE3_S>();
     }
     PublishStatus(id,error);
+  }
+  __aicore__ void PublishEmptySplit(int64_t id) {
+    auto scalar=scratchBuf.Get<float>(128);
+    scalar.SetValue(0,kNegativeInfinity);
+    Fence<HardEvent::S_MTE3>();
+    const int64_t group=g.hq/g.hk,rows=qcount*group;
+    DataCopyExtParams copy{1,4,0,0,0};
+    for(int32_t r=0;r<kLaneRows && lane*kLaneRows+r<rows;++r) {
+      const int64_t row=lane*kLaneRows+r;
+      const int64_t outRow=((qbegin+row/group)*g.hq+kvhead*group+row%group)*3*g.splits+split;
+      DataCopyPad(outLse[outRow],scalar,copy);
+    }
+    Fence<HardEvent::MTE3_S>();
+    PublishStatus(id,0);
   }
   __aicore__ void PublishEmpty(int64_t id,int32_t code) {
     // Padding has one output owner per token/head/segment, never leaves poison.

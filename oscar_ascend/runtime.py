@@ -204,13 +204,22 @@ class GraphWorkspace:
         c = geometry.history_tokens
         self.query_rot = torch.empty((c, h, d), dtype=torch.bfloat16 if geometry.aligned_math else torch.float32, device=device)
         # qkv.split leaves a strided value projection in the native model.
-        # These bounded current-step copies are reused; no historical KV is
-        # ever copied here. Contiguous projections use their original storage.
-        self.query_input = torch.empty((n, h, d), dtype=torch.bfloat16, device=device)
-        self.key_input = torch.empty((n, geometry.kv_heads, d), dtype=torch.bfloat16, device=device)
+        # Back (query_input, key_input) and (query_rot_bf16, key_rot_bf16) with
+        # contiguous [(H+Hk)*N, D] slabs at zero extra byte cost so Q and
+        # centered K can share one [7*N, D] @ R_k GEMM without extra HBM.
+        self._qk_input_arena = torch.empty(((h + geometry.kv_heads) * n, d), dtype=torch.bfloat16, device=device)
+        self.query_input = self._qk_input_arena[:n * h].view(n, h, d)
+        self.key_input = self._qk_input_arena[n * h:].view(n, geometry.kv_heads, d)
         self.value_input = torch.empty_like(self.key_input)
-        self.query_rot_bf16 = (torch.empty((n if geometry.official_math else c,h,d),dtype=torch.bfloat16,device=device) if geometry.aligned_math else None)
-        self.key_rot_bf16 = torch.empty_like(self.key_input) if geometry.aligned_math else None
+        if geometry.official_math:
+            self._qk_rot_arena = torch.empty(((h + geometry.kv_heads) * n, d), dtype=torch.bfloat16, device=device)
+            self.query_rot_bf16 = self._qk_rot_arena[:n * h].view(n, h, d)
+            self.key_rot_bf16 = self._qk_rot_arena[n * h:].view(n, geometry.kv_heads, d)
+        else:
+            self._qk_rot_arena = None
+            self.query_rot_bf16 = (torch.empty((c, h, d), dtype=torch.bfloat16, device=device)
+                                   if geometry.aligned_math else None)
+            self.key_rot_bf16 = torch.empty_like(self.key_input) if geometry.aligned_math else None
         self.value_rot_bf16 = torch.empty_like(self.key_input) if geometry.aligned_math else None
         self.centered_key_bf16 = torch.empty_like(self.key_input) if geometry.official_math else None
         self.final_status = torch.empty((n,h),dtype=torch.int32,device=device) if geometry.official_math else None
@@ -326,6 +335,7 @@ class LayerState:
     key_clip_ratio: float | None = None
     attention_counters: Any = None
     is_identity_rotation: bool = False
+    v_pre_rotated: bool = False
 
 
 @dataclass(frozen=True)
@@ -565,7 +575,14 @@ class AscendRuntimeProvider:
             from .internal_breakdown import wrap_ops
             self.ops = wrap_ops(self.ops)
         self._ready = True
+        import sys
         from .opt_log import BRANCH_TAG, emit_opt_once
+        ext_mod = sys.modules.get("_oscar_ascend_ops")
+        cpp_opt_level = (
+            int(ext_mod.kernel_opt_level())
+            if ext_mod is not None and hasattr(ext_mod, "kernel_opt_level")
+            else 0
+        )
         emit_opt_once(
             "OPT_SUITE_ACTIVE",
             branch=BRANCH_TAG,
@@ -575,7 +592,20 @@ class AscendRuntimeProvider:
             mtp_fused_discard=True,
             current_only_prepare_reuse=True,
             host_fastpath=True,
+            cpp_kernels_v2=cpp_opt_level >= 2,
+            wv_weight_fusion=True,
+            qk_fused_rotation=True,
         )
+        if cpp_opt_level >= 2:
+            emit_opt_once(
+                "OPT_CPP_KERNELS_V2",
+                kernel_opt_level=cpp_opt_level,
+                unpack_fast=True,
+                task_min_tile_align=True,
+                empty_split_shortcircuit=True,
+                merge_batched_dma=True,
+                quant_recip_mul=True,
+            )
 
     def get_impl_cls(self):
         from .integration.impl import OscarAttentionImpl
@@ -933,6 +963,139 @@ class AscendRuntimeProvider:
             result[name] = prepared[canonical]
         return result
 
+    def _maybe_absorb_wv_rotations(self, runner, full_specs, rotations) -> dict[str, int]:
+        """Pre-absorb R_v into unquantized BF16 qkv_proj W_v weights (FRACTAL_NZ-safe).
+
+        In Qwen3.5/3.8 FULL layers, v = linear(x, W_v, b_v) goes directly into
+        OSCAR self.attn without RMSNorm, RoPE, or pre-attn gating, where
+        rotate_inputs computes v_rot = v @ R_v = linear(x, R_v.T @ W_v, b_v @ R_v).
+        Pre-rotating W_v in FP32 once after model loading eliminates 16 Cube
+        GEMMs on every forward step while preserving FRACTAL_NZ weight layout.
+        """
+        if not self.config.get("experimental_official_math", False):
+            return {}
+        model = getattr(runner, "model", None)
+        if model is None or not hasattr(model, "named_modules"):
+            return {}
+        import torch
+        qkv_by_layer: dict[str, Any] = {}
+        for _, module in model.named_modules():
+            attn_mod = getattr(module, "attn", None)
+            qkv_mod = getattr(module, "qkv_proj", None)
+            lname = getattr(attn_mod, "layer_name", None) if attn_mod is not None else None
+            if isinstance(lname, str) and lname in full_specs and qkv_mod is not None:
+                qkv_by_layer[lname] = qkv_mod
+        if not qkv_by_layer:
+            return {}
+
+        absorbed: dict[str, int] = {}
+        with torch.no_grad():
+            for name, spec in full_specs.items():
+                canonical = canonical_rotation_name(name)
+                if canonical is None:
+                    continue
+                qkv_proj = qkv_by_layer.get(name)
+                if qkv_proj is None:
+                    continue
+                quant_method = getattr(qkv_proj, "quant_method", None)
+                if (quant_method is None
+                        or type(quant_method).__name__ not in {
+                            "AscendUnquantizedLinearMethod", "UnquantizedLinearMethod"}
+                        or getattr(qkv_proj, "precast_fp32_weight", False)):
+                    continue
+                weight_param = getattr(qkv_proj, "weight", None)
+                if (weight_param is None
+                        or not torch.is_tensor(weight_param.data)
+                        or weight_param.data.dtype != torch.bfloat16):
+                    continue
+                q_heads = int(getattr(qkv_proj, "num_heads", -1))
+                k_heads = int(getattr(qkv_proj, "num_kv_heads", -1))
+                h_size = int(getattr(qkv_proj, "head_size", -1))
+                vh_size = int(getattr(qkv_proj, "v_head_size", h_size))
+                kv_size = spec.num_kv_heads * spec.head_size
+                expected_out = q_heads * h_size + k_heads * h_size + k_heads * vh_size
+                if (k_heads != spec.num_kv_heads
+                        or h_size != spec.head_size
+                        or vh_size != spec.head_size
+                        or expected_out <= kv_size):
+                    continue
+
+                w_data = weight_param.data
+                orig_fmt = 2  # ACL_FORMAT_ND
+                if w_data.device.type == "npu":
+                    import torch_npu
+                    orig_fmt = int(torch_npu.get_npu_format(w_data))
+
+                rv_fp32 = rotations[name].inverse_value_transposed
+                if rv_fp32.ndim not in (2, 3):
+                    continue
+                if rv_fp32.ndim == 3 and tuple(rv_fp32.shape) != (
+                        spec.num_kv_heads, spec.head_size, spec.head_size):
+                    continue
+                if rv_fp32.ndim == 2 and tuple(rv_fp32.shape) != (
+                        spec.head_size, spec.head_size):
+                    continue
+
+                rot_sig = (canonical, int(rv_fp32.data_ptr()), tuple(rv_fp32.shape))
+                prev_sig = getattr(qkv_proj, "_oscar_wv_absorbed_sig", None)
+                if prev_sig == rot_sig:
+                    absorbed[name] = orig_fmt
+                    continue
+                if prev_sig is not None:
+                    raise OscarReadinessError(
+                        f"qkv_proj W_v for {name} was already absorbed with a different rotation"
+                    )
+
+                if w_data.device.type == "npu" and orig_fmt != 2:
+                    import torch_npu
+                    w_nd = torch_npu.npu_format_cast(w_data, 2)
+                else:
+                    w_nd = w_data
+                if w_nd.ndim != 2 or w_nd.shape[0] != expected_out:
+                    continue
+
+                w_work = w_nd.clone() if (w_data.device.type == "npu" and orig_fmt != 2) else w_nd
+                wv_view = w_work[-kv_size:, :].view(spec.num_kv_heads, spec.head_size, -1)
+                for head_idx in range(spec.num_kv_heads):
+                    mat = rv_fp32 if rv_fp32.ndim == 2 else rv_fp32[head_idx]
+                    mat_f32 = mat.to(device=w_work.device, dtype=torch.float32)
+                    head_f32 = wv_view[head_idx].to(dtype=torch.float32)
+                    wv_view[head_idx].copy_(
+                        torch.matmul(mat_f32.T, head_f32).to(dtype=torch.bfloat16)
+                    )
+
+                bias_param = getattr(qkv_proj, "bias", None)
+                if (bias_param is not None
+                        and torch.is_tensor(bias_param.data)
+                        and bias_param.data.numel() == expected_out):
+                    bv_view = bias_param.data[-kv_size:].view(spec.num_kv_heads, spec.head_size)
+                    for head_idx in range(spec.num_kv_heads):
+                        mat = rv_fp32 if rv_fp32.ndim == 2 else rv_fp32[head_idx]
+                        mat_f32 = mat.to(device=bias_param.data.device, dtype=torch.float32)
+                        b_f32 = bv_view[head_idx].to(dtype=torch.float32)
+                        bv_view[head_idx].copy_(
+                            torch.matmul(b_f32, mat_f32).to(dtype=bias_param.data.dtype)
+                        )
+
+                if w_data.device.type == "npu" and orig_fmt != 2:
+                    import torch_npu
+                    weight_param.data = torch_npu.npu_format_cast(w_work.contiguous(), orig_fmt)
+                setattr(qkv_proj, "_oscar_wv_absorbed_sig", rot_sig)
+                absorbed[name] = orig_fmt
+
+        if absorbed:
+            from .opt_log import emit_opt_once
+            target_total = sum(1 for lname in full_specs if canonical_rotation_name(lname) is not None)
+            fmts = ",".join(str(fmt) for fmt in sorted(set(absorbed.values())))
+            emit_opt_once(
+                "OPT_WV_WEIGHT_FUSION",
+                fused_layers=len(absorbed),
+                target_layers=target_total,
+                npu_weight_formats=fmts,
+                saved_cube_gemms_per_step=len(absorbed),
+            )
+        return absorbed
+
     def reshape_kv_cache_tensors(self, runner, config, raw, native_reshape):
         import torch
         from .integration.specs import OscarFullAttentionSpec, packed_view
@@ -948,6 +1111,7 @@ class AscendRuntimeProvider:
         finally:
             runner.runner_only_attn_layers = previous
         rotations = self._rotations(full, runner.device)
+        absorbed_wv = self._maybe_absorb_wv_rotations(runner, full, rotations)
         scheduler = runner.vllm_config.scheduler_config
         capture_sizes = runner.vllm_config.compilation_config.cudagraph_capture_sizes or []
         token_capacity = max(scheduler.max_num_batched_tokens, max(capture_sizes, default=0))
@@ -1006,7 +1170,8 @@ class AscendRuntimeProvider:
                                           if self.config.get("experimental_official_math",False) else None,
                                           getattr(rotation, "key_clip_ratio", None),
                                           self._attention_counters(name),
-                                          is_identity)
+                                          is_identity,
+                                          name in absorbed_wv)
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,

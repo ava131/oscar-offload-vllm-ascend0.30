@@ -151,7 +151,16 @@ template<class Slot> class AttentionTasks {
           if(kind==1) {first=0;last=Min(sink,context)+context-cut;}
           if(kind==2) {first=context;last=firstPos+count;}
         }
-        const int64_t width=(last-first+splits-1)/splits;
+        const int64_t span=last-first;
+        int64_t width=(span+splits-1)/splits;
+        if(span>0) {
+          // Enforce 256-KV tile-aligned minimum split granularity so short
+          // window (<=320) and current (<=256) intervals run on split 0
+          // instead of fragmenting across 20 cores, while history splits
+          // run >=2 full 256-KV tiles and avoid straddling tile boundaries.
+          const int64_t minWidth=(kind==2)?256:512;
+          width=((Max(width,minWidth)+255)/256)*256;
+        }
         const int64_t splitBegin=Min(last,first+split*width);
         const int64_t splitEnd=Min(last,splitBegin+width);
         row.SetValue(0,token); row.SetValue(1,count); row.SetValue(2,h);

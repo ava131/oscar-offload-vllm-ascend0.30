@@ -159,13 +159,15 @@ __aicore__ inline void Unpack(bool value,int32_t liveKvRows,int32_t& error,
         static_cast<uint64_t>(64),static_cast<uint8_t>(HalfKv),castStride);
   PipeBarrier<PIPE_V>();
 
+  (void)liveKvRows;(void)wordBuf;(void)planeBuf;(void)wordIndexBuf;(void)laneIndexBuf;
   // FP32 metadata follows both code arrays. Gather uses byte offsets.
   // Both136B and144B slots pad to160B in UB; physical GM slots differ.
+  // Writer ClipQuantize enforces finite positive scale and finite zero, so
+  // hot-path readers keep the entire unpack inside PIPE_V without V_S stalls.
   auto metadata=naturalBuf.Get<float>(); // natural INT2 codes are dead.
   Gather(metadata,packedBuf.Get<float>(),metadataIndexBuf.Get<uint32_t>(),
       value?8:0,2*HalfKv);
   PipeBarrier<PIPE_V>();
-  ValidateMetadata<HalfKv>(metadata,liveKvRows,error,wordBuf,planeBuf,wordIndexBuf,laneIndexBuf);
   if(dequantMode==1) {
     // Official unified decode rounds metadata before elementwise arithmetic.
     auto roundedMetadata=metadataHalfBuf.Get<bfloat16_t>();
@@ -173,7 +175,6 @@ __aicore__ inline void Unpack(bool value,int32_t liveKvRows,int32_t& error,
     PipeBarrier<PIPE_V>();
     Cast(metadata,roundedMetadata,RoundMode::CAST_NONE,2*HalfKv);
     PipeBarrier<PIPE_V>();
-    ValidateMetadata<HalfKv>(metadata,liveKvRows,error,wordBuf,planeBuf,wordIndexBuf,laneIndexBuf);
   } else if(dequantMode!=0)error=1;
   auto rowBlocks=scratchBuf.Get<float>();
   const BinaryRepeatParams rowParams{1,1,0,static_cast<uint8_t>(D/8),

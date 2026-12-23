@@ -137,7 +137,8 @@ def dispatch_current_suffix(impl, layer, query, key, value, kv_cache, metadata,
         q, k, v = project_inputs(
             state, metadata, query[cut:actual], key[cut:actual], value[cut:actual], h, hk, d,
             allow_strided=(official_math and not identity_bypass
-                           and impl.provider.config.get("experimental_strided_projection", False)))
+                           and impl.provider.config.get("experimental_strided_projection", False)),
+            fused_qk=(fast_official and not identity_bypass))
         if cached_prep is not None:
             slots = cached_prep.slots
             positions = cached_prep.positions

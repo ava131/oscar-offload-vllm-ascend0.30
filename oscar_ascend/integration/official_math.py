@@ -6,9 +6,92 @@ buffers are used; no history materialization or implicit CPU path exists.
 """
 from .aligned_math import _matrix
 from .runtime_api import OscarReadinessError
+from ..opt_log import emit_opt_once
 
 CACHE_FORMAT = "striped_rotated_fp32_v3"
 CONTRACT = "oscar_bf16_attention_v4"
+
+_TRITON_PACK_KERNEL = None
+_TRITON_PACK_CHECKED = False
+
+
+def _get_pack_q_center_k_and_v_kernel():
+    global _TRITON_PACK_KERNEL, _TRITON_PACK_CHECKED
+    if _TRITON_PACK_CHECKED:
+        return _TRITON_PACK_KERNEL
+    _TRITON_PACK_CHECKED = True
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit(do_not_specialize=["n", "q_s0", "q_s1", "k_s0", "k_s1", "v_s0", "v_s1"])
+        def _pack_q_center_k_and_v_kernel(
+            q_ptr,
+            k_ptr,
+            mean_ptr,
+            v_in_ptr,
+            qk_out_ptr,
+            v_out_ptr,
+            n,
+            q_s0,
+            q_s1,
+            k_s0,
+            k_s1,
+            v_s0,
+            v_s1,
+            H: tl.constexpr,
+            HK: tl.constexpr,
+            HAS_MEAN: tl.constexpr,
+            COPY_V: tl.constexpr,
+            D: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            num_progs = tl.num_programs(0)
+            rows_per_tok: tl.constexpr = H + HK + (HK if COPY_V else 0)
+            total_rows = n * rows_per_tok
+            cols = tl.arange(0, D)
+            q_total = n * H
+            for idx in range(pid, total_rows, num_progs):
+                tok = idx // rows_per_tok
+                sub = idx - tok * rows_per_tok
+                if sub < H:
+                    val = tl.load(q_ptr + tok * q_s0 + sub * q_s1 + cols)
+                    out_row = tok * H + sub
+                    tl.store(qk_out_ptr + out_row * D + cols, val)
+                elif sub < H + HK:
+                    kh = sub - H
+                    k_val = tl.load(k_ptr + tok * k_s0 + kh * k_s1 + cols)
+                    if HAS_MEAN:
+                        m_val = tl.load(mean_ptr + kh * D + cols)
+                        k_val = (k_val.to(tl.float32) - m_val.to(tl.float32)).to(tl.bfloat16)
+                    out_row = q_total + tok * HK + kh
+                    tl.store(qk_out_ptr + out_row * D + cols, k_val)
+                else:
+                    if COPY_V:
+                        vh = sub - (H + HK)
+                        v_val = tl.load(v_in_ptr + tok * v_s0 + vh * v_s1 + cols)
+                        out_row = tok * HK + vh
+                        tl.store(v_out_ptr + out_row * D + cols, v_val)
+
+        _TRITON_PACK_KERNEL = _pack_q_center_k_and_v_kernel
+    except Exception:
+        _TRITON_PACK_KERNEL = None
+    return _TRITON_PACK_KERNEL
+
+
+def can_fuse_qk_rotation(state) -> bool:
+    """Return True when Q and centered K can share one [(H+Hk)*N, D] @ R_k GEMM."""
+    from .guard_diag import guard_diag_enabled
+    if guard_diag_enabled() or getattr(state, "is_identity_rotation", False):
+        return False
+    workspace = getattr(state, "workspace", None)
+    if workspace is None:
+        return False
+    if (getattr(workspace, "_qk_input_arena", None) is None
+            or getattr(workspace, "_qk_rot_arena", None) is None):
+        return False
+    rk = getattr(state, "rotation_k_bf16", None)
+    return rk is not None and getattr(rk, "ndim", 0) == 2 and workspace.geometry.head_dim == 256
 
 
 def _rotation_out(state, name, value, target, torch, *, inverse=False):
@@ -50,12 +133,28 @@ def reader_rotation(state):
     return matrix[0] if matrix.ndim == 3 else matrix
 
 
-def project_inputs(state, metadata, query, key, value, heads, kv_heads, dim, *, allow_strided):
+def project_inputs(state, metadata, query, key, value, heads, kv_heads, dim, *,
+                   allow_strided, fused_qk=False):
     workspace = state.workspace
     n = query.shape[0]
-    q = workspace.projection(query, workspace.query_input, n, heads, dim, allow_strided=allow_strided)
-    k = workspace.projection(key, workspace.key_input, n, kv_heads, dim, allow_strided=allow_strided)
-    v = workspace.projection(value, workspace.value_input, n, kv_heads, dim, allow_strided=allow_strided)
+    if fused_qk and can_fuse_qk_rotation(state):
+        ws_storages = workspace._workspace_storages
+        qv = query.view(n, heads, dim)
+        kv = key.view(n, kv_heads, dim)
+        vv = value.view(n, kv_heads, dim)
+        q = (qv if (qv.stride(2) == 1 and qv.untyped_storage().data_ptr() not in ws_storages)
+             else workspace.projection(query, workspace.query_input, n, heads, dim, allow_strided=False))
+        k = (kv if (kv.stride(2) == 1 and kv.untyped_storage().data_ptr() not in ws_storages)
+             else workspace.projection(key, workspace.key_input, n, kv_heads, dim, allow_strided=allow_strided))
+        if getattr(state, "v_pre_rotated", False):
+            v = (vv if (vv.stride(2) == 1 and vv.untyped_storage().data_ptr() not in ws_storages)
+                 else workspace.projection(value, workspace.value_input, n, kv_heads, dim, allow_strided=False))
+        else:
+            v = workspace.projection(value, workspace.value_input, n, kv_heads, dim, allow_strided=allow_strided)
+    else:
+        q = workspace.projection(query, workspace.query_input, n, heads, dim, allow_strided=allow_strided)
+        k = workspace.projection(key, workspace.key_input, n, kv_heads, dim, allow_strided=allow_strided)
+        v = workspace.projection(value, workspace.value_input, n, kv_heads, dim, allow_strided=allow_strided)
     if getattr(state, "attention_counters", None) is not None:
         from ..attention_observation import record_projection
         routes = []
@@ -93,6 +192,107 @@ def _center_key(state, key, torch):
     return centered
 
 
+def _validate_key_mean(state, heads, dim, device, torch):
+    mean = getattr(state, "key_mean_bf16", None)
+    if mean is None:
+        return None
+    shape = (dim,) if heads == 1 else (heads, dim)
+    if (mean.dtype != torch.bfloat16 or tuple(mean.shape) != shape
+            or mean.device != device or not mean.is_contiguous()):
+        raise OscarReadinessError(
+            "perhead-center requires a contiguous BF16 mean per local KV head; "
+            "a [D] mean requires one local KV head"
+        )
+    return mean
+
+
+def _rotate_qk_fused_and_v(state, query, key, value, torch):
+    """Fuse Q packing + K centering (+ optional strided V packing) and 1 GEMM."""
+    workspace = state.workspace
+    n, h, dim = query.shape
+    hk = key.shape[1]
+    rk = _matrix(state, "rotation_k_bf16", dim, torch)
+    mean = _validate_key_mean(state, hk, dim, key.device, torch)
+    v_pre = bool(getattr(state, "v_pre_rotated", False))
+    vbuf = workspace.value_rot_bf16
+    ws_storages = workspace._workspace_storages
+    v_external_contig = (
+        v_pre
+        and value.is_contiguous()
+        and value.untyped_storage().data_ptr() not in ws_storages
+    )
+    copy_v_in_kernel = bool(v_pre and not v_external_contig and value.stride(2) == 1)
+
+    total_qk_rows = (h + hk) * n
+    qk_in = workspace._qk_input_arena[:total_qk_rows]
+    qk_out = workspace._qk_rot_arena[:total_qk_rows]
+
+    kernel = _get_pack_q_center_k_and_v_kernel() if query.device.type == "npu" else None
+    used_triton = False
+    if kernel is not None and query.stride(2) == 1 and key.stride(2) == 1:
+        rows_per_tok = h + hk + (hk if copy_v_in_kernel else 0)
+        total_rows = n * rows_per_tok
+        max_progs = max(1, 2 * int(workspace.geometry.cube_cores))
+        grid = (min(total_rows, max_progs),)
+        mean_arg = mean if mean is not None else rk
+        v_out_slice = vbuf[:n]
+        kernel[grid](
+            query,
+            key,
+            mean_arg,
+            value,
+            qk_in,
+            v_out_slice,
+            n,
+            query.stride(0),
+            query.stride(1),
+            key.stride(0),
+            key.stride(1),
+            value.stride(0),
+            value.stride(1),
+            H=h,
+            HK=hk,
+            HAS_MEAN=mean is not None,
+            COPY_V=copy_v_in_kernel,
+            D=dim,
+        )
+        used_triton = True
+    else:
+        q_dst = qk_in[:n * h].view(n, h, dim)
+        k_dst = qk_in[n * h:total_qk_rows].view(n, hk, dim)
+        q_dst.copy_(query)
+        if mean is not None:
+            torch.sub(key, mean.view(1, hk, dim), out=k_dst)
+        else:
+            k_dst.copy_(key)
+        if copy_v_in_kernel:
+            vbuf[:n].copy_(value)
+
+    torch.matmul(qk_in, rk, out=qk_out)
+    qr = qk_out[:n * h].view(n, h, dim)
+    kr = qk_out[n * h:total_qk_rows].view(n, hk, dim)
+
+    if v_pre:
+        if v_external_contig:
+            vr = value
+        else:
+            if not copy_v_in_kernel:
+                vbuf[:n].copy_(value)
+            vr = vbuf[:n]
+    else:
+        _rotation_out(state, "rotation_v_bf16", value, vbuf[:n], torch)
+        vr = vbuf[:n]
+
+    emit_opt_once(
+        "OPT_QK_FUSED_ROTATION",
+        tokens=n,
+        combined_rows=total_qk_rows,
+        v_pre_rotated=v_pre,
+        backend="triton" if used_triton else "aten",
+    )
+    return qr, kr, vr
+
+
 def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
     import torch
     from .guard_diag import guard_diag_enabled
@@ -107,6 +307,14 @@ def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
         kr = key if key.is_contiguous() else workspace.projection(key, workspace.key_input, n, key.shape[1], dim)
         vr = value if value.is_contiguous() else workspace.projection(value, workspace.value_input, n, value.shape[1], dim)
         return qr, kr, vr
+    if can_fuse_qk_rotation(state):
+        qk_in_storage = workspace._qk_input_arena.untyped_storage().data_ptr()
+        qk_out_storage = workspace._qk_rot_arena.untyped_storage().data_ptr()
+        q_storage = query.untyped_storage().data_ptr()
+        k_storage = key.untyped_storage().data_ptr()
+        if (q_storage not in (qk_in_storage, qk_out_storage)
+                and k_storage not in (qk_in_storage, qk_out_storage)):
+            return _rotate_qk_fused_and_v(state, query, key, value, torch)
     diag = guard_diag_enabled()
     if current_only:
         qr = workspace.query_input[:n]
@@ -132,8 +340,17 @@ def rotate_inputs(ops, state, query, key, value, slots, *, current_only=False):
         else:
             _rotation_out(state, "rotation_k_bf16", query, qr, torch)
     _rotation_out(state, "rotation_k_bf16", _center_key(state, key, torch), kbuf[:n], torch)
-    _rotation_out(state, "rotation_v_bf16", value, vbuf[:n], torch)
-    return qr, kbuf[:n], vbuf[:n]
+    if getattr(state, "v_pre_rotated", False) and not diag:
+        ws_storages = workspace._workspace_storages
+        if value.is_contiguous() and value.untyped_storage().data_ptr() not in ws_storages:
+            vr = value
+        else:
+            vbuf[:n].copy_(value)
+            vr = vbuf[:n]
+    else:
+        _rotation_out(state, "rotation_v_bf16", value, vbuf[:n], torch)
+        vr = vbuf[:n]
+    return qr, kbuf[:n], vr
 
 
 def eager_write_extent(metadata, padded_tokens, main_prefill):
@@ -157,7 +374,14 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
     if rotated_kv is None:
         kr, vr = state.workspace.key_rot_bf16[:n], state.workspace.value_rot_bf16[:n]
         _rotation_out(state, "rotation_k_bf16", _center_key(state, key, torch), kr, torch)
-        _rotation_out(state, "rotation_v_bf16", value, vr, torch)
+        if getattr(state, "v_pre_rotated", False):
+            ws_storages = state.workspace._workspace_storages
+            if value.is_contiguous() and value.untyped_storage().data_ptr() not in ws_storages:
+                vr = value
+            else:
+                vr.copy_(value)
+        else:
+            _rotation_out(state, "rotation_v_bf16", value, vr, torch)
     else:
         kr, vr = rotated_kv
     # The last K/V pair supplies the exact window, before clipping. Using

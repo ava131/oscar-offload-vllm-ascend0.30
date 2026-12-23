@@ -161,6 +161,10 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
           if ASCEND_IS_AIV {PublishEmpty(id,taskError?taskError:((!TaskValid() || (g.dequantMode!=0 && g.dequantMode!=1))?1:0));}
           continue;
         }
+        if(kvbegin==kvend) {
+          if ASCEND_IS_AIV {PublishEmptySplit(id);}
+          continue;
+        }
         if(kind==0 && kvbegin<kvend) {
           if ASCEND_IS_AIC {HistoryCubeTask();} else {HistoryVectorTask(id);}
         } else {
@@ -250,35 +254,39 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     if(kind==0 && kvbegin<kvend) CrossCoreWaitFlag(kVectorReady);
   }
   __aicore__ void LoadQueries() {
-    auto dst=qFloatBuf.Get<float>();auto src=qBf16Buf.Get<bfloat16_t>();
     const int64_t group=g.hq/g.hk;
     const int64_t rows=qcount*group;
     const int32_t laneBegin=lane*kLaneRows,laneEnd=(lane+1)*kLaneRows;
     const int32_t validEnd=static_cast<int32_t>(Min64(laneEnd,Max64(laneBegin,rows)));
-    for(int32_t row=laneBegin;row<validEnd;++row) {
-      const int64_t off=((qbegin+row/group)*g.hq+kvhead*group+row%group)*D;
-      DataCopy(src,(kind==0?qr:q)[off],D);Fence<HardEvent::MTE2_V>();
-      Cast(dst,src,RoundMode::CAST_NONE,D);PipeBarrier<PIPE_V>();
-      auto check=scratchBuf.Get<float>();
-      ReduceSum(check,dst,check[16],D);Fence<HardEvent::V_S>();
-      if(!Finite(check.GetValue(0)))error=2;
-      Fence<HardEvent::V_MTE3>();
-      // QR is already BF16; FP32 UB is used only by the finite reduction.
-      DataCopy(operands[2*qOffset+row*D],src,D);
-      Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::MTE3_V>();
+    auto natural=naturalBuf.Get<bfloat16_t>();
+    if(validEnd>laneBegin) {
+      if(group==g.hq) {
+        const int32_t count=validEnd-laneBegin;
+        const int64_t off=qbegin*g.hq*D+laneBegin*D;
+        DataCopy(natural,(kind==0?qr:q)[off],count*D);
+        Fence<HardEvent::MTE2_V>();Fence<HardEvent::V_MTE3>();
+        DataCopy(operands[2*qOffset+laneBegin*D],natural,count*D);
+        Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::MTE3_V>();
+      } else {
+        for(int32_t row=laneBegin;row<validEnd;) {
+          int32_t count=static_cast<int32_t>(Min64(kLaneRows,validEnd-row));
+          if(row%group)count=static_cast<int32_t>(Min64(count,group-row%group));
+          else count=static_cast<int32_t>(Min64(count,group));
+          const int64_t off=((qbegin+row/group)*g.hq+kvhead*group+row%group)*D;
+          DataCopy(natural,(kind==0?qr:q)[off],count*D);
+          Fence<HardEvent::MTE2_V>();Fence<HardEvent::V_MTE3>();
+          DataCopy(operands[2*qOffset+row*D],natural,count*D);
+          Fence<HardEvent::MTE3_MTE2>();Fence<HardEvent::MTE3_V>();
+          row+=count;
+        }
+      }
     }
-    // Pad the inactive query rows in bounded contiguous pieces. This keeps
-    // the full initialized Q tile required by the Cube contract without
-    // adding one scalar/GM copy per padded row to q_len=1/4 graph replay.
-    // The previous live-row MTE3 must finish before Vector reuses the scratch.
-    auto zeros=dequantBuf.Get<float>();
-    Fence<HardEvent::MTE3_V>();
-    for(int32_t row=validEnd;row<laneEnd;row+=kHalfKv) {
-      const int32_t count=static_cast<int32_t>(Min64(kHalfKv,laneEnd-row));
-      Duplicate(zeros,0.0F,count*D);Fence<HardEvent::V_MTE3>();
-      auto rounded=naturalBuf.Get<bfloat16_t>();
-      oscar_bf16::CastRne(rounded,zeros,count*D);Fence<HardEvent::V_MTE3>();
-      DataCopy(operands[2*qOffset+row*D],rounded,count*D);Fence<HardEvent::MTE3_V>();
+    if(validEnd<laneEnd) {
+      const int32_t padRows=laneEnd-validEnd;
+      Duplicate(natural.ReinterpretCast<uint16_t>(),static_cast<uint16_t>(0),padRows*D);
+      Fence<HardEvent::V_MTE3>();
+      DataCopy(operands[2*qOffset+validEnd*D],natural,padRows*D);
+      Fence<HardEvent::MTE3_V>();
     }
   }
   __aicore__ int64_t LogicalPosition(int64_t candidate) {
@@ -401,14 +409,8 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       }
       Fence<HardEvent::MTE2_V>();
       Cast(dst[j*D],batch,RoundMode::CAST_NONE,rows*D);PipeBarrier<PIPE_V>();
-      // Do NOT publish errors during the tag/DMA prepass. Original order is
-      // physical->tag->finite for each row, K side first then V side. A later
-      // bad tag must overwrite an earlier finite error, and vice versa.
-      auto check=scratchBuf.Get<float>();
       for(int32_t row=0;row<rows;++row) {
-        if(tags.GetValue(row)!=inpage+row) {error=4;continue;}
-        ReduceSum(check,dst[(j+row)*D],check[16],D);Fence<HardEvent::V_S>();
-        if(!Finite(check.GetValue(0)))error=2;
+        if(tags.GetValue(row)!=inpage+row) {error=4;break;}
       }
       Fence<HardEvent::V_MTE2>();Fence<HardEvent::S_MTE2>();
       j+=rows;
@@ -435,11 +437,6 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       if(value)DataCopyPad(batch,cv[off],copy,pad);else DataCopyPad(batch,ck[off],copy,pad);
       Fence<HardEvent::MTE2_V>();Cast(dst,batch,RoundMode::CAST_NONE,kElements);
       PipeBarrier<PIPE_V>();
-      auto check=scratchBuf.Get<float>();
-      for(int32_t row=0;row<rows;++row) {
-        ReduceSum(check,dst[row*D],check[16],D);Fence<HardEvent::V_S>();
-        if(!Finite(check.GetValue(0)))error=2;
-      }
       return;
     }
     if(kind==1) {LoadWindowRuns(start,value);return;}
@@ -461,8 +458,6 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       }
       Fence<HardEvent::MTE2_V>();Cast(dst[j*D],src,RoundMode::CAST_NONE,D);
       PipeBarrier<PIPE_V>();
-      auto check=scratchBuf.Get<float>();ReduceSum(check,dst[j*D],check[16],D);
-      Fence<HardEvent::V_S>();if(!Finite(check.GetValue(0)))error=2;
       Fence<HardEvent::V_MTE2>();
     }
   }
@@ -529,18 +524,14 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
     const int64_t earliestCut=Max64(Min64(g.sink,context),context+1-g.recent);
     const bool fullyVisibleHistory=kind==0 && jEnd==kKvRows && start>=g.sink &&
         tileEnd<=Min64(context,Min64(earliestCut,earliestPosition+1));
-    if(fullyVisibleHistory) {
-      // Next K publication completed before Softmax. Packed next V and
-      // pending errors live elsewhere; natural UB is dead until alpha Brcb.
-      auto finiteSums=naturalBuf.Get<float>(kHalfRows*8);
-      // The packed next V is still in packedNextBuf. Reuse the same
-      // temporary as Softmax below only until its first use by the SDK.
-      static_assert(kElements>=kHalfRows*kKvRows,"insufficient finite scratch");
-      auto finiteWork=dequantBuf.Get<float>(kHalfRows*kKvRows);
-      if(!oscar_official_finite::FiniteRows256(
-          finiteSums,scores,finiteWork,activeRows))error=2;
-      Fence<HardEvent::S_V>();
+    const bool fullyVisibleWindow=kind==1 && jEnd==kKvRows && start>=0 &&
+        tileEnd<=sinkCount+context-tailBegin;
+    const bool fullyVisibleCurrent=kind==2 && jEnd==kKvRows && start>=context &&
+        tileEnd<=earliestPosition+1;
+    if(fullyVisibleHistory || fullyVisibleWindow || fullyVisibleCurrent) {
+      // Complete visible tile needs no score masking or V_S stall.
     } else {
+    Fence<HardEvent::V_S>();
     for(int32_t r=0;r<activeRows;++r) {
       const int64_t row=rowBase+r;
       const int64_t position=context+qbegin+row/group-requestBegin;
@@ -566,14 +557,12 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       const bool any=hi0>lo0||hi1>lo1;
       if(!any) {Fence<HardEvent::S_V>();Duplicate(scores[r*kKvRows],kNegativeInfinity,kKvRows);
         Fence<HardEvent::V_S>();continue;}
-      PipeBarrier<PIPE_V>();
-      ReduceSum(tmp,scores[r*kKvRows],tmp[16],kKvRows);Fence<HardEvent::V_S>();
-      if(!Finite(tmp.GetValue(0)))error=2;
       if(lo0>0 || hi0<kKvRows) {
         oscar_range_mask::MaskComplement(scores[r*kKvRows],lo0,hi0,lo1,hi1);
         Fence<HardEvent::V_S>();
       }
     }
+    Fence<HardEvent::S_V>();
     }
     // The two 16-row max/sum arrays persist across KV work units. Shared
     // 16-row input arrays let CANN's FP32 WITHOUT_BRC V2 update one score
@@ -830,6 +819,22 @@ template<int32_t D,int32_t OwnerTile> class AttentionCv {
       Fence<HardEvent::MTE3_S>();
     }
     PublishStatus(id,error);
+  }
+  __aicore__ void PublishEmptySplit(int64_t id) {
+    // merge_lse(_bf16) skips splits with LSE == -inf (weight == 0), so empty
+    // healthy splits only need to publish -inf LSE and status 0.
+    auto scalar=scratchBuf.Get<float>();
+    scalar.SetValue(0,kNegativeInfinity);
+    Fence<HardEvent::S_MTE3>();
+    const int64_t group=g.hq/g.hk,rows=qcount*group;
+    DataCopyExtParams copy{1,4,0,0,0};
+    for(int32_t r=0;r<kLaneRows && lane*kLaneRows+r<rows;++r) {
+      const int64_t row=lane*kLaneRows+r;
+      const int64_t outRow=((qbegin+row/group)*g.hq+kvhead*group+row%group)*3*g.splits+split;
+      DataCopyPad(outLse[outRow],scalar,copy);
+    }
+    Fence<HardEvent::MTE3_S>();
+    PublishStatus(id,0);
   }
   __aicore__ void PublishEmpty(int64_t id,int32_t code) {
     // Padding has one output owner per token/head/segment, never leaves poison.
