@@ -71,9 +71,17 @@ def immutable_query_starts(metadata):
 
 def registered_prepare_owner(metadata, layer_name, context):
     registered = getattr(context, "attn_metadata", None)
-    return (isinstance(registered, dict) and registered.get(layer_name) is metadata
-            and not getattr(context, "capturing", False)
-            and not getattr(context, "in_profile_run", False))
+    if (not isinstance(registered, dict) or getattr(context, "capturing", False)
+            or getattr(context, "in_profile_run", False)):
+        return False
+    owner = registered.get(layer_name)
+    if owner is metadata:
+        return True
+    # The registered FULL object in a mixed eager step is the native
+    # descriptor. Only its exact OSCAR child can lease the OSCAR workspace.
+    parts = getattr(owner, "oscar_parts", None)
+    return (getattr(owner, "oscar_route", None) == "mixed"
+            and isinstance(parts, tuple) and len(parts) == 4 and parts[2] is metadata)
 
 
 @dataclass

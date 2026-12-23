@@ -150,8 +150,8 @@ def _fixture(monkeypatch, enabled, *, context=32768, slots_dtype=torch.int32, di
         1, n, n, context + n, num_input_tokens=n,
         current_cumulative=(n,), attn_state=AscendAttentionState.ChunkedPrefill)
 
-    def run(meta=metadata, names=None):
-        invocation.attn_metadata={name:meta for name in states}
+    def run(meta=metadata, names=None, registered=None):
+        invocation.attn_metadata={name:meta if registered is None else registered for name in states}
         outputs = []
         for i, name in enumerate(states if names is None else names):
             q = torch.full((n, h * d), i + 1, dtype=torch.bfloat16, device=data_device)
@@ -261,7 +261,7 @@ def test_nonboolean_flag_rejected():
 
 def test_pinned_native_context_identity_separates_reentry_with_same_metadata(monkeypatch):
     from test_runtime_native import definitions
-    native = definitions("references/vllm/vllm/forward_context.py", "native_reuse_context",
+    native = definitions("references/vllm-v0.30.0/vllm/forward_context.py", "native_reuse_context",
         {"create_forward_context", "override_forward_context", "get_forward_context"},
         {"ForwardContext": SimpleNamespace, "CUDAGraphMode": SimpleNamespace(NONE=object()),
          "contextmanager": contextmanager, "_forward_context": None}, monkeypatch)
@@ -314,3 +314,15 @@ def test_actual_q4_forward_uses_required_hybrid_rotation_storage(monkeypatch, ha
     else:
         with pytest.raises(OscarReadinessError, match="preallocated NZ V rotation"):
             f.run(metadata, names=["full0"])
+
+def test_mixed_registered_child_reuses_prepare_across_full_layers(monkeypatch):
+    f = _fixture(monkeypatch, True)
+    owner = SimpleNamespace(oscar_route="mixed", oscar_parts=(None, None, f.metadata, None))
+    original = f.run(registered=owner)
+    assert f.counts["prepare"] == 1
+    assert f.counts["store"] == 16
+    # Equal data in a different object cannot inherit a preparation lease.
+    unrelated = f.run(replace(f.metadata), registered=owner)
+    assert f.counts["prepare"] == 17
+    assert f.counts["store"] == 32
+    assert all(torch.equal(a, b) for a, b in zip(original, unrelated, strict=True))

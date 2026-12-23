@@ -334,3 +334,19 @@ def test_mixed_stats_count_only_registered_pins_once():
     stats.report(force=True)
     assert "mixed_routes" not in rows[-1]["interval"]
     assert rows[-1]["cumulative"]["mixed_routes"] == {"native": 1, "oscar": 1}
+
+
+def test_mixed_latency_includes_each_successful_request_in_its_original_route():
+    from oscar_ascend.integration.serving_stats import console_record
+    rows = []
+    stats = ServingStats(sink=rows.append, clock=lambda: 0.)
+    for rid, native, first, last in (("short", True, 1., 2.), ("long", False, 3., 6.)):
+        r = request(rid)
+        r._oscar_native = native
+        stats.registered(r)
+        stats.requests[rid].update(first=first, last=last, tokens=11)
+        stats.finish(rid, "FINISHED_LENGTH_CAPPED", last)
+    stats.report(force=True)
+    lines = console_record(rows[-1])
+    assert "route=native completed=1 mean_ttft_ms=1000.0 mean_tpot_ms=100.00" in lines
+    assert "route=oscar completed=1 mean_ttft_ms=3000.0 mean_tpot_ms=300.00" in lines

@@ -1,4 +1,6 @@
-"""Opt-in evidence from FULL writers. Never read device tensors during capture."""
+"""FULL writer evidence for the server log. Never read device data in capture."""
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 from dataclasses import dataclass, field
 from functools import wraps
 import json
@@ -18,7 +20,11 @@ class Writes:
 
 
 def _host(tensor):
-    return tensor.detach().cpu().tolist()
+    """Snapshot on the producer stream before scratch/graph input reuse."""
+    if tensor.device.type == "cpu":
+        return tensor.detach().clone()
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+    return host.copy_(tensor.detach(), non_blocking=True)
 
 
 def _bindings(meta):
@@ -28,29 +34,44 @@ def _bindings(meta):
     return tuple(ptrs)
 
 
-def _columns(meta, writes, replay):
-    """Restore original query order, including noncontiguous eager partitions."""
+def _snapshot(meta, writes, replay, rows):
+    ends = (tuple(meta.actual_seq_lengths_q[:rows]) if hasattr(meta, "oscar_route")
+            else _host(meta.query_start_loc[1:rows+1]))
+    mask = _host(meta.oscar_mask) if hasattr(meta, "oscar_mask") else None
     if replay:
-        # Replay bypasses Python writers. Inspect the current graph inputs,
-        # never the dummy values used to discover the writers at capture.
+        # The writers are fixed by capture. Only current input buffers carry
+        # actual request slots. Never mutate the graph entry's receipts.
         route = getattr(meta, "oscar_route", "oscar")
-        short = _host(meta.slot_mapping) if route != "oscar" else []
-        long = _host(getattr(meta, "oscar_compressed", meta).slot_mapping) if route != "native" else []
-        return short, long
-    short, long = writes.slots["native"], writes.slots["oscar"]
-    if not hasattr(meta, "oscar_parts"):
-        return short, long
-    _, short_ids, _, long_ids = meta.oscar_parts
+        short = [_host(meta.slot_mapping)] if route != "oscar" else []
+        long = [_host(getattr(meta, "oscar_compressed", meta).slot_mapping)] if route != "native" else []
+    else:
+        short, long = writes.slots["native"], writes.slots["oscar"]
+    parts = None
+    if hasattr(meta, "oscar_parts"):
+        _, short_ids, _, long_ids = meta.oscar_parts
+        parts = tuple(ids if isinstance(ids, slice) else _host(ids) for ids in (short_ids, long_ids))
+    return ends, mask, short, long, parts, meta.num_actual_tokens
+
+
+def _columns(snapshot):
+    """Reassemble split writers and restore mixed eager rows on the CPU."""
+    ends, mask, short, long, parts, tokens = snapshot
     columns = []
-    for values, ids in ((short, short_ids), (long, long_ids)):
-        indices = range(ids.start, ids.stop) if isinstance(ids, slice) else _host(ids)
-        column = [-1] * meta.num_actual_tokens
+    for i, chunks in enumerate((short, long)):
+        values = [slot for chunk in chunks for slot in chunk.tolist()]
+        if parts is None:
+            columns.append(values)
+            continue
+        ids = parts[i]
+        indices = range(ids.start, ids.stop) if isinstance(ids, slice) else ids.tolist()
         if len(indices) != len(values):
             return None
+        column = [-1] * tokens
         for index, slot in zip(indices, values):
             column[index] = slot
         columns.append(column)
-    return columns
+    return (ends if isinstance(ends, tuple) else ends.tolist(),
+            mask.tolist() if mask is not None else None, *columns)
 
 
 class MixedTrace:
@@ -64,9 +85,13 @@ class MixedTrace:
         self.capturing = False
         self.captured = None
         self.rank = None
+        self.sampled = set()
+        self.executor = None
+        self.capacity = BoundedSemaphore(32)
 
     def update(self, runner, output):
-        self.rank = getattr(getattr(runner, "parallel_config", None), "rank", None)
+        self.rank = getattr(getattr(runner, "parallel_config", None), "rank", getattr(runner, "tp_rank", 0))
+        self.sampled.clear()
         for rid in output.finished_req_ids:
             self.prompts.pop(rid, None)
             self.seen.pop(rid, None)
@@ -79,7 +104,7 @@ class MixedTrace:
             self.active.writers[route] = writer
             if not self.capturing:
                 # A split OSCAR prefill can reuse its scratch slots immediately.
-                self.active.slots[route].extend(_host(slots))
+                self.active.slots[route].append(_host(slots))
 
     def instrument(self, impl):
         """Wrap only traced instances. Preserve native signatures and recursion."""
@@ -166,38 +191,74 @@ class MixedTrace:
 
     def pending(self, provider, meta, execution):
         signature = self.signature(meta, execution)
-        return any(rid in self.seen and signature not in self.seen[rid]
-                   for rid in provider.mixed_batch.req_ids)
+        if signature in self.sampled:
+            return False
+        if any(rid in self.seen and signature not in self.seen[rid]
+               for rid in provider.mixed_batch.req_ids):
+            return True
+        self.sampled.add(signature)
+        return False
 
     def report(self, provider, meta, writes, execution):
         signature = self.signature(meta, execution)
-        _, batch, stage = signature
-        ids = provider.mixed_batch.req_ids
-        ends = (meta.actual_seq_lengths_q if hasattr(meta, "oscar_route")
-                else _host(meta.query_start_loc[1:len(ids)+1]))
         replay = execution == "replay"
         if replay and writes.inputs != _bindings(meta):
             print("[oscar] MIXED_KV status=UNVERIFIED reason=graph_input_changed", flush=True)
             return
-        columns = _columns(meta, writes, replay)
-        if columns is None or len(ends) < len(ids):
+        # Request order and prompts may change before the device finishes.
+        # Keep only immutable row information and CPU snapshots in the queue.
+        ids = tuple(provider.mixed_batch.req_ids)
+        pending = {rid: self.prompts[rid] for rid in ids
+                   if rid in self.seen and signature not in self.seen[rid]}
+        device = meta.slot_mapping.device
+        if device.type != "cpu" and not self.capacity.acquire(blocking=False):
+            print("[oscar] MIXED_KV status=UNVERIFIED reason=log_queue_full", flush=True)
+            return
+        snapshot = _snapshot(meta, writes, replay, len(ids))
+        args = (self.rank, signature, ids, pending, writes.layer, writes.writers, snapshot)
+        for rid in pending:
+            self.seen[rid].add(signature)
+        self.sampled.add(signature)
+        if device.type == "cpu":
+            return self._emit(*args)
+        # This is a completion fence, without timing. The inference thread
+        # never waits on the NPU or reads the contents of pinned buffers.
+        ready = torch.get_device_module(device).Event()
+        ready.record()
+        if self.executor is None:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oscar-log")
+        self.executor.submit(self._drain, device, ready, args)
+
+    def _drain(self, device, ready, args):
+        try:
+            with torch.get_device_module(device).device(device):
+                ready.synchronize()
+            self._emit(*args)
+        except Exception as error:
+            print(f"[oscar] MIXED_KV status=UNVERIFIED reason={type(error).__name__}", flush=True)
+        finally:
+            self.capacity.release()
+
+    @staticmethod
+    def _emit(rank, signature, ids, pending, layer, writers, snapshot):
+        execution, batch, stage = signature
+        columns = _columns(snapshot)
+        if columns is None or len(columns[0]) < len(ids):
             print("[oscar] MIXED_KV status=UNVERIFIED reason=incomplete_rows", flush=True)
             return
-        short, long = columns
-        mask = _host(meta.oscar_mask) if hasattr(meta, "oscar_mask") else None
+        ends, mask, short, long = columns
         start = 0
         for rid, end in zip(ids, ends):
-            native_slots = sum(s >= 0 for s in short[start:end])
-            oscar_slots = sum(s >= 0 for s in long[start:end])
-            row_mask = mask[start:end] if mask is not None else ()
-            start = end
-            if rid not in self.seen or signature in self.seen[rid]:
+            begin, start = start, end
+            if rid not in pending:
                 continue
-            self.seen[rid].add(signature)
-            tokens = self.prompts[rid]
+            native_slots = sum(s >= 0 for s in short[begin:end])
+            oscar_slots = sum(s >= 0 for s in long[begin:end])
+            row_mask = mask[begin:end] if mask is not None else ()
+            tokens = pending[rid]
             route = {(True, False): "native", (False, True): "oscar",
                      (True, True): "both", (False, False): "none"}[bool(native_slots), bool(oscar_slots)]
-            writer = writes.writers.get(route)
+            writer = writers.get(route)
             expected = "native" if is_native(tokens) else "oscar"
             if route == "none":
                 status = "NO_WRITE"
@@ -206,7 +267,7 @@ class MixedTrace:
             else:
                 status = "OK" if writer else "UNVERIFIED"
             kv = {"native": "BF16", "oscar": "INT2"}.get(route, "unknown") if writer else "unknown"
-            print(f"[oscar] MIXED_KV rank={self.rank} req_id={json.dumps(rid)} prompt_tokens={tokens} "
-                  f"layer={writes.layer} stage={stage} execution={execution} batch={batch} route={route} kv={kv} "
+            print(f"[oscar] MIXED_KV rank={rank} req_id={json.dumps(rid)} prompt_tokens={tokens} "
+                  f"layer={layer} stage={stage} execution={execution} batch={batch} route={route} kv={kv} "
                   f"writer={writer or 'unknown'} native_slots={native_slots} oscar_slots={oscar_slots} status={status}",
                   flush=True)

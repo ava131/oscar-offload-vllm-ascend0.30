@@ -48,6 +48,8 @@ class OscarMetadata:
     # Eager mixed execution may partition existing scratch by parent token
     # span. This is an external-plugin lease description, never native data.
     prepare_region: Any = None
+    # Immutable CPU proof for re-planning after a mixed eager partition.
+    current_upper_bounds: tuple[int, ...] | None = None
 
     @property
     def block_table(self):
@@ -161,10 +163,11 @@ def from_common(common: Any, *, capacity: MetadataCapacity | None = None,
             if (upper is None or upper.device.type != "cpu" or upper.ndim != 1
                     or upper.numel() < rows):
                 raise OscarMetadataError("current-only experiment requires native CPU sequence upper bounds")
-            plan = plan_current_suffix(cpu_starts[:rows + 1].tolist(), upper[:rows].tolist(),
+            bounds = tuple(upper[:rows].tolist())
+            plan = plan_current_suffix(cpu_starts[:rows + 1].tolist(), bounds,
                                        actual_tokens=common.num_actual_tokens,
                                        padded_tokens=metadata.num_input_tokens)
-            metadata = replace(metadata, current_only_plan=plan)
+            metadata = replace(metadata, current_only_plan=plan, current_upper_bounds=bounds)
     return metadata
 
 

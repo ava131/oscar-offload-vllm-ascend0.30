@@ -121,7 +121,7 @@ class NoCPUReads(SimpleNamespace):
 
 def builder(monkeypatch, *, enabled=True, cfg=None):
     definitions(
-        "references/vllm/vllm/v1/attention/backend.py", "vllm.v1.attention.backend",
+        "references/vllm-v0.30.0/vllm/v1/attention/backend.py", "vllm.v1.attention.backend",
         {"AttentionType", "MultipleOf", "AttentionBackend", "AttentionCGSupport", "AttentionMetadataBuilder"},
         {"ABC": ABC, "abstractmethod": abstractmethod, "Enum": Enum, "Generic": Generic,
          "ClassVar": ClassVar, "M": TypeVar("M"), "torch": torch}, monkeypatch)

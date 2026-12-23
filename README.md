@@ -4,7 +4,7 @@
 
 本分支的 `vllm serve --enable-oscar` 默认启用[按输入长度混合服务](docs/MIXED_LENGTH.md)。输入少于 32768 tokens 使用昇腾原生 BF16，达到 32768 tokens 使用 OSCAR INT2。两种请求共享物理 KV 池。使用 `--oscar-config '{"mixed_length":false}'` 可复现全 OSCAR 路径。真机性能与精度尚待验收。
 
-服务日志默认显示 worker 配置 `MIXED_CONFIG`、选路 `MIXED_REQUEST` 和调度器累计分流数 `MIXED_ROUTES`。如需核对实际写入函数及有效槽位，在 `--oscar-config` 中加 `"mixed_trace":true`，然后搜索 [`MIXED_KV`](docs/MIXED_LENGTH.md#查看请求的-kv-写入日志)。计时前请关闭详细日志。
+混合服务自动把请求选路、写入算子、有效槽位、图回放和分路延迟写入 `vllm serve` 日志。搜索 [`MIXED_KV`](docs/MIXED_LENGTH.md#查看请求的-kv-写入日志) 可按请求核对 BF16 和 INT2 的写入路径，无需额外参数。
 
 ---
 

@@ -61,9 +61,18 @@ def compact(native, oscar, flags):
     if native.actual_seq_lengths_q[len(flags)-1] != oscar.num_actual_tokens:
         raise OscarReadinessError("mixed query boundaries do not cover live tokens")
     rows, idx, tokens, cpu, starts, longest = _partition(native, flags, False)
+    # Only from_common's qualified main prefill / first MTP has these
+    # bounds. Never infer zero history from prompt length or a slot number.
+    bounds = oscar.current_upper_bounds
+    plan = None
+    if bounds is not None:
+        from .current_only_plan import plan_current_suffix
+        bounds = tuple(bounds[i] for i in rows)
+        plan = plan_current_suffix(cpu.tolist(), bounds, actual_tokens=int(cpu[-1]),
+                                   padded_tokens=int(cpu[-1]))
     compressed = replace(oscar, query_start_loc=starts, query_start_loc_cpu=cpu,
-        current_cumulative=tuple(cpu[1:].tolist()), current_only_plan=None,
-        first_draft_current_only=False, mixed_decode_split=False,
+        current_cumulative=tuple(cpu[1:].tolist()), current_only_plan=plan,
+        current_upper_bounds=bounds,
         seq_lens=oscar.seq_lens.index_select(0, idx),
         block_tables=oscar.block_tables.index_select(0, idx),
         slot_mapping=_select(oscar.slot_mapping, tokens),

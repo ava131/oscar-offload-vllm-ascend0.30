@@ -35,16 +35,18 @@
 
 ## 查看请求的 KV 写入日志
 
-若已用 `pip install -e .` 安装，拉取本分支后重启服务。默认在服务日志中搜索 `MIXED_`，以下记录仅读取主机端信息。
+若已用 `pip install -e .` 安装，拉取本分支后重启服务。混合服务自动输出以下日志，无需额外参数。可在服务日志中搜索 `MIXED_`。
 
 | 记录 | 含义 |
 | --- | --- |
-| `MIXED_CONFIG` | TP0 加载的插件路径、配置文件、阈值和生效开关。`mode=all_oscar` 表示所有请求都使用 OSCAR。 |
+| `MIXED_CONFIG` | TP0 加载的插件路径、配置文件、阈值和运行模式。`mode=all_oscar` 表示所有请求都使用 OSCAR。 |
 | `MIXED_REQUEST` | TP0 收到新请求时的 ID、完整 prompt 长度和分流结果。 |
 | `MIXED_BATCH` | 每种批类型首次构造真实 FULL Attention 元数据时的原生和 OSCAR 行数。 |
 | `MIXED_ROUTES` | 调度器每次汇总时打印累计注册数。来自请求上固定的路由标记，含未完成请求。对应统计 JSONL 的 `REQUEST_REGISTERED.mixed_route`。 |
-
-要核对写入路径，在原命令的 `--oscar-config` 里合入 `{"mixed_length":true,"mixed_trace":true}`，也可在启动前设置 `export OSCAR_MIXED_TRACE=1`。显式 JSON 设置优先。CLI 将开关写入会话配置，worker 和图回放共用该配置。确认 `MIXED_CONFIG mixed_length=True mixed_trace=True` 后，查看 `grep 'MIXED_KV' serve.log`。
+| `MIXED_PREFILL` | 混排预填充时主模型各子批 token 数、原生解码行数和 OSCAR 计算计划。`fresh_fia_tokens` 是可直接用 FIA 的无历史查询数，`cv_tokens` 是其余 OSCAR 查询数。两者均写入 INT2 历史页。 |
+| `MIXED_KV` | 各 rank 自动记录请求对应的写入函数和有效槽位。 |
+| `MIXED_GRAPH` | 按路由和图尺寸记录捕获、首次真实回放。 |
+| `MIXED_LATENCY` | 按请求固定路由分别汇总成功结束的非流式输入请求。TTFT 从调度器登记算到首次输出，TPOT 为首末输出间隔除以输出 token 数减一，再按请求平均。只有一个输出 token 时不计 TPOT。 |
 
 `ACL graph replay is active` 只能说明有图回放。`MTP_DISCARD_BRIDGE` 只在 OSCAR 参与的后续草稿步骤首次经过丢弃掩码处理时打印，`requests` 是整批请求数，可能含原生行。两者都无法证明单个请求的 KV 格式。
 
@@ -58,7 +60,13 @@
 - `MIXED_REQUEST` 记录分流决定。`MIXED_KV` 用当前批内的请求 ID 关联写入路径。每个 rank 按请求、主模型或 MTP、执行方式和批类型分别采样一次，记录首个 FULL 层。`prompt_tokens` 是完整输入长度，两个 `*_slots` 只统计这一步的非负槽位，排除填充及丢弃的草稿。
 - `execution=eager` 取自实际返回的写入调用。原生检查 K、V 都是 BF16 且指向本层缓存，OSCAR 记录实际调用的 INT2 写入算子，名称随配置变化。`execution=replay` 关联该图捕获时的写入函数，回放返回后检查当前槽位缓冲区地址和有效槽位，混合图还检查输出掩码。启动捕获和预热不产生请求级成功记录。
 - `status=OK` 表示采样的写入路径与输入长度一致。短请求只允许 `native_slots` 为正，长请求只允许 `oscar_slots` 为正。`MISMATCH` 提示路径或掩码不符，`NO_WRITE` 表示该行无有效槽位，`UNVERIFIED` 表示证据不足。后两者都不能作为成功证据。
-- `kv=INT2` 描述 FULL 层的压缩历史 KV。OSCAR 仍使用精确窗口，当前计算也可以使用 BF16。日志不读取 KV 数值，不验证逐位内容、命中前缀的旧页或模型精度。采样需要回读槽位和掩码，可能引入同步。计时前设置 `"mixed_trace":false` 或移除该字段并 `unset OSCAR_MIXED_TRACE`，然后重启服务。
+- `kv=INT2` 描述 FULL 层的压缩历史 KV。OSCAR 仍使用精确窗口，当前计算也可以使用 BF16。日志不读取 KV 数值，不验证逐位内容、命中前缀的旧页或模型精度。槽位与掩码在当前流异步拷贝到锁页内存，由后台线程在拷贝完成后统计。日志可能晚于请求完成，按请求 ID 关联。队列满时会打印 `UNVERIFIED`。
+
+### 排查混合预填充
+
+长请求的首次预填充与续块要分开看。拆分后按 OSCAR 子批的 CPU 长度上界和查询边界重新计算无历史后缀，同时保留设备端检查。续块及已有前缀仍需读取历史。对满足条件的批次，短解码查询可以单独执行。复用准备结果仅限同一前向上下文、同一流和同一个 OSCAR 子批对象。
+
+`decode batches=0` 表示统计窗口内没有纯解码批次，同批仍可包含解码请求。结合 `MIXED_PREFILL` 的原生解码行数及两条路径各自的 `MIXED_LATENCY` 判断长预填充对短请求的影响。聚合生成吞吐本身不能量化某个算子的耗时。
 
 ## 真机验收
 

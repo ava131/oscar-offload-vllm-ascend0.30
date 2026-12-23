@@ -147,7 +147,7 @@ def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypat
             _bundle={"experimental_cluster_finite_fastpath": "_finite_" in reader})
     assert seen == [.945]
     assert trace.active.writers == {"oscar": "store_aligned_int2_runs_out"}
-    assert len(trace.active.slots["oscar"]) == n
+    assert sum(x.numel() for x in trace.active.slots["oscar"]) == n
 
 
 def test_candidate_false_legacy_writer_keeps_explicit_config_scalar():

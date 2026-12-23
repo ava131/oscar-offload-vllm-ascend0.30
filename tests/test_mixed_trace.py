@@ -18,7 +18,6 @@ from test_runtime_native import definitions
 @pytest.fixture
 def worker(monkeypatch):
     from oscar_ascend.runtime import AscendRuntimeProvider
-    monkeypatch.setenv("OSCAR_MIXED_TRACE", "1")
     provider = AscendRuntimeProvider({"mixed_length": True})
     trace = provider.mixed_trace
     runner = NS(input_batch=NS(block_table=NS(block_tables=[]), req_ids=["s", "l", "x"]),
@@ -102,7 +101,6 @@ def test_eager_writer_evidence_and_discard(worker, monkeypatch, capsys):
 @pytest.mark.parametrize("route", ["native", "oscar", "mixed"])
 def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys, route):
     provider, run, calls = worker
-    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
     monkeypatch.setattr(runtime_api, "require_runtime", lambda: provider)
     monkeypatch.setitem(sys.modules, "vllm_ascend.attention.attention_v1",
                         NS(AscendAttentionBackend=object()))
@@ -176,18 +174,11 @@ def test_no_success_log_after_eager_writer_failure(worker, monkeypatch, capsys):
     assert capsys.readouterr().out.count("status=OK") == 3
 
 
-def test_disabled_by_default(monkeypatch):
-    from oscar_ascend.runtime import AscendRuntimeProvider
-    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
-    assert AscendRuntimeProvider({"mixed_length": True}).mixed_trace is None
-
-
 def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     from oscar_ascend.integration.mixed_length import log_worker_config
     from oscar_ascend.integration.mixed_attention import route
     from oscar_ascend.runtime import AscendRuntimeProvider
     from tools.phase import _compact_should_mirror
-    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
     monkeypatch.setattr(mixed_trace, "_host", lambda t: pytest.fail("unexpected device readback"))
     runner = NS(tp_rank=0, input_batch=NS(block_table=NS(block_tables=[]), req_ids=["l", "s"]))
     provider = AscendRuntimeProvider({"mixed_length": True})
@@ -199,7 +190,8 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     for _ in range(2):
         assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
     logs = capsys.readouterr().out
-    assert "MIXED_CONFIG mixed_length=True mixed_trace=False" in logs
+    assert "MIXED_CONFIG mixed_length=True" in logs
+    assert "mixed_trace=" not in logs
     assert 'req_id="s" prompt_tokens=32767 route=native kv=BF16' in logs
     assert 'req_id="l" prompt_tokens=32768 route=oscar kv=INT2' in logs
     assert logs.count("MIXED_BATCH batch=mixed native_rows=1 oscar_rows=1") == 1
@@ -215,10 +207,7 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     assert "mode=all_oscar" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("override,env_value,expected", [
-    (None, "1", True), (True, "0", True), (False, "1", False), (None, "0", False),
-])
-def test_cli_trace_persisted_without_worker_env(tmp_path, monkeypatch, override, env_value, expected):
+def test_cli_always_records_writer_evidence(tmp_path, monkeypatch):
     from oscar_ascend import cli_bootstrap as cli
     from oscar_ascend.runtime import AscendRuntimeProvider
     from oscar_ascend.rotations import checkpoint_identity
@@ -227,16 +216,14 @@ def test_cli_trace_persisted_without_worker_env(tmp_path, monkeypatch, override,
     rotations = tmp_path / "rotations"
     _write_complete_rotation(rotations, checkpoint_identity(model)[2])
     cfg = {"rotation_dir": str(rotations)}
-    if override is not None:
-        cfg["mixed_trace"] = override
     args = _make_serve_args(model, enable_oscar=True, oscar_config=cfg)
-    env = {"XDG_CACHE_HOME": str(tmp_path), "OSCAR_MIXED_TRACE": env_value}
+    env = {"XDG_CACHE_HOME": str(tmp_path)}
     cli.bootstrap_from_cli_args(args, env=env, activate_hooks=False, validate_ops=False)
     monkeypatch.setenv("OSCAR_TARGET_CONFIG", env["OSCAR_TARGET_CONFIG"])
-    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
     provider = AscendRuntimeProvider()
     assert provider.mixed_length
-    assert (provider.mixed_trace is not None) is expected
+    assert "mixed_trace" not in provider.config
+    assert provider.mixed_trace is not None
 
 
 def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, capsys):
@@ -277,3 +264,77 @@ def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, c
     log = capsys.readouterr().out
     assert log.count("MTP_DISCARD_BRIDGE") == 1 and "requests=3" in log
     assert log.count("kv=BF16") == 2 and log.count("kv=INT2") == 1
+
+
+def test_delayed_log_keeps_original_rows_slots_and_mask(worker, monkeypatch, capsys):
+    from contextlib import nullcontext
+    from threading import Event
+    provider, _, _ = worker
+    trace = provider.mixed_trace
+    native, oscar = metadata(monkeypatch, [1, 2, 3])
+    masked_decode({}, native, oscar, (True, False, True))
+    writes = mixed_trace.Writes("full", {"native": "reshape_and_cache", "oscar": "store_aligned_int2_out"})
+    snapshot = mixed_trace._snapshot(native, writes, True, 3)
+    args = (0, ("replay", "mixed", "target"), tuple(provider.mixed_batch.req_ids),
+            dict(trace.prompts), writes.layer, writes.writers, snapshot)
+    provider.mixed_batch.req_ids.reverse()
+    trace.prompts.clear()
+    native.slot_mapping.fill_(-1)
+    native.oscar_compressed.slot_mapping.fill_(-1)
+    native.oscar_mask.zero_()
+    native.actual_seq_lengths_q[:] = [0, 0, 0]
+    monkeypatch.setattr(torch, "get_device_module", lambda device: NS(device=lambda _: nullcontext()))
+    gate = Event()
+    assert trace.capacity.acquire(blocking=False)
+    with mixed_trace.ThreadPoolExecutor(max_workers=1) as pool:
+        done = pool.submit(trace._drain, "npu", NS(synchronize=lambda: gate.wait(3)), args)
+        assert "MIXED_KV" not in capsys.readouterr().out
+        gate.set()
+        done.result(timeout=5)
+    logs = capsys.readouterr().out
+    assert logs.count("status=OK") == 3
+    assert 'req_id="l" prompt_tokens=32768' in logs
+    assert logs.count("native_slots=1 oscar_slots=0") == 2
+
+
+@pytest.mark.parametrize("history", [0, 16284])
+def test_issue4_25_native_decodes_and_one_long_chunk(monkeypatch, capsys, history):
+    """Reproduce issue #4's row mix using the README budget and MTP3."""
+    from test_runtime_native import load_our_module
+    from oscar_ascend.integration.metadata import from_common
+    from enum import Enum
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", NS(
+        AttentionBackend=object, AttentionMetadataBuilder=object,
+        AttentionCGSupport=NS(UNIFORM_BATCH=object())))
+    backend = load_our_module("oscar_ascend.integration.backend", monkeypatch)
+    builder = object.__new__(backend.OscarMetadataBuilder)
+    builder._provider = NS(mixed_batches_logged=set(), in_full_graph=False)
+    builder._request_window_provider = None
+    builder.bindings = NS(bind=lambda m: m)
+    n = 16384
+    ends = [*range(4, 101, 4), n]
+    native, _ = metadata(monkeypatch, ends)
+    native.num_decodes = 25
+    native.num_prefills = 1
+    native.seq_lens = native.seq_lens_gpu = torch.tensor([2200]*25 + [history+n-100], dtype=torch.int32)
+    native.block_tables = torch.zeros((26, 260), dtype=torch.int32)
+    starts = torch.tensor([0, *ends], dtype=torch.int32)
+    common = NS(causal=True, num_reqs=26, num_actual_tokens=n, num_input_tokens=n,
+                max_query_len=n-100, max_seq_len=history+n-100, seq_lens=native.seq_lens,
+                seq_lens_cpu_upper_bound=native.seq_lens, block_table_tensor=native.block_tables,
+                slot_mapping=native.slot_mapping, query_start_loc=starts, query_start_loc_cpu=starts,
+                attn_state=Enum("AscendAttentionState", ["ChunkedPrefill"]).ChunkedPrefill)
+    original = from_common(common, current_only=True, mixed_decode_split=True)
+    batch = builder._finish(native, (True,)*25 + (False,), original)
+    short, _, long, _ = batch.oscar_parts
+    assert short.slot_mapping.tolist() == list(range(1, 101))
+    assert torch.equal(long.slot_mapping, common.slot_mapping[100:])
+    logs = capsys.readouterr().out
+    assert "MIXED_PREFILL native_tokens=100 native_decode_rows=25 oscar_tokens=16284" in logs
+    if history:
+        assert long.current_only_plan is None
+        assert "fresh_fia_tokens=0 cv_tokens=16284" in logs
+    else:
+        assert long.current_only_plan.prefix_tokens == 0
+        assert long.current_only_plan.fresh_tokens == 16284
+        assert "fresh_fia_tokens=16284 cv_tokens=0" in logs

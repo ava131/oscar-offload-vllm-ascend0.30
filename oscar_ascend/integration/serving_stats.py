@@ -136,6 +136,10 @@ def console_record(row):
     if routes:
         lines.append(f"[oscar-stats] MIXED_ROUTES registered_native_bf16={routes['native']} "
                      f"registered_oscar_int2={routes['oscar']} evidence=scheduler")
+        for route, bucket in total.get("mixed_latency", {}).items():
+            lines.append(f"[oscar-stats] MIXED_LATENCY route={route} completed={bucket['N']} "
+                         f"mean_ttft_ms={number(bucket['mean_ttft_s'], 1, 1000)} "
+                         f"mean_tpot_ms={number(bucket['mean_tpot_s'], 2, 1000)}")
     if row.get("dropped_records") or row.get("persistence_error"):
         lines.append(f"[oscar-stats] warning: dropped={row.get('dropped_records', 0)} "
                      f"persistence={'failed' if row.get('persistence_error') else 'ok'}")
@@ -207,7 +211,7 @@ class ServingStats:
             fields = {}
             if type(native) is bool:
                 route = "native" if native else "oscar"
-                fields["mixed_route"] = route
+                fields["mixed_route"] = record["mixed_route"] = route
                 for total in (self.cumulative, self.interval):
                     total.setdefault("mixed_routes", {"native": 0, "oscar": 0})[route] += 1
             self.emit("REQUEST_REGISTERED", request_id=rid, request_key=record["key"],
@@ -320,6 +324,15 @@ class ServingStats:
                     bucket[metric+"_n"] += 1
                     bucket[metric+"_sum_s"] += value
             add_mtp(bucket["mtp"], rec["mtp"])
+            if success and "mixed_route" in rec and not rec["streaming"]:
+                route = rec["mixed_route"]
+                latency = total.setdefault("mixed_latency", {}).setdefault(
+                    route, {"N": 0, "ttft_n": 0, "ttft_sum_s": 0., "tpot_n": 0, "tpot_sum_s": 0.})
+                latency["N"] += 1
+                for metric, value in (("ttft", ttft), ("tpot", tpot)):
+                    if value is not None:
+                        latency[metric+"_n"] += 1
+                        latency[metric+"_sum_s"] += value
             if success and not rec["recomputed"] and not rec["streaming"] and rec["local"] is not None:
                 total["cache_accounted_requests"] += 1
                 total["reused_requests"] += int(rec["local"]+rec["external"] > 0)
@@ -371,10 +384,11 @@ class ServingStats:
         result = copy.deepcopy(total)
         for name in ("zero_prompt_compute", "logits_only", "full_checkpoint_with_tail"):
             result["cohorts"].setdefault(name, cohort())
-        for bucket in result["cohorts"].values():
+        for bucket in (*result["cohorts"].values(), *result.get("mixed_latency", {}).values()):
             for metric in ("ttft", "tpot"):
                 bucket["mean_"+metric+"_s"] = bucket[metric+"_sum_s"]/bucket[metric+"_n"] if bucket[metric+"_n"] else None
-            bucket["mean_e2e_s"] = bucket["e2e_sum_s"]/bucket["N"] if bucket["N"] else None
+            if "e2e_sum_s" in bucket:
+                bucket["mean_e2e_s"] = bucket["e2e_sum_s"]/bucket["N"] if bucket["N"] else None
         p, n = result["prompt_tokens"], result["cache_accounted_requests"]
         result["request_reuse_fraction"] = result["reused_requests"]/n if n else None
         result["token_shares"] = {key: result[key]/p if p else None for key in ("local_tokens", "external_tokens", "fresh_tokens")}

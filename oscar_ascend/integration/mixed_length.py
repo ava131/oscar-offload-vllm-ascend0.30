@@ -193,8 +193,7 @@ def log_worker_config(runner, provider):
     if getattr(runner, "tp_rank", 0) != 0:
         return
     enabled = getattr(provider, "mixed_length", False)
-    trace = getattr(provider, "mixed_trace", None) is not None
-    print(f"[oscar] MIXED_CONFIG mixed_length={enabled} mixed_trace={trace} "
+    print(f"[oscar] MIXED_CONFIG mixed_length={enabled} "
           f"threshold={THRESHOLD} mode={'mixed' if enabled else 'all_oscar'} "
           f"config={os.environ.get('OSCAR_TARGET_CONFIG', 'default')} module={__file__}", flush=True)
 
@@ -211,10 +210,10 @@ def prepare_worker(runner, provider, output):
         native = getattr(req, "_oscar_native", is_native(req.prompt_len))
         if routes.setdefault(req.req_id, native) != native:
             raise RuntimeError("worker received a format change for a live request")
-        if trace is not None or getattr(runner, "tp_rank", 0) == 0:
+        if getattr(runner, "tp_rank", 0) == 0:
             print(f"[oscar] MIXED_REQUEST req_id={json.dumps(req.req_id)} prompt_tokens={req.prompt_len} "
                   f"route={'native' if native else 'oscar'} kv={'BF16' if native else 'INT2'} "
-                  f"mixed_trace={trace} evidence=worker_route", flush=True)
+                  "evidence=worker_route", flush=True)
     # The native implementation consumes the existing CPU mirror. Activate
     # v0.30's rejection correction before _prepare_inputs, also on row swaps.
     cached = output.scheduled_cached_reqs

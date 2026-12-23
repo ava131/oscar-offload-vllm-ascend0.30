@@ -411,3 +411,46 @@ def test_tp8_oversized_slab_and_native_vector_limit(monkeypatch):
     assert cache.mamba_page_size_padded == layer(8).spec.layout.page_size_bytes == 605184
     geometry = [dict(cache_family="oscar_full", native_block_size=384, storage_block_size=1152)]*17
     assert [len(g[2]) for g in full_layer_groups(geometry, native=True)] == [16, 1]
+
+
+@pytest.mark.parametrize("first_draft", [False, True])
+@pytest.mark.parametrize("history", [0, 16384])
+def test_issue4_preserve_fresh_fia_and_decode_split(monkeypatch, first_draft, history):
+    from oscar_ascend.integration.metadata import from_common
+    from oscar_ascend.integration.mixed_decode_split import plan_mixed_decode
+    from oscar_ascend.integration.prepare_reuse import registered_prepare_owner
+    # One long decode, one long prefill, one native decode. The native row
+    # deliberately hides the fresh suffix in the original interleaved batch.
+    n = 16384
+    native, parent = metadata(monkeypatch, [4, n-4, n])
+    state = Enum("AscendAttentionState", ["ChunkedPrefill"]).ChunkedPrefill
+    upper = torch.tensor([35004, history + n-8, 2141], dtype=torch.int32)
+    common = NS(causal=True, num_reqs=3, num_actual_tokens=n, num_input_tokens=n+8,
+                max_query_len=n-8, max_seq_len=35004, seq_lens=upper.clone(),
+                seq_lens_cpu_upper_bound=upper, block_table_tensor=parent.block_tables,
+                slot_mapping=parent.slot_mapping, query_start_loc=parent.query_start_loc,
+                query_start_loc_cpu=parent.query_start_loc, attn_state=state)
+    oscar = from_common(common, current_only=True, is_draft=first_draft,
+                        first_draft_current_only=first_draft, first_draft_current_fia=first_draft,
+                        mixed_decode_split=True)
+    assert oscar.current_only_plan is None
+    upper.zero_()  # the builder's proof must outlive reuse of the CPU mirror
+    compact(native, oscar, (False, False, True))
+    long = native.oscar_parts[2]
+    assert long.num_input_tokens == n-4
+    assert long.current_cumulative == (4, n-4)
+    assert long.first_draft_current_only == first_draft
+    if history:
+        assert long.current_only_plan is None
+        split = plan_mixed_decode(long, n-4)
+        assert (split.prefix_requests, split.prefix_tokens) == (1, 4)
+    else:
+        plan = long.current_only_plan
+        assert (plan.prefix_requests, plan.prefix_tokens) == (1, 4)
+        assert (plan.fresh_tokens, plan.padded_tokens, plan.cumulative) == (n-8, 0, (n-8,))
+    ctx = NS(attn_metadata={"layer": native})
+    assert registered_prepare_owner(long, "layer", ctx)
+    assert not registered_prepare_owner(replace(long), "layer", ctx)
+    assert not registered_prepare_owner(long, "different", ctx)
+    ctx.capturing = True
+    assert not registered_prepare_owner(long, "layer", ctx)
