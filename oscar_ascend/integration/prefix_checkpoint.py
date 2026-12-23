@@ -21,6 +21,15 @@ class PrefixCheckpointPolicy:
     state_block_tokens: int
     full_lookup_blocks: tuple[tuple[int, bool], ...]
 
+    native_alignment: int | None = None
+
+    def for_request(self, request):
+        if self.native_alignment is None or not getattr(request, "_oscar_native", False):
+            return self
+        size = self.native_alignment
+        return PrefixCheckpointPolicy(size, self.state_block_tokens,
+                                      tuple((size, drop) for _, drop in self.full_lookup_blocks))
+
     def terminal_position(self, num_tokens: int) -> int:
         # KVCacheManager queries L-1 to recompute logits. Each EAGLE FULL
         # group additionally needs one whole page of lookahead. Using L
@@ -55,7 +64,7 @@ class PrefixCheckpointLeases:
         if request.request_id in self.blocks_by_request:
             return
         # Output tokens and speculative lookahead must never move the anchor.
-        terminal = self.policy.terminal_position(request.num_prompt_tokens)
+        terminal = self.policy.for_request(request).terminal_position(request.num_prompt_tokens)
         if terminal == 0 or num_computed_tokens < terminal:
             return
         from vllm.v1.core.kv_cache_utils import (
@@ -136,7 +145,8 @@ def policy_for_scheduler(scheduler) -> PrefixCheckpointPolicy | None:
         raise ValueError("OSCAR scheduler and prefix lookup alignment disagree")
     if getattr(coordinator, "enable_partial_hash_hits", False):
         raise ValueError("OSCAR exact snapshots require prefix hits at joint physical page boundaries")
-    return PrefixCheckpointPolicy(alignment, lcm(*states), tuple(sorted(set(full))))
+    return PrefixCheckpointPolicy(alignment, lcm(*states), tuple(sorted(set(full))),
+                                  getattr(coordinator, "_oscar_native_apc_size", None))
 
 
 def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
@@ -153,7 +163,7 @@ def split_prefix_checkpoint(scheduler, request, num_new_tokens: int,
     No computation, cache registration, state copy or rollback is performed
     here: all remain in the native scheduler/manager/runner.
     """
-    policy = scheduler._oscar_prefix_checkpoint_policy
+    policy = scheduler._oscar_prefix_checkpoint_policy.for_request(request)
     computed = (request.num_computed_tokens + num_new_local_computed_tokens
                 + num_external_computed_tokens)
     prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)

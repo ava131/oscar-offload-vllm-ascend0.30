@@ -14,7 +14,7 @@ and fixed workspaces. #28/#77/#78: imported only after native initialization.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 import hashlib
 import json
@@ -325,6 +325,7 @@ class LayerState:
     key_mean_bf16: Any = None
     key_clip_ratio: float | None = None
     attention_counters: Any = None
+    native_kv: Any = None
 
 
 @dataclass(frozen=True)
@@ -345,6 +346,12 @@ class AscendRuntimeProvider:
         self._request_windows = self.config.get("experimental_request_windows", False)
         if type(self._request_windows) is not bool:
             raise OscarReadinessError("experimental_request_windows must be an explicit boolean")
+        self.mixed_length = self.config.get("mixed_length", False)
+        if type(self.mixed_length) is not bool or (self.mixed_length and self._request_windows):
+            raise OscarReadinessError("mixed_length requires boolean selection and physical snapshots")
+        self.mixed_routes = {}
+        self.mixed_batch = None
+        self.capture_route = None
         self._history_token_capacity = self.config.get("history_token_capacity")
         if self._history_token_capacity is not None and (
                 type(self._history_token_capacity) is not int or self._history_token_capacity <= 0):
@@ -988,6 +995,10 @@ class AscendRuntimeProvider:
                                           if self.config.get("experimental_official_math",False) else None,
                                           getattr(rotation, "key_clip_ratio", None),
                                           self._attention_counters(name))
+            if getattr(self, "mixed_length", False):
+                from .integration.mixed_length import native_views
+                state = self.layers[name]
+                self.layers[name] = replace(state, native_kv=native_views(state))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,

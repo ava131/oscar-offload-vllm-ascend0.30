@@ -612,16 +612,17 @@ def test_manifest_is_not_published_until_every_payload_exists(rpc):
 
 
 @pytest.mark.parametrize("outcome", ["complete", "missing-payload", "sdk-error"])
+@pytest.mark.parametrize("native", [False, True])
 def test_connector_all_tp_receipts_publish_through_rpc_with_one_payload_check(
-        rpc, bridge_module, outcome):
+        rpc, bridge_module, outcome, native):
     store, transport, _, client = rpc
     sender = bridge_module.OscarAscendStoreConnector.__new__(bridge_module.OscarAscendStoreConnector)
     sender.dp_index = 0
     sender.namespace = "joint-model-geometry"
     sender.world_size = 2
     sender.geometry = (
-        {"layer_name": "full", "cache_family": "oscar_full", "storage_block_size": 4},
-        {"layer_name": "gdn", "cache_family": "gdn", "components": [{}, {}]},
+        {"layer_name": "full", "cache_family": "oscar_full", "storage_block_size": 4, "native_block_size": 2},
+        {"layer_name": "gdn", "cache_family": "gdn", "storage_block_size": 2, "components": [{}, {}]},
     )
     sender._scheduled_loads = {}
     sender._prefix_publications = {}
@@ -630,7 +631,7 @@ def test_connector_all_tp_receipts_publish_through_rpc_with_one_payload_check(
     # check cannot hide behind a separate fake transport.
     sender.transport = transport
     sender.metadata_client = client
-    plan = PayloadPlan("request", 1, 0, 0, 8, (), "prefix/data/checkpoint")
+    plan = PayloadPlan("request", 1, 0, 0, 8, (), "prefix/data/checkpoint", native=native)
     keys = expected_keys(sender.namespace, sender.world_size, plan, sender.geometry)
     store.objects.update({key: b"payload" for key in keys})
     if outcome == "missing-payload":
@@ -838,3 +839,20 @@ def test_target_maximum_length_complete_manifest_roundtrips_over_real_ipc(rpc, p
 def test_manifest_size_remains_bounded():
     with pytest.raises(ValueError, match="bounded metadata size"):
         encode_manifest({"padding": "x" * MAX_HOST_OBJECT_BYTES})
+
+
+def test_private_bf16_cleanup_preserves_int2_payloads(rpc):
+    store, _, server, client = rpc
+    geometry = swap_geometry()
+    geometry[0]["native_block_size"] = 64
+    server.configure_swap_scope("ns", "session", 2, geometry, max_tokens=1024)
+    original = swap_plan()
+    native = replace(original, native=True)
+    native = replace(native, base_key=snapshot_key("session", native, native.committed_tokens))
+    short = expected_keys("ns", 2, native, geometry)
+    long = expected_keys("ns", 2, original, geometry)
+    assert set(short).isdisjoint(long)
+    store.objects.update({key: b"payload" for key in short + long})
+    assert client.remove_swap(native) == len(short)
+    assert not set(short).intersection(store.objects)
+    assert set(long).issubset(store.objects)

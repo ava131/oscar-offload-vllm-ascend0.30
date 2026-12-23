@@ -303,7 +303,7 @@ def _exports(exports: Mapping[str, LayerCacheExport] | Iterable[LayerCacheExport
 
 
 def registration_regions(exports: Mapping[str, LayerCacheExport] | Iterable[LayerCacheExport], *,
-                         alignment: int = 2 * 1024 * 1024
+                         alignment: int = 2 * 1024 * 1024, raw_owners=()
                          ) -> tuple[StorageRegion, ...]:
     """Merge actual spans per owner and align within its allocated storage.
 
@@ -324,6 +324,14 @@ def registration_regions(exports: Mapping[str, LayerCacheExport] | Iterable[Laye
                     raise ValueError("aliased storage owners disagree on allocation size")
                 start, end = min(start, old_start), max(end, old_end)
             owners[component.storage_ptr] = (start, end, component.storage_nbytes)
+    # BF16 aliases can include the tail beyond the last INT2 snapshot.
+    for raw in raw_owners:
+        storage = raw.untyped_storage()
+        base = storage.data_ptr()
+        start, end, size = owners[base]
+        if not raw.is_contiguous() or size != storage.nbytes():
+            raise ValueError("invalid native registration owner")
+        owners[base] = (min(start, raw.data_ptr()), max(end, raw.data_ptr() + raw.nbytes), size)
     result = []
     for base, (start, end, size) in sorted(owners.items()):
         aligned = start // alignment * alignment

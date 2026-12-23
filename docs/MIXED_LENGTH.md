@@ -1,0 +1,55 @@
+# 单服务混合长度 KV 缓存
+
+适用目标为本仓库固定的 vLLM 和 vLLM-Ascend v0.30.0、Qwen3.8-27B、BF16、GDN、128-token 内核块。当前实现通过 CPU 合约测试，尚未完成 Ascend 真机验收。
+
+## 启动
+
+在 `mixed-length-oscar` 分支按[安装说明](OSCAR_SERVE_GUIDE.md)安装插件，使用 [README 命令](../README.md)启动。保持一份模型、一个调度器、一套 KV 页池。每个 TP rank 管理自己对应的物理切片。
+
+| 服务配置 | 首次输入 < 32768 tokens | 首次输入 ≥ 32768 tokens |
+| --- | --- | --- |
+| 省略 `--enable-oscar` | 原生 | 原生 |
+| `--enable-oscar --oscar-config '{"mixed_length":false}'` | OSCAR | OSCAR |
+| `--enable-oscar` 默认 candidate | 原生 | OSCAR |
+
+也可把 `"mixed_length":true` 合入已有的 `--oscar-config`。绕过 CLI 自行提供 `OSCAR_TARGET_CONFIG` 的部署脚本需要在目标 JSON 内显式设置这个字段。原生请求仍与长请求共用服务初始化流程，需要完整的 OSCAR 算子和旋转权重。
+
+按引擎首次收到的完整 prompt token 数判定，包含模板和多模态占位。分块预填充、命中前缀、MTP 草稿、抢占重入、输出跨界以及同一流式会话续写均保持首次格式。缺少最终长度的流式输入按首次提交的长度决定。当前没有在线迁移活跃请求的 KV。
+
+## 物理页和调度
+
+- [调度与映射](../oscar_ascend/integration/mixed_length.py)沿用同一个 BlockPool、请求页表、自由链表、引用计数、回收和写时复制队列。单线程调度器在一次请求相关的方法调用内选用对应 FULL 规格，在退出时恢复。升级 vLLM 时需复查这些调用点和线程模型。
+- TP4 开启 APC 时，每个 FULL 层的物理页有 30720 字节 conv、393216 字节 SSM 和 393216 字节 padding。物理存储按三个区域分别排列。原生页在 SSM 和 padding 区分别存放 K、V，容量为 768 tokens。OSCAR 页在相同位置存放 INT2 数据和精确窗口，容量为 2304 tokens。模型和 KV backing 均只分配一次。每页仅由一个格式占用。
+- TP8 复制 KV 头时，快照区放大到可容纳同一页的 K、V。默认窗口和 MTP3 下物理页由 545312 增到 605184 字节。原生每页 384 tokens，OSCAR 开启 APC 后每页 1152 tokens。此配置必须单独核算可用页数。
+- 调度器和卸载组件使用物理 ID。worker 按行转换为 128-token 的内核块，跟随原生行交换与压缩。TP4 每个 BF16 页展开 6 块，每个 OSCAR 页展开 18 块。TP8 原生每页使用 3 块，跨过同页的另一半。
+- 哈希从第一个块就区分格式，保留原有租户盐。相同内容跨格式不共享 FULL 或 GDN 状态。独立 APC 按各自的完整页边界命中。连接卸载时保留统一调度边界，TP4 为 2304 tokens。短前缀外部命中率可能下降。
+- `OscarAscendStoreConnector` 复用原有 DDR/SSD transport 和 GDN 处理。原生 FULL 按物理页传两段 BF16，每个对象最多 16 层。OSCAR 继续使用 packed_v2。交换、恢复、TP 完整性检查及私有对象删除均保留格式。保持原有 `kv_both`、`kv_load_failure_policy=fail` 约束。
+
+## 计算、图与 MTP
+
+[Attention 分发](../oscar_ascend/integration/mixed_attention.py)在 FULL 层内部进行。纯短批调用 AscendAttentionBackendImpl，纯长批调用原有 OSCAR 算子。混合 eager 批次按完整请求拆分，连续部分使用切片，离散部分收集后写回原顺序。GDN、残差和采样顺序保持不变。
+
+目标配置是主模型 `FULL_DECODE_ONLY`、MTP3 草稿 `enforce_eager=true`、单副本 TP4。草稿沿用主请求格式和虚拟块表。异步采样时含原生行的批次启用 Ascend 已有的长度修正，OSCAR 保留拒绝采样和槽位校验逻辑。实验性 request-window 存储与这个实现不兼容。
+
+每个图尺寸区分原生、OSCAR 和混合三类，多请求图才需要混合路径。混合回放更新固定地址的掩码和槽位，屏蔽另一条路径的写操作，原生 FIA 的非参与行使用空页。图内两侧均有工作量。额外图、临时激活、混排开销和 BF16 页消耗都可能影响吞吐、峰值显存及并发容量。首次验证可将 capture sizes 缩小到 `[4,8,16,32]`，验收性能时三套配置应使用相同的尺寸集合。
+
+## 真机验收
+
+在同一组卡上依次启动上表三种服务。使用相同权重、TP、生成参数、图尺寸、最大长度和模型别名。第一次检查可设置 `OSCAR_MIXED_TRACE=1`，查看各 rank 的 `MIXED_REQUEST` 和 `MIXED_GRAPH`，确认有三类图的 capture 和 replay。计时前关闭该变量。可加 `--enable-prompt-tokens-details` 查看缓存 token 数。服务 URL 默认是 `http://127.0.0.1:1144`，模型别名默认是 `qwen3.8`。
+
+依次在对应服务运行时执行下列采集命令，最后执行 compare。
+
+```bash
+python tools/verify_mixed_length.py run native native.json
+python tools/verify_mixed_length.py run oscar oscar.json
+python tools/verify_mixed_length.py run mixed mixed.json
+python tools/verify_mixed_length.py compare native.json oscar.json mixed.json
+```
+
+脚本使用相同的嵌套 token ID 输入，覆盖 1024、32767、32768、32769，依次运行纯短、纯长、并发混排及重复请求。校验服务返回的实际输入长度，短请求按原生、长请求按全 OSCAR 逐 token 比对。输出不一致时报告首个差异位置并非零退出。报告中的 0、1 分别代表首次和重复运行。并发提交是否命中同一执行批次要通过服务日志确认。TTFT、TPOT 和生成吞吐是客户端观测值，包含传输开销与 MTP 成组返回影响。
+
+还需开展以下独立检查。
+
+1. 对照 eager 和图模式，反复交换长短请求比例及顺序，覆盖 q1、q4、MTP 拒绝、连续抢占、取消、重复前缀和跨界生成。检查无非法槽位、异步读旧页及异常 NaN。
+2. 开启 README 的 connector。在可控内存压力下分别触发原生及 OSCAR 页的外存命中和私有交换。用卸载日志确认实际传输、恢复和清理，检查各 TP rank 的输出一致性。只重复请求可能一直命中 HBM。
+3. 对同一负载记录预热后的吞吐、P50/P99 延迟、峰值 HBM、图捕获增量、实际可分配页数及 MTP 接受率。另以业务语料或长上下文任务评估准确率。边界脚本用于回归，不能代替业务精度或性能验收。

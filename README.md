@@ -2,6 +2,8 @@
 
 `oscar_ascend` 是面向昇腾 NPU（Ascend 910B 系列）与 `vLLM / vLLM-Ascend v0.30.0` 的 **OSCAR INT2 KV Cache 压缩 + MemCache 分层卸载（DDR / SSD）** 插件，无需修改上游 `vllm` 或 `vllm-ascend` 源码即可通过标准 `vllm serve` 命令按需启用或关闭。
 
+本分支的 `vllm serve --enable-oscar` 默认启用[按输入长度混合服务](docs/MIXED_LENGTH.md)。输入少于 32768 tokens 使用昇腾原生 BF16，达到 32768 tokens 使用 OSCAR INT2。两种请求共享物理 KV 池。使用 `--oscar-config '{"mixed_length":false}'` 可复现全 OSCAR 路径。真机性能与精度尚待验收。
+
 ---
 
 ## 核心特性

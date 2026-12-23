@@ -176,6 +176,10 @@ class MetadataServer:
                 block = layer.get("storage_block_size")
                 if type(block) is not int or block <= 0:
                     raise ValueError("invalid FULL block size in swap deletion scope")
+                native = layer.get("native_block_size", block)
+                if type(native) is not int or native <= 0:
+                    raise ValueError("invalid native block size in swap deletion scope")
+                block = min(block, native)
                 count += (max_tokens + block - 1) // block
             elif family == "gdn":
                 components = layer.get("components")
@@ -207,8 +211,12 @@ class MetadataServer:
             scope = self._swap_scope
         if scope is None:
             raise TransferError("private swap deletion scope is not configured")
-        if not isinstance(fields, dict) or set(fields) != _SWAP_FIELDS:
+        if not isinstance(fields, dict) or set(fields) not in (_SWAP_FIELDS, _SWAP_FIELDS | {"native"}):
             raise ValueError("private swap deletion requires only a structured plan identity")
+        if type(fields.get("native", False)) is not bool or (fields.get("native") and any(
+                "native_block_size" not in layer for layer in scope.geometry
+                if layer["cache_family"] == "oscar_full")):
+            raise ValueError("invalid private swap format")
         request_id = fields["request_id"]
         if not isinstance(request_id, str) or not request_id or len(request_id.encode()) > 8192:
             raise ValueError("invalid private swap request identity")
@@ -466,6 +474,8 @@ class MetadataClient:
         if not isinstance(plan, PayloadPlan) or plan.page_hashes:
             raise ValueError("private cleanup requires a non-prefix PayloadPlan")
         fields = {name: getattr(plan, name) for name in _SWAP_FIELDS}
+        if plan.native:
+            fields["native"] = True
         response = self._rpc({"op": "remove_swap", "plan": fields})
         if (set(response) != {"status", "removed", "missing"} or response["status"] != "ok"
                 or type(response["removed"]) is not int or response["removed"] < 0

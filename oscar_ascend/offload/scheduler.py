@@ -52,6 +52,7 @@ class RequestSnapshot:
     known_tokens: int
     known_prefix_digest: str
     mamba_mode: str
+    native: bool = False
 
     @property
     def identity(self) -> tuple[str, int, int, int]:
@@ -184,7 +185,7 @@ class OffloadSchedulerState:
         snapshot = RequestSnapshot(
             request.request_id, record.generation, record.version, self.epoch,
             blocks, int(request.num_computed_tokens), int(request.num_prompt_tokens),
-            len(tokens), token_digest(tokens), mode,
+            len(tokens), token_digest(tokens), mode, getattr(request, "_oscar_native", False),
         )
         self._release_snapshot(record)
         record.snapshot = snapshot
@@ -240,6 +241,8 @@ class OffloadSchedulerState:
         if record is None or record.request is not request or record.snapshot is None:
             return None
         snapshot = record.snapshot
+        if snapshot.native != getattr(request, "_oscar_native", False):
+            raise OffloadLifecycleError("private restore changed KV format")
         if record.pending_steps or len(record.acknowledgements) != self.world_size:
             return None, False
         tokens = request.all_token_ids

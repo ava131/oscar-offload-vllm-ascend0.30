@@ -49,6 +49,12 @@ class OscarAttentionImpl(AttentionImpl):
         self.scale = scale
         self.kv_cache_dtype = kv_cache_dtype
         self.provider = require_runtime()
+        if getattr(self.provider, "mixed_length", False):
+            from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
+            self.native_impl = AscendAttentionBackendImpl(
+                num_heads, head_size, scale, self.num_kv_heads, alibi_slopes,
+                sliding_window, kv_cache_dtype, logits_soft_cap, attn_type,
+                kv_sharing_target_layer_name, **kwargs)
         self.provider.ensure_workspace(num_heads, self.num_kv_heads, head_size,
                                        torch.device("npu", torch.npu.current_device()))
 
@@ -82,6 +88,9 @@ class OscarAttentionImpl(AttentionImpl):
         if query.dtype != torch.bfloat16 or key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
             raise OscarReadinessError("target CV production ABI requires BF16 Q/K/V")
         state = self.provider.layer_state(layer.layer_name)
+        if hasattr(attn_metadata, "oscar_route"):
+            from .mixed_attention import dispatch
+            return dispatch(self, state, layer, query, key, value, kv_cache, attn_metadata, output)
         striped_cache = self.provider.config.get("experimental_striped_cache", False)
         aligned_math = self.provider.config.get("experimental_aligned_math",False)
         official_math = self.provider.config.get("experimental_official_math",False)

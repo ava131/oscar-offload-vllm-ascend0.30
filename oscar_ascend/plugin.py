@@ -203,6 +203,21 @@ def _patch_runner(module: ModuleType) -> None:
     _patch(cls, "_allocate_kv_cache_tensors", allocate)
     _patch(cls, "_reshape_kv_cache_tensors", reshape)
     _patch(cls, "_dummy_run", dummy_run)
+    if _read_target_config().get("mixed_length"):
+        from .integration.mixed_attention import capture_routes
+        _patch(cls, "_warmup_and_capture", capture_routes)
+
+        def graph_mode(original):
+            def wrapped(runner, *args, **kwargs):
+                provider = require_runtime()
+                mode = kwargs.get("cudagraph_runtime_mode")
+                provider.in_full_graph = getattr(mode, "name", None) == "FULL"
+                try:
+                    return original(runner, *args, **kwargs)
+                finally:
+                    provider.in_full_graph = False
+            return wrapped
+        _patch(cls, "_build_attention_metadata", graph_mode)
     if release_runner and hasattr(cls, "_init_kv_zero_meta") and hasattr(cls, "_zero_block_ids"):
         # #127/#128: native zeroer expands virtual128 blocks, whereas OSCAR
         # packed/window tensors already use physical pages. Do not expand twice.
@@ -300,6 +315,9 @@ def _patch_runner(module: ModuleType) -> None:
                 )
                 wait_postprocess_done_on_current_stream(runner)
                 note_unscheduled_before_update_states(runner, scheduler_output)
+            if getattr(provider, "mixed_length", False):
+                from .integration.mixed_length import prepare_worker
+                prepare_worker(runner, provider, scheduler_output)
             if release_runner and getattr(scheduler_output, "kv_cache_block_copies", None):
                 from .integration.cache_release import prepare_cache_block_copies
                 scheduler_output = prepare_cache_block_copies(runner, scheduler_output)
@@ -419,6 +437,9 @@ def _patch_scheduler_constructor(module, *, prefix, defer_release_hooks):
                     # Match standalone OSCAR lookup/terminal boundaries so prompts
                     # <= 2*block_size (<= 4608 on TP4) are not zeroed out.
                     coordinator.skips_eagle_block_drop = True
+            if _read_target_config().get("mixed_length"):
+                from .integration.mixed_length import install_scheduler
+                install_scheduler(scheduler)
             from .integration.prefix_checkpoint import policy_for_scheduler
             policy = policy_for_scheduler(scheduler)
             scheduler._oscar_prefix_checkpoint_policy = policy
@@ -915,7 +936,37 @@ def _patch_compiler_cache(module):
     _patch(module.AscendCompiler, "load", checked_load)
 
 
+def _patch_request(module):
+    if not _read_target_config().get("mixed_length"):
+        return
+    from .integration.mixed_length import pin_request
+
+    def hashing(original):
+        def wrapped(request, *args, **kwargs):
+            pin_request(request)
+            return original(request, *args, **kwargs)
+        return wrapped
+
+    _patch(module.Request, "update_block_hashes", hashing)
+
+
+def _patch_new_request_data(module):
+    if not _read_target_config().get("mixed_length"):
+        return
+
+    def transport(original):
+        def wrapped(cls, request, *args, **kwargs):
+            item = original(cls, request, *args, **kwargs)
+            item._oscar_native = request._oscar_native
+            return item
+        return wrapped
+
+    _patch(module.NewRequestData, "from_request", transport)
+
+
 _callbacks = {
+    "vllm.v1.request": _patch_request,
+    "vllm.v1.core.sched.output": _patch_new_request_data,
     "vllm_ascend.compilation.compiler_interface": _patch_compiler_cache,
     "vllm_ascend.platform": _patch_platform,
     "vllm_ascend.worker.model_runner_v1": _patch_runner,
@@ -932,11 +983,15 @@ _callbacks = {
 
 
 def _patch_graph_evidence(module):
+    mixed = not _passive_only and _read_target_config().get("mixed_length", False)
     monitoring = bool(os.environ.get("OSCAR_ATTENTION_RUN_ID"))
 
     def patch_graph(builder):
         def build(original):
             inner = builder(original)
+            if mixed:
+                from .integration.mixed_attention import graph_call
+                inner = graph_call(inner, module)
             if not monitoring:
                 return inner
             from .attention_observation import worker_observation
@@ -984,7 +1039,7 @@ def _patch_graph_evidence(module):
     # Native acl_graph.py:138-257 owns the capture/replay branch. Hook only
     # when explicitly collecting probe evidence, not in performance runs.
     if not os.environ.get("OSCAR_TRACE_DIR") and not _diagnostic_requested():
-        if monitoring:
+        if monitoring or mixed:
             patch_graph(lambda original: original)
         return
     def observe(original):

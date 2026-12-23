@@ -37,6 +37,7 @@ V_FILENAME = "v_rotation_sst_r_h_pbr.pt"
 
 DEFAULT_OSCAR_CONFIG: dict[str, Any] = {
     "variant": "candidate",
+    "mixed_length": True,
     "attention_opts": None,
     "current_fia_mode": None,
     "rotation_dir": None,
@@ -232,6 +233,7 @@ def parse_oscar_config(raw: str | Mapping[str, Any] | None) -> dict[str, Any]:
     config["k_clip_ratio"] = _parse_ratio(config["k_clip_ratio"], "k_clip_ratio")
     config["v_clip_ratio"] = _parse_ratio(config["v_clip_ratio"], "v_clip_ratio")
     config["auto_prepare_rotations"] = _parse_bool(config["auto_prepare_rotations"], "auto_prepare_rotations")
+    config["mixed_length"] = _parse_bool(config["mixed_length"], "mixed_length")
     config["diagnose_guard"] = _parse_bool(config["diagnose_guard"], "diagnose_guard")
     config["phase_timeout_seconds"] = _parse_positive_int(
         config["phase_timeout_seconds"], "phase_timeout_seconds"
@@ -595,6 +597,7 @@ def synthesize_oscar_config(
         current_fia=oscar_cfg["current_fia_mode"],
     )
 
+    effective["mixed_length"] = oscar_cfg["mixed_length"] and oscar_cfg["variant"] == "candidate"
     # Preserve an explicit rotation_variant override from --oscar-config.
     if oscar_cfg.get("rotation_variant") is not None:
         effective["rotation_variant"] = oscar_cfg["rotation_variant"]

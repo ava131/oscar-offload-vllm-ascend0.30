@@ -65,6 +65,13 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         self.bindings = GraphMetadataBindings()
         provider = require_runtime()
         self._request_window_provider = provider if getattr(provider, "request_windows_enabled", False) else None
+        self._mixed = getattr(provider, "mixed_length", False)
+        if self._mixed:
+            from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
+            self._provider = provider
+            self._native = AscendAttentionMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
+            self.reorder_batch_threshold = self._native.reorder_batch_threshold
+            self._decode_buffers = {}
         runtime_config = provider.config
         # #158: a missing native proposer hook must not silently bypass the
         # #157 discard bridge and surface only later as a fused device Trap.
@@ -99,11 +106,40 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
             metadata = replace(metadata, window_map=self._request_window_provider.request_window_map(metadata.num_reqs))
         return self.bindings.bind(metadata)
 
+    def _native_metadata(self, common, *, draft_index=None, state=None):
+        if not getattr(self, "_mixed", False):
+            return None, ()
+        from .mixed_attention import route
+        mode, flags = route(self._provider, common)
+        if mode == "oscar":
+            return None, ()
+        if state is not None:
+            native = self._native.build_for_graph_capture(common, state)
+        elif draft_index is not None:
+            native = self._native.build_for_drafting(common, draft_index)
+        else:
+            native = self._native.build(0, common)
+        native.oscar_route = mode
+        return native, flags
+
+    def _finish(self, native, flags, metadata):
+        metadata = self._bind(metadata)
+        if native is None:
+            return metadata
+        from .mixed_attention import compact, masked_decode
+        if (metadata.capture_origin or metadata.dummy_origin
+                or (not metadata.is_draft and getattr(self._provider, "in_full_graph", False))):
+            return masked_decode(self._decode_buffers, native, metadata, flags)
+        return compact(native, metadata, flags)
+
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         # Native llm_base_proposer.py:913 calls first draft with its model as
         # positional argument 3; later drafts call build_for_drafting. Mark
         # both, including draft_index=0. The separate experimental suffix
         # qualification never enables native-current for the MTP prefix.
+        native, flags = self._native_metadata(common_attn_metadata)
+        if native is not None and native.oscar_route == "native":
+            return native
         first_draft = type(fast_build) is not bool
         metadata = from_common(common_attn_metadata, capacity=self.capacity,
                                is_draft=first_draft, current_only=self.current_only,
@@ -111,7 +147,7 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
                                    first_draft and self.first_draft_current_only),
                                first_draft_current_fia=(first_draft and self.first_draft_current_fia),
                                mixed_decode_split=self.mixed_decode_split)
-        return self._bind(metadata)
+        return self._finish(native, flags, metadata)
 
     def build_for_graph_capture(self, common_attn_metadata, attn_state=None):
         # Native _dummy_run does not necessarily initialize slot values when
@@ -119,10 +155,13 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         # inputs explicitly. The complete kernels are still captured; replay
         # reads the same native buffer after _prepare_inputs fills real slots.
         common_attn_metadata.slot_mapping.fill_(-1)
+        native, flags = self._native_metadata(common_attn_metadata, state=attn_state)
+        if native is not None and native.oscar_route == "native":
+            return native
         from .draft_discard import later_draft_slot_copy
         slots = later_draft_slot_copy(common_attn_metadata, capture=True)
         metadata = from_common(common_attn_metadata, capacity=self.capacity, capture_origin=True)
-        return self._bind(replace(metadata, slot_mapping=slots))
+        return self._finish(native, flags, replace(metadata, slot_mapping=slots))
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
         return self.build_for_graph_capture(common_attn_metadata)
@@ -134,6 +173,9 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         # query position from slot + virtual block table on device, not mRoPE.
         if type(draft_index) is not int or draft_index < 0:
             raise ValueError("draft_index must be a nonnegative integer")
+        native, flags = self._native_metadata(common_attn_metadata, draft_index=draft_index)
+        if native is not None and native.oscar_route == "native":
+            return native
         metadata = from_common(common_attn_metadata, capacity=self.capacity,
                                is_draft=True, draft_index=draft_index)
         from .draft_discard import later_draft_slot_copy, later_draft_lengths_copy
@@ -141,4 +183,4 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
             common_attn_metadata, draft_index=draft_index,
             require_scope=self._requires_native_mtp_discard and not metadata.dummy_origin)
         lengths = later_draft_lengths_copy(common_attn_metadata, slots, draft_index=draft_index)
-        return self._bind(replace(metadata, slot_mapping=slots, seq_lens=lengths))
+        return self._finish(native, flags, replace(metadata, slot_mapping=slots, seq_lens=lengths))

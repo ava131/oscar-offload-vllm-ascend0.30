@@ -15,6 +15,16 @@ def init_release_zero_meta(runner, original, layers):
     components = []
     blocks = runner.kv_cache_config.num_blocks
     for name, state in layers.items():
+        if getattr(state, "native_kv", None) is not None:
+            # Native aliases consume bytes beyond INT2 payload and exact rows.
+            # Never clear gaps by flattening strided views across page IDs.
+            layout = state.spec.layout
+            offset = blocks * layout.conv_bytes
+            for size in (layout.ssm_bytes, layout.native_padding_bytes):
+                components.append((state.raw.narrow(0, offset, blocks * size).view(blocks, size), 0))
+                offset += blocks * size
+            components.append((state.window_tags, -1))
+            continue
         for tensor, fill in ((state.packed, 0), (state.window_key, 0),
                              (state.window_value, 0), (state.window_tags, -1)):
             if tensor.shape[0] != blocks:
@@ -47,8 +57,12 @@ def zero_release_cache_blocks(runner, block_ids, original):
     # Clear each physical page via its contiguous slice instead of index_fill_
     # on a strided multi-page KV pool view (avoids temporary device allocations
     # and non-contiguous index_fill_ overhead/restrictions on NPU).
+    native_ids = getattr(runner, "_oscar_native_zero", ())
     for tensor, fill in components:
         for page_id in unique_ids:
+            # All-one tag bytes decode as NaNs through a BF16 V alias.
+            if fill == -1 and page_id in native_ids:
+                continue
             page = tensor[page_id]
             if fill == 0:
                 page.zero_()
@@ -101,6 +115,10 @@ def align_hybrid_cache(platform_cls, config, backend_cls, original):
                 + int(target.get("speculative_config", {}).get("num_speculative_tokens", 0)))
         snapshot_stride = ceil_div(rows * (slot.bf16_token_bytes + 8), 32) * 32
         cache.mamba_page_size_padded = max(cache.mamba_page_size_padded, conv + ssm + snapshot_stride)
+        if target.get("mixed_length") and cache.mamba_page_size_padded > conv + 2 * ssm:
+            # Replicated heads: fit [K,V] inside each oversized snapshot stride.
+            stride = max(2 * ssm, ceil_div(snapshot_stride, 128 * key_bytes) * 128 * key_bytes)
+            cache.mamba_page_size_padded = conv + ssm + stride
 
 
 def shared_cache_views(config, specs, allocate):

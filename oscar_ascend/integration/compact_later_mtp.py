@@ -137,6 +137,10 @@ def _compact_call(original, model, args, kwargs, provider, context, flags, group
             getattr(context, "capturing", False) or not isinstance(metadata, dict) or not metadata):
         return original(model, *args, **kwargs)
     rows = tuple(metadata.values())
+    if any(hasattr(row, "oscar_route") for row in rows):
+        # Native and partitioned drafts retain the proposer's padded model
+        # inputs. The mixed FULL backend compacts its own token subsets.
+        return original(model, *args, **kwargs)
     if any(not isinstance(row, OscarMetadata) for row in rows):
         _fail("expected only OSCAR FULL metadata in the draft model")
     if any(row.dummy_origin or row.capture_origin or not row.is_draft or row.draft_index == 0 for row in rows):
