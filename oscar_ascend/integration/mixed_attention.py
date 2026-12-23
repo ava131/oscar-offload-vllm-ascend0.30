@@ -21,12 +21,6 @@ def route(provider, common):
         raise OscarReadinessError("mixed FULL lost live request rows")
     flags = tuple(provider.mixed_routes[rid] for rid in ids)
     mode = "oscar" if not any(flags) else "native" if all(flags) else "mixed"
-    logged = getattr(provider, "mixed_batches_logged", None)
-    if ids and logged is not None and mode not in logged:
-        logged.add(mode)
-        short = sum(flags)
-        print(f"[oscar] MIXED_BATCH batch={mode} native_rows={short} oscar_rows={len(ids)-short} "
-              "evidence=full_metadata", flush=True)
     return mode, flags
 
 

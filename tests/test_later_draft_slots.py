@@ -212,8 +212,8 @@ def test_pinned_native_eagle_mro_inherits_the_proposer_scope_hook(monkeypatch, c
     # Execute the real class declarations, including their inheritance order.
     # Numerical native method bodies are exercised in test_native_discard_pipeline.
     for path, name in (
-        ("references/vllm/vllm/v1/spec_decode/eagle.py", "EagleProposer"),
-        ("references/vllm-ascend/vllm_ascend/spec_decode/eagle_proposer.py", "AscendEagleProposer"),
+        ("references/vllm-v0.30.0/vllm/v1/spec_decode/eagle.py", "EagleProposer"),
+        ("references/vllm-ascend-v0.30.0/vllm_ascend/spec_decode/eagle_proposer.py", "AscendEagleProposer"),
     ):
         tree = ast.parse((root / path).read_text())
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)

@@ -158,7 +158,8 @@ def later_draft_slot_copy(common, *, draft_index=None, capture=False, require_sc
                 scope.proposer._oscar_logical_slot_errors = errors
             errors[index] = live & bad
         result[:scope.requests].masked_fill_(scope.mask[:scope.requests], -1)
-        if not getattr(scope.proposer, "_oscar_discard_bridge_logged", False):
+        if (getattr(scope.proposer.runner, "tp_rank", 0) == 0
+                and not getattr(scope.proposer, "_oscar_discard_bridge_logged", False)):
             # Host-only execution evidence; the native mask stays on device.
             # Enqueue is not a claim that device execution has completed.
             print("[oscar] MTP_DISCARD_BRIDGE "

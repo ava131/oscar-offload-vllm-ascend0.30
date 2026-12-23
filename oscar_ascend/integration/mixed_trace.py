@@ -168,13 +168,7 @@ class MixedTrace:
             self.capturing = False
         if not replay:
             entries[descriptor].mixed_writes = self.captured
-            print(f"[oscar] MIXED_GRAPH route={entries.route} event=capture "
-                  f"tokens={descriptor.num_tokens}", flush=True)
         elif not is_native_dummy_run():
-            if not getattr(entry, "mixed_replayed", False):
-                print(f"[oscar] MIXED_GRAPH route={entries.route} event=replay "
-                      f"tokens={descriptor.num_tokens}", flush=True)
-                entry.mixed_replayed = True
             writes = getattr(entry, "mixed_writes", None)
             if writes is None or writes.layer not in (context.attn_metadata or {}):
                 print("[oscar] MIXED_KV status=UNVERIFIED reason=missing_capture", flush=True)
@@ -261,11 +255,13 @@ class MixedTrace:
             writer = writers.get(route)
             expected = "native" if is_native(tokens) else "oscar"
             if route == "none":
-                status = "NO_WRITE"
-            elif route != expected or any(selected != is_native(tokens) for selected in row_mask):
+                continue  # Padding or a discarded draft has no live slots.
+            if route != expected or any(selected != is_native(tokens) for selected in row_mask):
                 status = "MISMATCH"
+            elif not writer:
+                status = "UNVERIFIED"
             else:
-                status = "OK" if writer else "UNVERIFIED"
+                continue
             kv = {"native": "BF16", "oscar": "INT2"}.get(route, "unknown") if writer else "unknown"
             print(f"[oscar] MIXED_KV rank={rank} req_id={json.dumps(rid)} prompt_tokens={tokens} "
                   f"layer={layer} stage={stage} execution={execution} batch={batch} route={route} kv={kv} "

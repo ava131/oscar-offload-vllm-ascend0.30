@@ -9,7 +9,6 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import wraps
 from math import lcm
-import json
 import os
 
 THRESHOLD = 32 * 1024
@@ -210,10 +209,6 @@ def prepare_worker(runner, provider, output):
         native = getattr(req, "_oscar_native", is_native(req.prompt_len))
         if routes.setdefault(req.req_id, native) != native:
             raise RuntimeError("worker received a format change for a live request")
-        if getattr(runner, "tp_rank", 0) == 0:
-            print(f"[oscar] MIXED_REQUEST req_id={json.dumps(req.req_id)} prompt_tokens={req.prompt_len} "
-                  f"route={'native' if native else 'oscar'} kv={'BF16' if native else 'INT2'} "
-                  "evidence=worker_route", flush=True)
     # The native implementation consumes the existing CPU mirror. Activate
     # v0.30's rejection correction before _prepare_inputs, also on row swaps.
     cached = output.scheduled_cached_reqs
@@ -233,8 +228,6 @@ def prepare_worker(runner, provider, output):
                     native_ids.update(group)
     batch = runner.input_batch
     provider.mixed_batch = batch
-    if getattr(runner, "tp_rank", 0) == 0 and not hasattr(provider, "mixed_batches_logged"):
-        provider.mixed_batches_logged = set()
     for table in batch.block_table.block_tables:
         if table.is_mamba_group or getattr(table, "_oscar_mixed", False):
             continue

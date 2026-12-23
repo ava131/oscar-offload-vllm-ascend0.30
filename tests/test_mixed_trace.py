@@ -30,7 +30,7 @@ def worker(monkeypatch):
     calls = []
     native = definitions(A + "attention/attention_v1.py", "trace_native", set(),
         dict(torch=torch, AttentionType=NS(ENCODER_DECODER="cross"),
-             DeviceOperator=NS(reshape_and_cache=lambda **kw: calls.append("bf16")),
+             DeviceOperator=NS(reshape_and_cache=lambda **kw: calls.append(("bf16", kw["slot_mapping"].tolist()))),
              notify_kv_cache_written=lambda: None), monkeypatch,
         methods=[("AscendAttentionBackendImpl", "reshape_and_cache")])
 
@@ -50,7 +50,7 @@ def worker(monkeypatch):
                window_key=x, window_value=x, window_tags=x, raw=x.view(torch.uint8),
                spec=NS(block_size=2304, conv_bytes=30720, ssm_bytes=393216),
                snapshots=NS(sink_tokens=64, ring_tokens=256), mixed_trace=trace)
-    ops = NS(store_aligned_int2_runs_out=lambda *args: calls.append("int2"))
+    ops = NS(store_aligned_int2_runs_out=lambda *args: calls.append(("int2", args[4].tolist())))
 
     class Impl:
         native_impl = AscendAttentionBackendImpl()
@@ -80,20 +80,13 @@ def test_eager_writer_evidence_and_discard(worker, monkeypatch, capsys):
     compact(native, oscar, (True, False, True))
     run(native)
     run(native)
-    assert calls == ["bf16", "int2"] * 2
-    logs = capsys.readouterr().out
-    assert logs.count("MIXED_KV") == 3
-    assert ('req_id="s" prompt_tokens=32767 layer=full stage=target execution=eager batch=mixed route=native kv=BF16 '
-            'writer=AscendAttentionBackendImpl.reshape_and_cache native_slots=1 oscar_slots=0 status=OK') in logs
-    assert ('req_id="l" prompt_tokens=32768 layer=full stage=target execution=eager batch=mixed route=oscar kv=INT2 '
-            'writer=store_aligned_int2_runs_out native_slots=0 oscar_slots=5 status=OK') in logs
-    assert "native_slots=2 oscar_slots=0 status=OK" in logs
+    assert calls == [("bf16", [1, 7, 8]), ("int2", [2, 3, 4, 5, 6])] * 2
+    assert not capsys.readouterr().out
     native.oscar_draft = True
     native.oscar_parts[0].slot_mapping[1:] = -1
     run(native)
-    logs = capsys.readouterr().out
-    assert logs.count("stage=mtp") == 3 and logs.count("status=NO_WRITE") == 1
-    assert "kv=unknown writer=unknown native_slots=0 oscar_slots=0" in logs
+    assert calls[-2] == ("bf16", [1, -1, -1])
+    assert not capsys.readouterr().out
     provider.mixed_trace.update(NS(), NS(finished_req_ids={"s"}, scheduled_new_reqs=[]))
     assert "s" not in provider.mixed_trace.seen and "s" not in provider.mixed_trace.prompts
 
@@ -130,10 +123,10 @@ def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys,
     with monkeypatch.context() as m, native_dummy_run():
         m.setattr(mixed_trace, "_host", lambda t: pytest.fail("read during capture"))
         graph(wrapper)
-    assert "MIXED_KV" not in capsys.readouterr().out
+    assert not capsys.readouterr().out
     with pytest.raises(RuntimeError, match="failed graph"):
         graph(wrapper)
-    assert "MIXED_KV" not in capsys.readouterr().out
+    assert not capsys.readouterr().out
     fail = False
     if route == "mixed":
         provider.mixed_batch.req_ids[:] = ["l", "s", "x"]
@@ -145,13 +138,13 @@ def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys,
     graph(wrapper)
     graph(wrapper)
     logs = capsys.readouterr().out
-    assert logs.count("execution=replay") == len(provider.mixed_batch.req_ids)
-    if route != "oscar":
-        assert "route=native kv=BF16" in logs and "native_slots=1 oscar_slots=0 status=OK" in logs
-    if route != "native":
-        assert "route=oscar kv=INT2" in logs and "native_slots=0 oscar_slots=1 status=OK" in logs
     if route == "mixed":
+        assert len(logs.splitlines()) == 1
+        assert 'req_id="x" prompt_tokens=10' in logs
+        assert "execution=replay batch=mixed route=both" in logs
         assert "native_slots=1 oscar_slots=1 status=MISMATCH" in logs
+    else:
+        assert not logs
     assert len(calls) == (2 if route == "mixed" else 1)
 
 
@@ -168,10 +161,11 @@ def test_no_success_log_after_eager_writer_failure(worker, monkeypatch, capsys):
         m.setattr(official_math, "store_rotated", fail)
         with pytest.raises(RuntimeError, match="writer failed"):
             run(native)
-    assert "MIXED_KV" not in capsys.readouterr().out
+    assert not capsys.readouterr().out
     assert provider.mixed_trace.active is None
     run(native)
-    assert capsys.readouterr().out.count("status=OK") == 3
+    assert not capsys.readouterr().out
+    assert ("eager", "mixed", "target") in provider.mixed_trace.seen["l"]
 
 
 def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
@@ -191,12 +185,8 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
         assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
     logs = capsys.readouterr().out
     assert "MIXED_CONFIG mixed_length=True" in logs
-    assert "mixed_trace=" not in logs
-    assert 'req_id="s" prompt_tokens=32767 route=native kv=BF16' in logs
-    assert 'req_id="l" prompt_tokens=32768 route=oscar kv=INT2' in logs
-    assert logs.count("MIXED_BATCH batch=mixed native_rows=1 oscar_rows=1") == 1
-    assert "MIXED_KV" not in logs
-    for line in logs.splitlines() + ["[oscar] MIXED_KV status=OK", "[oscar-stats] MIXED_ROUTES registered_native_bf16=1"]:
+    assert len(logs.splitlines()) == 1
+    for line in logs.splitlines() + ["[oscar-stats] MIXED_ROUTES registered_native_bf16=1"]:
         assert _compact_should_mirror("(Worker_TP0 pid=42) " + line, {})
     runner.tp_rank = 1
     log_worker_config(runner, provider)
@@ -226,7 +216,8 @@ def test_cli_always_records_writer_evidence(tmp_path, monkeypatch):
     assert provider.mixed_trace is not None
 
 
-def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, capsys):
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, capsys, tp_rank):
     """An MTP bridge line counts the entire proposal, including native rows."""
     from test_runtime_native import load_our_module
     from oscar_ascend.integration.draft_discard import native_draft_scope
@@ -246,7 +237,7 @@ def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, c
                 max_query_len=1, max_seq_len=42, seq_lens=oscar.seq_lens,
                 block_table_tensor=oscar.block_tables, slot_mapping=oscar.slot_mapping,
                 query_start_loc=oscar.query_start_loc)
-    runner = NS(input_batch=NS(num_reqs=3), discard_request_mask=NS(gpu=torch.zeros(3, dtype=torch.bool)))
+    runner = NS(tp_rank=tp_rank, input_batch=NS(num_reqs=3), discard_request_mask=NS(gpu=torch.zeros(3, dtype=torch.bool)))
     proposer = NS(runner=runner, max_model_len=262144,
                   slot_mapping_group=[oscar.slot_mapping.clone(), oscar.slot_mapping],
                   seq_lens_group=[oscar.seq_lens-1, oscar.seq_lens])
@@ -262,8 +253,12 @@ def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, c
             assert mixed.oscar_route == "mixed"
             run(mixed)
     log = capsys.readouterr().out
-    assert log.count("MTP_DISCARD_BRIDGE") == 1 and "requests=3" in log
-    assert log.count("kv=BF16") == 2 and log.count("kv=INT2") == 1
+    if tp_rank == 0:
+        assert len(log.splitlines()) == 1
+        assert "MTP_DISCARD_BRIDGE" in log and "requests=3" in log
+    else:
+        assert not log
+    assert ("eager", "mixed", "mtp") in provider.mixed_trace.seen["l"]
 
 
 def test_delayed_log_keeps_original_rows_slots_and_mask(worker, monkeypatch, capsys):
@@ -273,7 +268,7 @@ def test_delayed_log_keeps_original_rows_slots_and_mask(worker, monkeypatch, cap
     trace = provider.mixed_trace
     native, oscar = metadata(monkeypatch, [1, 2, 3])
     masked_decode({}, native, oscar, (True, False, True))
-    writes = mixed_trace.Writes("full", {"native": "reshape_and_cache", "oscar": "store_aligned_int2_out"})
+    writes = mixed_trace.Writes("full", {"oscar": "store_aligned_int2_out"})
     snapshot = mixed_trace._snapshot(native, writes, True, 3)
     args = (0, ("replay", "mixed", "target"), tuple(provider.mixed_batch.req_ids),
             dict(trace.prompts), writes.layer, writes.writers, snapshot)
@@ -288,13 +283,15 @@ def test_delayed_log_keeps_original_rows_slots_and_mask(worker, monkeypatch, cap
     assert trace.capacity.acquire(blocking=False)
     with mixed_trace.ThreadPoolExecutor(max_workers=1) as pool:
         done = pool.submit(trace._drain, "npu", NS(synchronize=lambda: gate.wait(3)), args)
-        assert "MIXED_KV" not in capsys.readouterr().out
+        assert not capsys.readouterr().out
         gate.set()
         done.result(timeout=5)
     logs = capsys.readouterr().out
-    assert logs.count("status=OK") == 3
-    assert 'req_id="l" prompt_tokens=32768' in logs
+    assert len(logs.splitlines()) == logs.count("status=UNVERIFIED") == 2
+    assert 'req_id="l"' not in logs
+    assert 'req_id="s" prompt_tokens=32767' in logs
     assert logs.count("native_slots=1 oscar_slots=0") == 2
+    assert 'req_id="x" prompt_tokens=10' in logs
 
 
 @pytest.mark.parametrize("history", [0, 16284])
@@ -308,7 +305,7 @@ def test_issue4_25_native_decodes_and_one_long_chunk(monkeypatch, capsys, histor
         AttentionCGSupport=NS(UNIFORM_BATCH=object())))
     backend = load_our_module("oscar_ascend.integration.backend", monkeypatch)
     builder = object.__new__(backend.OscarMetadataBuilder)
-    builder._provider = NS(mixed_batches_logged=set(), in_full_graph=False)
+    builder._provider = NS(in_full_graph=False)
     builder._request_window_provider = None
     builder.bindings = NS(bind=lambda m: m)
     n = 16384
@@ -329,12 +326,10 @@ def test_issue4_25_native_decodes_and_one_long_chunk(monkeypatch, capsys, histor
     short, _, long, _ = batch.oscar_parts
     assert short.slot_mapping.tolist() == list(range(1, 101))
     assert torch.equal(long.slot_mapping, common.slot_mapping[100:])
-    logs = capsys.readouterr().out
-    assert "MIXED_PREFILL native_tokens=100 native_decode_rows=25 oscar_tokens=16284" in logs
+    assert not capsys.readouterr().out
+    assert (short.num_actual_tokens, short.num_decodes, long.num_actual_tokens) == (100, 25, 16284)
     if history:
         assert long.current_only_plan is None
-        assert "fresh_fia_tokens=0 cv_tokens=16284" in logs
     else:
         assert long.current_only_plan.prefix_tokens == 0
         assert long.current_only_plan.fresh_tokens == 16284
-        assert "fresh_fia_tokens=16284 cv_tokens=0" in logs

@@ -131,17 +131,7 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         if (metadata.capture_origin or metadata.dummy_origin
                 or (not metadata.is_draft and getattr(self._provider, "in_full_graph", False))):
             return masked_decode(self._decode_buffers, native, metadata, flags)
-        batch = compact(native, metadata, flags)
-        if (not metadata.is_draft and metadata.max_query_len > 4
-                and getattr(self._provider, "mixed_batches_logged", None) is not None):
-            short, _, long, _ = batch.oscar_parts
-            plan = long.current_only_plan
-            fresh = plan.fresh_tokens if plan is not None else 0
-            print(f"[oscar] MIXED_PREFILL native_tokens={short.num_actual_tokens} "
-                  f"native_decode_rows={short.num_decodes} oscar_tokens={long.num_actual_tokens} "
-                  f"fresh_fia_tokens={fresh} cv_tokens={long.num_actual_tokens-fresh} "
-                  "evidence=full_metadata", flush=True)
-        return batch
+        return compact(native, metadata, flags)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         # Native llm_base_proposer.py:913 calls first draft with its model as
