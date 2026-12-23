@@ -351,7 +351,10 @@ class AscendRuntimeProvider:
         if type(self.mixed_length) is not bool or (self.mixed_length and self._request_windows):
             raise OscarReadinessError("mixed_length requires boolean selection and physical snapshots")
         self.mixed_trace = None
-        if self.mixed_length and os.environ.get("OSCAR_MIXED_TRACE") == "1":
+        trace = self.config.get("mixed_trace", os.environ.get("OSCAR_MIXED_TRACE") == "1")
+        if type(trace) is not bool:
+            raise OscarReadinessError("mixed_trace requires an explicit boolean")
+        if self.mixed_length and trace:
             from .integration.mixed_trace import MixedTrace
             self.mixed_trace = MixedTrace()
         self.mixed_routes = {}

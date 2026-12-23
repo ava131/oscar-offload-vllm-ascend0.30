@@ -102,6 +102,7 @@ def test_eager_writer_evidence_and_discard(worker, monkeypatch, capsys):
 @pytest.mark.parametrize("route", ["native", "oscar", "mixed"])
 def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys, route):
     provider, run, calls = worker
+    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
     monkeypatch.setattr(runtime_api, "require_runtime", lambda: provider)
     monkeypatch.setitem(sys.modules, "vllm_ascend.attention.attention_v1",
                         NS(AscendAttentionBackend=object()))
@@ -179,3 +180,100 @@ def test_disabled_by_default(monkeypatch):
     from oscar_ascend.runtime import AscendRuntimeProvider
     monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
     assert AscendRuntimeProvider({"mixed_length": True}).mixed_trace is None
+
+
+def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
+    from oscar_ascend.integration.mixed_length import log_worker_config
+    from oscar_ascend.integration.mixed_attention import route
+    from oscar_ascend.runtime import AscendRuntimeProvider
+    from tools.phase import _compact_should_mirror
+    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
+    monkeypatch.setattr(mixed_trace, "_host", lambda t: pytest.fail("unexpected device readback"))
+    runner = NS(tp_rank=0, input_batch=NS(block_table=NS(block_tables=[]), req_ids=["l", "s"]))
+    provider = AscendRuntimeProvider({"mixed_length": True})
+    log_worker_config(runner, provider)
+    output = NS(scheduled_new_reqs=[NS(req_id="s", prompt_len=32767), NS(req_id="l", prompt_len=32768)],
+                scheduled_cached_reqs=NS(req_ids=[], new_block_ids=[]),
+                finished_req_ids=set(), new_block_ids_to_zero=[])
+    prepare_worker(runner, provider, output)
+    for _ in range(2):
+        assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
+    logs = capsys.readouterr().out
+    assert "MIXED_CONFIG mixed_length=True mixed_trace=False" in logs
+    assert 'req_id="s" prompt_tokens=32767 route=native kv=BF16' in logs
+    assert 'req_id="l" prompt_tokens=32768 route=oscar kv=INT2' in logs
+    assert logs.count("MIXED_BATCH batch=mixed native_rows=1 oscar_rows=1") == 1
+    assert "MIXED_KV" not in logs
+    for line in logs.splitlines() + ["[oscar] MIXED_KV status=OK", "[oscar-stats] MIXED_ROUTES registered_native_bf16=1"]:
+        assert _compact_should_mirror("(Worker_TP0 pid=42) " + line, {})
+    runner.tp_rank = 1
+    log_worker_config(runner, provider)
+    prepare_worker(runner, provider, output)
+    assert not capsys.readouterr().out
+    runner.tp_rank = 0
+    log_worker_config(runner, AscendRuntimeProvider({"mixed_length": False}))
+    assert "mode=all_oscar" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("override,env_value,expected", [
+    (None, "1", True), (True, "0", True), (False, "1", False), (None, "0", False),
+])
+def test_cli_trace_persisted_without_worker_env(tmp_path, monkeypatch, override, env_value, expected):
+    from oscar_ascend import cli_bootstrap as cli
+    from oscar_ascend.runtime import AscendRuntimeProvider
+    from oscar_ascend.rotations import checkpoint_identity
+    from test_serve_plugin_cli import _make_fake_model, _make_serve_args, _write_complete_rotation
+    model = _make_fake_model(tmp_path)
+    rotations = tmp_path / "rotations"
+    _write_complete_rotation(rotations, checkpoint_identity(model)[2])
+    cfg = {"rotation_dir": str(rotations)}
+    if override is not None:
+        cfg["mixed_trace"] = override
+    args = _make_serve_args(model, enable_oscar=True, oscar_config=cfg)
+    env = {"XDG_CACHE_HOME": str(tmp_path), "OSCAR_MIXED_TRACE": env_value}
+    cli.bootstrap_from_cli_args(args, env=env, activate_hooks=False, validate_ops=False)
+    monkeypatch.setenv("OSCAR_TARGET_CONFIG", env["OSCAR_TARGET_CONFIG"])
+    monkeypatch.delenv("OSCAR_MIXED_TRACE", raising=False)
+    provider = AscendRuntimeProvider()
+    assert provider.mixed_length
+    assert (provider.mixed_trace is not None) is expected
+
+
+def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, capsys):
+    """An MTP bridge line counts the entire proposal, including native rows."""
+    from test_runtime_native import load_our_module
+    from oscar_ascend.integration.draft_discard import native_draft_scope
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backend", NS(
+        AttentionBackend=object, AttentionMetadataBuilder=object,
+        AttentionCGSupport=NS(UNIFORM_BATCH=object())))
+    backend = load_our_module("oscar_ascend.integration.backend", monkeypatch)
+    provider, run, _ = worker
+    builder = object.__new__(backend.OscarMetadataBuilder)
+    builder._mixed = builder._requires_native_mtp_discard = True
+    builder._provider = provider
+    builder._request_window_provider = builder.capacity = None
+    builder.bindings = NS(bind=lambda m: m)
+    native, oscar = metadata(monkeypatch, [1, 2, 3])
+    builder._native = NS(build_for_drafting=lambda *_: native)
+    common = NS(causal=True, num_reqs=3, num_actual_tokens=3, num_input_tokens=3,
+                max_query_len=1, max_seq_len=42, seq_lens=oscar.seq_lens,
+                block_table_tensor=oscar.block_tables, slot_mapping=oscar.slot_mapping,
+                query_start_loc=oscar.query_start_loc)
+    runner = NS(input_batch=NS(num_reqs=3), discard_request_mask=NS(gpu=torch.zeros(3, dtype=torch.bool)))
+    proposer = NS(runner=runner, max_model_len=262144,
+                  slot_mapping_group=[oscar.slot_mapping.clone(), oscar.slot_mapping],
+                  seq_lens_group=[oscar.seq_lens-1, oscar.seq_lens])
+    provider.mixed_routes["other_short"] = True
+    provider.mixed_batch.req_ids[1] = "other_short"
+    with native_draft_scope(proposer):
+        assert builder.build_for_drafting(common, 1).oscar_route == "native"
+    assert "MTP_DISCARD_BRIDGE" not in capsys.readouterr().out
+    provider.mixed_batch.req_ids[1] = "l"
+    for _ in range(2):
+        with native_draft_scope(proposer):
+            mixed = builder.build_for_drafting(common, 1)
+            assert mixed.oscar_route == "mixed"
+            run(mixed)
+    log = capsys.readouterr().out
+    assert log.count("MTP_DISCARD_BRIDGE") == 1 and "requests=3" in log
+    assert log.count("kv=BF16") == 2 and log.count("kv=INT2") == 1

@@ -317,3 +317,20 @@ def test_console_empty_partial_populated_and_immutable(monkeypatch):
                    dict(dropped_records=2, persistence_error="bad")):
         lines = console_record(dict(row, **fields)).splitlines()
         assert len(lines) == 4 and lines[-1].startswith("[oscar-stats] warning:")
+
+
+def test_mixed_stats_count_only_registered_pins_once():
+    from oscar_ascend.integration.serving_stats import console_record
+    rows = []
+    stats = ServingStats(sink=rows.append)
+    short, long = request("s"), request("l")
+    short._oscar_native = True
+    long._oscar_native = False
+    for r in (short, long, short, request("unpatched")):
+        stats.registered(r)
+    assert [r.get("mixed_route") for r in rows] == ["native", "oscar", None]
+    stats.report(force=True)
+    assert "MIXED_ROUTES registered_native_bf16=1 registered_oscar_int2=1" in console_record(rows[-1])
+    stats.report(force=True)
+    assert "mixed_routes" not in rows[-1]["interval"]
+    assert rows[-1]["cumulative"]["mixed_routes"] == {"native": 1, "oscar": 1}

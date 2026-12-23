@@ -121,6 +121,8 @@ def _compact_should_mirror(line: str, state: dict[str, int]) -> bool:
     if ("[oscar] MTP_DISCARD_BRIDGE " in line or "[oscar] attention_opt=" in line
             or "[oscar] attention_aisbench " in line):
         return True
+    if "[oscar] MIXED_" in line or "[oscar-stats] MIXED_ROUTES " in line:
+        return True
     if "[oscar-offload] " in line:
         return True
     return bool(_COMPACT_ALERT.search(line))

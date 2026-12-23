@@ -35,7 +35,18 @@
 
 ## 查看请求的 KV 写入日志
 
-在启动服务的同一个 shell 里设置 `export OSCAR_MIXED_TRACE=1`，然后用原来的 `vllm serve ... --enable-oscar` 命令启动。查看 worker 标准输出，或在已保存的服务日志中执行 `grep 'MIXED_KV' serve.log`。无需额外工具。若已用 `pip install -e .` 安装，本次 Python 日志更新只需拉取代码并重启服务。
+若已用 `pip install -e .` 安装，拉取本分支后重启服务。默认在服务日志中搜索 `MIXED_`，以下记录仅读取主机端信息。
+
+| 记录 | 含义 |
+| --- | --- |
+| `MIXED_CONFIG` | TP0 加载的插件路径、配置文件、阈值和生效开关。`mode=all_oscar` 表示所有请求都使用 OSCAR。 |
+| `MIXED_REQUEST` | TP0 收到新请求时的 ID、完整 prompt 长度和分流结果。 |
+| `MIXED_BATCH` | 每种批类型首次构造真实 FULL Attention 元数据时的原生和 OSCAR 行数。 |
+| `MIXED_ROUTES` | 调度器每次汇总时打印累计注册数。来自请求上固定的路由标记，含未完成请求。对应统计 JSONL 的 `REQUEST_REGISTERED.mixed_route`。 |
+
+要核对写入路径，在原命令的 `--oscar-config` 里合入 `{"mixed_length":true,"mixed_trace":true}`，也可在启动前设置 `export OSCAR_MIXED_TRACE=1`。显式 JSON 设置优先。CLI 将开关写入会话配置，worker 和图回放共用该配置。确认 `MIXED_CONFIG mixed_length=True mixed_trace=True` 后，查看 `grep 'MIXED_KV' serve.log`。
+
+`ACL graph replay is active` 只能说明有图回放。`MTP_DISCARD_BRIDGE` 只在 OSCAR 参与的后续草稿步骤首次经过丢弃掩码处理时打印，`requests` 是整批请求数，可能含原生行。两者都无法证明单个请求的 KV 格式。
 
 以下是 CPU 测试构造的一次混合批示例。两个请求的首轮采样分别有 1 和 5 个有效写入槽位。
 
@@ -47,7 +58,7 @@
 - `MIXED_REQUEST` 记录分流决定。`MIXED_KV` 用当前批内的请求 ID 关联写入路径。每个 rank 按请求、主模型或 MTP、执行方式和批类型分别采样一次，记录首个 FULL 层。`prompt_tokens` 是完整输入长度，两个 `*_slots` 只统计这一步的非负槽位，排除填充及丢弃的草稿。
 - `execution=eager` 取自实际返回的写入调用。原生检查 K、V 都是 BF16 且指向本层缓存，OSCAR 记录实际调用的 INT2 写入算子，名称随配置变化。`execution=replay` 关联该图捕获时的写入函数，回放返回后检查当前槽位缓冲区地址和有效槽位，混合图还检查输出掩码。启动捕获和预热不产生请求级成功记录。
 - `status=OK` 表示采样的写入路径与输入长度一致。短请求只允许 `native_slots` 为正，长请求只允许 `oscar_slots` 为正。`MISMATCH` 提示路径或掩码不符，`NO_WRITE` 表示该行无有效槽位，`UNVERIFIED` 表示证据不足。后两者都不能作为成功证据。
-- `kv=INT2` 描述 FULL 层的压缩历史 KV。OSCAR 仍使用精确窗口，当前计算也可以使用 BF16。日志不读取 KV 数值，不验证逐位内容、命中前缀的旧页或模型精度。采样需要回读槽位和掩码，可能引入同步。计时前 `unset OSCAR_MIXED_TRACE` 并重启服务。
+- `kv=INT2` 描述 FULL 层的压缩历史 KV。OSCAR 仍使用精确窗口，当前计算也可以使用 BF16。日志不读取 KV 数值，不验证逐位内容、命中前缀的旧页或模型精度。采样需要回读槽位和掩码，可能引入同步。计时前设置 `"mixed_trace":false` 或移除该字段并 `unset OSCAR_MIXED_TRACE`，然后重启服务。
 
 ## 真机验收
 

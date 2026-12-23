@@ -282,6 +282,8 @@ def _patch_runner(module: ModuleType) -> None:
                       f"dp_size={provider.config.get('data_parallel_size', 1)} "
                       f"tp_rank={runner.tp_rank} tp_size={parallel.tensor_parallel_size} "
                       f"device={runner.device} offload={'on' if offload else 'off'}", flush=True)
+                from .integration.mixed_length import log_worker_config
+                log_worker_config(runner, provider)
                 runner._oscar_topology_logged = True
             result = original(runner, *args, **kwargs)
             if getattr(provider, "request_windows_enabled", False):

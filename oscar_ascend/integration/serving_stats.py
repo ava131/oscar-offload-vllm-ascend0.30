@@ -132,6 +132,10 @@ def console_record(row):
         f"TPOT={number(full.get('mean_tpot_s'), 1, 1000, 'ms')} | "
         f"decode batches/{duration}={count(interval, 'decode_only_batches')}",
     ]
+    routes = total.get("mixed_routes")
+    if routes:
+        lines.append(f"[oscar-stats] MIXED_ROUTES registered_native_bf16={routes['native']} "
+                     f"registered_oscar_int2={routes['oscar']} evidence=scheduler")
     if row.get("dropped_records") or row.get("persistence_error"):
         lines.append(f"[oscar-stats] warning: dropped={row.get('dropped_records', 0)} "
                      f"persistence={'failed' if row.get('persistence_error') else 'ok'}")
@@ -197,8 +201,17 @@ class ServingStats:
                       "streaming": bool(getattr(request, "resumable", False)),
                       "fingerprint": fingerprint, "mtp": mtp_counts()}
             self.requests[rid] = record
+            # Count the scheduler's pinned decision only. Never infer execution
+            # from a length, or label an unpatched/native service as mixed.
+            native = getattr(request, "_oscar_native", None)
+            fields = {}
+            if type(native) is bool:
+                route = "native" if native else "oscar"
+                fields["mixed_route"] = route
+                for total in (self.cumulative, self.interval):
+                    total.setdefault("mixed_routes", {"native": 0, "oscar": 0})[route] += 1
             self.emit("REQUEST_REGISTERED", request_id=rid, request_key=record["key"],
-                      prompt_tokens=record["prompt"], fingerprint=fingerprint,
+                      prompt_tokens=record["prompt"], fingerprint=fingerprint, **fields,
                       fingerprint_status="token_ids" if fingerprint else "unavailable_non_token_input")
 
     def coverage(self, request, local, external, terminal):

@@ -6,7 +6,6 @@ request IDs and the runner's CPU query boundaries.
 """
 from dataclasses import replace
 from itertools import accumulate
-import os
 
 import torch
 
@@ -21,9 +20,14 @@ def route(provider, common):
     if len(ids) > common.num_reqs:
         raise OscarReadinessError("mixed FULL lost live request rows")
     flags = tuple(provider.mixed_routes[rid] for rid in ids)
-    if not any(flags):
-        return "oscar", flags
-    return ("native" if all(flags) else "mixed"), flags
+    mode = "oscar" if not any(flags) else "native" if all(flags) else "mixed"
+    logged = getattr(provider, "mixed_batches_logged", None)
+    if ids and logged is not None and mode not in logged:
+        logged.add(mode)
+        short = sum(flags)
+        print(f"[oscar] MIXED_BATCH batch={mode} native_rows={short} oscar_rows={len(ids)-short} "
+              "evidence=full_metadata", flush=True)
+    return mode, flags
 
 
 def _device(cpu, device):
@@ -160,6 +164,7 @@ class RouteEntries(dict):
     def __init__(self):
         super().__init__()
         self.bindings = {}
+        self.trace_provider = None
 
     def clear(self):
         super().clear()
@@ -202,19 +207,20 @@ def graph_call(original, module):
         if not isinstance(entries, RouteEntries):
             if entries:
                 raise OscarReadinessError("cannot switch a captured graph to mixed FULL")
+            from .runtime_api import require_runtime
             wrapper.concrete_aclgraph_entries = entries = RouteEntries()
+            provider = require_runtime()
+            if getattr(provider, "mixed_trace", None) is not None:
+                entries.trace_provider = provider
         metadata = context.attn_metadata or {}
         selected = next((m for m in metadata.values() if hasattr(m, "oscar_route")), None)
         entries.route = selected.oscar_route if selected is not None else "oscar"
         if selected is not None:
             entries.check_inputs(context.batch_descriptor, selected)
-        if os.environ.get("OSCAR_MIXED_TRACE") == "1":
-            from .runtime_api import require_runtime
-            provider = require_runtime()
-            trace = getattr(provider, "mixed_trace", None)
-            if trace is not None:
-                return trace.graph(lambda: execute(wrapper, entries, *args, **kwargs),
-                                   entries, context, provider)
+        if entries.trace_provider is not None:
+            provider = entries.trace_provider
+            return provider.mixed_trace.graph(lambda: execute(wrapper, entries, *args, **kwargs),
+                                              entries, context, provider)
         return execute(wrapper, entries, *args, **kwargs)
 
     def execute(wrapper, entries, *args, **kwargs):
