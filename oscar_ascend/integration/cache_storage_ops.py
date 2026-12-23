@@ -69,7 +69,10 @@ def store_current(ops, state, key, value, slots, positions, starts, window_map, 
         if not config.get("experimental_aligned_math",False):
             raise OscarReadinessError("aligned writer selected without matching math profile")
         from .aligned_math import store_aligned
-        return store_aligned(ops,state,key,value,slots,positions,config)
+        store_aligned(ops,state,key,value,slots,positions,config)
+        if getattr(state, "mixed_trace", None) is not None:
+            state.mixed_trace.record("oscar", "store_aligned_int2_out", slots)
+        return
     prefix = (key, value, state.rotation_k_transpose, state.rotation_v_transpose,
               slots, positions)
     storage = (state.raw, state.window_key, state.window_value, state.window_tags,
@@ -94,5 +97,7 @@ def store_current(ops, state, key, value, slots, positions, starts, window_map, 
         name = ("rotate_clip_store_striped_out" if state.cache_format == "striped_v1"
                 else "rotate_clip_store_out")
         getattr(ops, name)(*prefix, *storage, *geometry)
+        if getattr(state, "mixed_trace", None) is not None:
+            state.mixed_trace.record("oscar", name, slots)
     else:
         raise OscarReadinessError("unknown OSCAR storage format")

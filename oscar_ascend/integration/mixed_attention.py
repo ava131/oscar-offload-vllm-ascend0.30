@@ -209,9 +209,15 @@ def graph_call(original, module):
         if selected is not None:
             entries.check_inputs(context.batch_descriptor, selected)
         if os.environ.get("OSCAR_MIXED_TRACE") == "1":
-            event = "replay" if context.batch_descriptor in entries else "capture"
-            print(f"[oscar] MIXED_GRAPH route={entries.route} event={event} "
-                  f"tokens={context.batch_descriptor.num_tokens}", flush=True)
+            from .runtime_api import require_runtime
+            provider = require_runtime()
+            trace = getattr(provider, "mixed_trace", None)
+            if trace is not None:
+                return trace.graph(lambda: execute(wrapper, entries, *args, **kwargs),
+                                   entries, context, provider)
+        return execute(wrapper, entries, *args, **kwargs)
+
+    def execute(wrapper, entries, *args, **kwargs):
         if entries.route == "oscar":
             return original(wrapper, *args, **kwargs)
         # v0.30 uses issubclass(attn_backend, AscendAttentionBackend) to

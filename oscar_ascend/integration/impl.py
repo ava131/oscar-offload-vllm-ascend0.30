@@ -55,6 +55,8 @@ class OscarAttentionImpl(AttentionImpl):
                 num_heads, head_size, scale, self.num_kv_heads, alibi_slopes,
                 sliding_window, kv_cache_dtype, logits_soft_cap, attn_type,
                 kv_sharing_target_layer_name, **kwargs)
+            if getattr(self.provider, "mixed_trace", None) is not None:
+                self.provider.mixed_trace.instrument(self)
         self.provider.ensure_workspace(num_heads, self.num_kv_heads, head_size,
                                        torch.device("npu", torch.npu.current_device()))
 

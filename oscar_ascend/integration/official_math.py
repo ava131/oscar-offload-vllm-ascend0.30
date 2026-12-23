@@ -153,12 +153,15 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
         kr, vr, slots, positions = kr[:active], vr[:active], slots[:active], positions[:active]
         n = active
     extra = (flags, getattr(state, "attention_counters", None)) if flags else ()
-    getattr(ops, writer_selection(config))(kr, vr, kr, vr, slots, positions,
+    writer = writer_selection(config)
+    getattr(ops, writer)(kr, vr, kr, vr, slots, positions,
         state.raw, state.window_key, state.window_value, state.window_tags,
         state.workspace.store_status[:n], state.spec.block_size, state.num_blocks,
         state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
         state.snapshots.sink_tokens, state.snapshots.ring_tokens,
         k_clip, float(config.get("v_clip_ratio", .92)), *extra)
+    if getattr(state, "mixed_trace", None) is not None:
+        state.mixed_trace.record("oscar", writer, slots)
 
 
 def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):

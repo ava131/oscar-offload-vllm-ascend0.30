@@ -326,6 +326,7 @@ class LayerState:
     key_clip_ratio: float | None = None
     attention_counters: Any = None
     native_kv: Any = None
+    mixed_trace: Any = None
 
 
 @dataclass(frozen=True)
@@ -349,6 +350,10 @@ class AscendRuntimeProvider:
         self.mixed_length = self.config.get("mixed_length", False)
         if type(self.mixed_length) is not bool or (self.mixed_length and self._request_windows):
             raise OscarReadinessError("mixed_length requires boolean selection and physical snapshots")
+        self.mixed_trace = None
+        if self.mixed_length and os.environ.get("OSCAR_MIXED_TRACE") == "1":
+            from .integration.mixed_trace import MixedTrace
+            self.mixed_trace = MixedTrace()
         self.mixed_routes = {}
         self.mixed_batch = None
         self.capture_route = None
@@ -998,7 +1003,8 @@ class AscendRuntimeProvider:
             if getattr(self, "mixed_length", False):
                 from .integration.mixed_length import native_views
                 state = self.layers[name]
-                self.layers[name] = replace(state, native_kv=native_views(state))
+                self.layers[name] = replace(state, native_kv=native_views(state),
+                                            mixed_trace=getattr(self, "mixed_trace", None))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,

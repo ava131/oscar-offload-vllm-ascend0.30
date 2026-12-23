@@ -120,6 +120,7 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         else:
             native = self._native.build(0, common)
         native.oscar_route = mode
+        native.oscar_draft = draft_index is not None
         return native, flags
 
     def _finish(self, native, flags, metadata):
@@ -137,10 +138,12 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         # positional argument 3; later drafts call build_for_drafting. Mark
         # both, including draft_index=0. The separate experimental suffix
         # qualification never enables native-current for the MTP prefix.
-        native, flags = self._native_metadata(common_attn_metadata)
-        if native is not None and native.oscar_route == "native":
-            return native
         first_draft = type(fast_build) is not bool
+        native, flags = self._native_metadata(common_attn_metadata)
+        if native is not None:
+            native.oscar_draft = first_draft
+            if native.oscar_route == "native":
+                return native
         metadata = from_common(common_attn_metadata, capacity=self.capacity,
                                is_draft=first_draft, current_only=self.current_only,
                                first_draft_current_only=(

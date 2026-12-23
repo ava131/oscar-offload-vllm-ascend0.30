@@ -33,9 +33,25 @@
 
 每个图尺寸区分原生、OSCAR 和混合三类，多请求图才需要混合路径。混合回放更新固定地址的掩码和槽位，屏蔽另一条路径的写操作，原生 FIA 的非参与行使用空页。图内两侧均有工作量。额外图、临时激活、混排开销和 BF16 页消耗都可能影响吞吐、峰值显存及并发容量。首次验证可将 capture sizes 缩小到 `[4,8,16,32]`，验收性能时三套配置应使用相同的尺寸集合。
 
+## 查看请求的 KV 写入日志
+
+在启动服务的同一个 shell 里设置 `export OSCAR_MIXED_TRACE=1`，然后用原来的 `vllm serve ... --enable-oscar` 命令启动。查看 worker 标准输出，或在已保存的服务日志中执行 `grep 'MIXED_KV' serve.log`。无需额外工具。若已用 `pip install -e .` 安装，本次 Python 日志更新只需拉取代码并重启服务。
+
+以下是 CPU 测试构造的一次混合批示例。两个请求的首轮采样分别有 1 和 5 个有效写入槽位。
+
+```text
+[oscar] MIXED_KV rank=0 req_id="s" prompt_tokens=32767 layer=full stage=target execution=eager batch=mixed route=native kv=BF16 writer=AscendAttentionBackendImpl.reshape_and_cache native_slots=1 oscar_slots=0 status=OK
+[oscar] MIXED_KV rank=0 req_id="l" prompt_tokens=32768 layer=full stage=target execution=eager batch=mixed route=oscar kv=INT2 writer=store_aligned_int2_runs_out native_slots=0 oscar_slots=5 status=OK
+```
+
+- `MIXED_REQUEST` 记录分流决定。`MIXED_KV` 用当前批内的请求 ID 关联写入路径。每个 rank 按请求、主模型或 MTP、执行方式和批类型分别采样一次，记录首个 FULL 层。`prompt_tokens` 是完整输入长度，两个 `*_slots` 只统计这一步的非负槽位，排除填充及丢弃的草稿。
+- `execution=eager` 取自实际返回的写入调用。原生检查 K、V 都是 BF16 且指向本层缓存，OSCAR 记录实际调用的 INT2 写入算子，名称随配置变化。`execution=replay` 关联该图捕获时的写入函数，回放返回后检查当前槽位缓冲区地址和有效槽位，混合图还检查输出掩码。启动捕获和预热不产生请求级成功记录。
+- `status=OK` 表示采样的写入路径与输入长度一致。短请求只允许 `native_slots` 为正，长请求只允许 `oscar_slots` 为正。`MISMATCH` 提示路径或掩码不符，`NO_WRITE` 表示该行无有效槽位，`UNVERIFIED` 表示证据不足。后两者都不能作为成功证据。
+- `kv=INT2` 描述 FULL 层的压缩历史 KV。OSCAR 仍使用精确窗口，当前计算也可以使用 BF16。日志不读取 KV 数值，不验证逐位内容、命中前缀的旧页或模型精度。采样需要回读槽位和掩码，可能引入同步。计时前 `unset OSCAR_MIXED_TRACE` 并重启服务。
+
 ## 真机验收
 
-在同一组卡上依次启动上表三种服务。使用相同权重、TP、生成参数、图尺寸、最大长度和模型别名。第一次检查可设置 `OSCAR_MIXED_TRACE=1`，查看各 rank 的 `MIXED_REQUEST` 和 `MIXED_GRAPH`，确认有三类图的 capture 和 replay。计时前关闭该变量。可加 `--enable-prompt-tokens-details` 查看缓存 token 数。服务 URL 默认是 `http://127.0.0.1:1144`，模型别名默认是 `qwen3.8`。
+在同一组卡上依次启动上表三种服务。使用相同权重、TP、生成参数、图尺寸、最大长度和模型别名。按上节检查请求级写入，再用 `MIXED_GRAPH` 确认各图尺寸的捕获和首次真实回放。可加 `--enable-prompt-tokens-details` 查看缓存 token 数。服务 URL 默认是 `http://127.0.0.1:1144`，模型别名默认是 `qwen3.8`。
 
 依次在对应服务运行时执行下列采集命令，最后执行 compare。
 

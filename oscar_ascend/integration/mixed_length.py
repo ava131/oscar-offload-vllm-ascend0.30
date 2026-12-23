@@ -9,7 +9,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import wraps
 from math import lcm
-import os
+import json
 
 THRESHOLD = 32 * 1024
 KERNEL = 128
@@ -189,13 +189,16 @@ def bind_geometry(scheduler, changes):
 
 def prepare_worker(runner, provider, output):
     """Install before add_request/append_row. Keep worker state IDs physical."""
+    trace = getattr(provider, "mixed_trace", None)
+    if trace is not None:
+        trace.update(runner, output)
     routes = provider.mixed_routes
     for rid in output.finished_req_ids:
         routes.pop(rid, None)
     for req in output.scheduled_new_reqs:
         native = getattr(req, "_oscar_native", is_native(req.prompt_len))
-        if os.environ.get("OSCAR_MIXED_TRACE") == "1":
-            print(f"[oscar] MIXED_REQUEST tokens={req.prompt_len} "
+        if trace is not None:
+            print(f"[oscar] MIXED_REQUEST req_id={json.dumps(req.req_id)} tokens={req.prompt_len} "
                   f"route={'native' if native else 'oscar'}", flush=True)
         if routes.setdefault(req.req_id, native) != native:
             raise RuntimeError("worker received a format change for a live request")
