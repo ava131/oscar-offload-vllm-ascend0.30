@@ -11,21 +11,29 @@ from functools import wraps
 from math import lcm
 import os
 
-THRESHOLD = 32 * 1024
+DEFAULT_THRESHOLD = 32 * 1024
 KERNEL = 128
 
 
-def is_native(prompt_tokens):
+def mixed_length_threshold(config):
+    """Read once per scheduler/worker, including direct OSCAR_TARGET_CONFIG deployments."""
+    threshold = config.get("mixed_length_threshold", DEFAULT_THRESHOLD)
+    if type(threshold) is not int or threshold <= 0:
+        raise ValueError("mixed_length_threshold must be a positive integer in tokens")
+    return threshold
+
+
+def is_native(prompt_tokens, threshold=DEFAULT_THRESHOLD):
     if prompt_tokens < 0:
         raise ValueError("negative prompt length")
-    return prompt_tokens < THRESHOLD
+    return prompt_tokens < threshold
 
 
-def pin_request(request):
+def pin_request(request, threshold=DEFAULT_THRESHOLD):
     # Called before the first hash (also for requests without APC). The salt
     # propagates down the entire chain, including Mamba and offloaded states.
     if not hasattr(request, "_oscar_native"):
-        request._oscar_native = is_native(request.num_prompt_tokens)
+        request._oscar_native = is_native(request.num_prompt_tokens, threshold)
         mode = "bf16" if request._oscar_native else "int2"
         request.cache_salt = f"oscar-mixed-v1/{mode}/{request.cache_salt or ''}"
 
@@ -192,8 +200,9 @@ def log_worker_config(runner, provider):
     if getattr(runner, "tp_rank", 0) != 0:
         return
     enabled = getattr(provider, "mixed_length", False)
+    threshold = getattr(provider, "mixed_length_threshold", DEFAULT_THRESHOLD)
     print(f"[oscar] MIXED_CONFIG mixed_length={enabled} "
-          f"threshold={THRESHOLD} mode={'mixed' if enabled else 'all_oscar'} "
+          f"threshold={threshold} mode={'mixed' if enabled else 'all_oscar'} "
           f"config={os.environ.get('OSCAR_TARGET_CONFIG', 'default')} module={__file__}", flush=True)
 
 
@@ -202,11 +211,12 @@ def prepare_worker(runner, provider, output):
     trace = getattr(provider, "mixed_trace", None)
     if trace is not None:
         trace.update(runner, output)
+    threshold = getattr(provider, "mixed_length_threshold", DEFAULT_THRESHOLD)
     routes = provider.mixed_routes
     for rid in output.finished_req_ids:
         routes.pop(rid, None)
     for req in output.scheduled_new_reqs:
-        native = getattr(req, "_oscar_native", is_native(req.prompt_len))
+        native = req._oscar_native if hasattr(req, "_oscar_native") else is_native(req.prompt_len, threshold)
         if routes.setdefault(req.req_id, native) != native:
             raise RuntimeError("worker received a format change for a live request")
     # The native implementation consumes the existing CPU mirror. Activate

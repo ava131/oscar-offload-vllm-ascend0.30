@@ -68,6 +68,8 @@ pip install --no-build-isolation -e .
 | 字段名 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `variant` | `"candidate" \| "baseline"` | `"candidate"` | 运行档位。`candidate` 启用完整的 BF16 对齐 + official math + striped cache + C4/C16 加速组合；`baseline` 为历史 FP32 路线（不支持 offload）。 |
+| `mixed_length` | `bool` | `true` | candidate 按首次输入长度分流。设为 `false` 时全部使用 OSCAR。 |
+| `mixed_length_threshold` | 正整数 | `32768` | 混合服务门限，单位为 token。低于门限走原生 BF16，达到或超过门限走 OSCAR INT2。例 `--oscar-config '{"mixed_length_threshold":16384}'`。 |
 | `attention_opts` | `string \| null` | `null`（candidate 下默认全开 `2,3,4`） | candidate 注意力优化项，如 `"2,3,4"`、`"2,4"` 或 `"none"`。 |
 | `rotation_dir` | `string \| null` | `null` | 旋转矩阵所在目录（与 `rotation_artifact` 互斥）。见下方“旋转矩阵行为规则”。 |
 | `rotation_artifact` | `string \| null` | `null` | 旋转矩阵 `.pt` 文件精确路径（如 `/path/to/calibrated.pt`，与 `rotation_dir` 互斥）。 |

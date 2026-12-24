@@ -10,6 +10,9 @@ import statistics
 import time
 from urllib.request import Request, urlopen
 
+# Keep this HTTP client runnable outside the server environment.
+DEFAULT_THRESHOLD = 32 * 1024
+
 
 def complete(args, length, seed):
     # Nested inputs stress salt isolation at the exact routing boundary.
@@ -55,8 +58,12 @@ def run(args):
     rows = []
     # Same concurrency schedule for all configurations. Repeat each group
     # unchanged for warm-prefix checks; vary inputs across rounds.
-    cases = {"short": [1024, 32767], "long": [32768, 32769],
-             "mixed": [32767, 32768, 1024, 32769]}
+    threshold = args.threshold
+    if threshold < 2:
+        raise ValueError("the mixed probe needs a threshold >= 2 for a nonempty short prompt")
+    short = min(1024, threshold // 2)
+    cases = {"short": [short, threshold - 1], "long": [threshold, threshold + 1],
+             "mixed": [threshold - 1, threshold, short, threshold + 1]}
     with ThreadPoolExecutor(args.concurrency) as pool:
         for i in range(args.rounds):
             for group, lengths in cases.items():
@@ -68,12 +75,15 @@ def run(args):
                     rate = len(lengths)*args.generate/(time.perf_counter()-start)
                     rows.append(dict(group=group, repeat=repeat, round=i, tokens_s=rate, requests=requests))
                     print(f"{group} round={i} repeat={repeat} generated_tokens/s={rate:.2f}", flush=True)
-    report = dict(mode=args.mode, model=args.model, concurrency=args.concurrency, rows=rows)
+    report = dict(mode=args.mode, model=args.model, concurrency=args.concurrency, threshold=threshold, rows=rows)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def compare(reports):
+    threshold = reports["mixed"].get("threshold", DEFAULT_THRESHOLD)
     for mode, report in reports.items():
+        if report.get("threshold", DEFAULT_THRESHOLD) != threshold:
+            raise ValueError("mismatched routing thresholds")
         if report["mode"] != mode or report["concurrency"] != reports["mixed"]["concurrency"]:
             raise ValueError("mismatched configuration or concurrency")
     mismatches = []
@@ -84,7 +94,7 @@ def compare(reports):
         for a, b, result in zip(native["requests"], oscar["requests"], mixed["requests"], strict=True):
             if not a["input_hash"] == b["input_hash"] == result["input_hash"]:
                 raise ValueError("mismatched requests")
-            ref = a if result["length"] < 32768 else b
+            ref = a if result["length"] < threshold else b
             if result["ids"] != ref["ids"]:
                 first = next((i for i, (x, y) in enumerate(zip(ref["ids"], result["ids"]))
                               if x != y), min(len(ref["ids"]), len(result["ids"])))
@@ -111,6 +121,8 @@ def main():
     serve.add_argument("output", type=Path)
     serve.add_argument("--url", default="http://127.0.0.1:1144")
     serve.add_argument("--model", default="qwen3.8")
+    serve.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD,
+                       help="match mixed_length_threshold in tokens for all three runs")
     serve.add_argument("--rounds", type=int, default=3)
     serve.add_argument("--concurrency", type=int, default=4)
     serve.add_argument("--generate", type=int, default=64)

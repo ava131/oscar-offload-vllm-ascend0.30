@@ -6,13 +6,21 @@
 
 在 `mixed-length-oscar` 分支按[安装说明](OSCAR_SERVE_GUIDE.md)安装插件，使用 [README 命令](../README.md)启动。保持一份模型、一个调度器、一套 KV 页池。每个 TP rank 管理自己对应的物理切片。
 
-| 服务配置 | 首次输入 < 32768 tokens | 首次输入 ≥ 32768 tokens |
+`mixed_length_threshold` 指定首次输入的 token 门限，默认 32768，取值为正整数。比如将门限设为 16K，在原启动命令中使用以下参数。已有 `--oscar-config` 时，把字段合入同一个 JSON 对象或配置文件。
+
+```bash
+--enable-oscar --oscar-config '{"mixed_length_threshold":16384}'
+```
+
+启动后在 TP0 日志中核对 `MIXED_CONFIG mixed_length=True threshold=16384 mode=mixed`。此时 16383 tokens 走原生 BF16，16384 tokens 起走 OSCAR INT2。修改门限需要重启服务。
+
+| 服务配置 | 首次输入 < 门限 | 首次输入 ≥ 门限 |
 | --- | --- | --- |
 | 省略 `--enable-oscar` | 原生 | 原生 |
 | `--enable-oscar --oscar-config '{"mixed_length":false}'` | OSCAR | OSCAR |
 | `--enable-oscar` 默认 candidate | 原生 | OSCAR |
 
-也可把 `"mixed_length":true` 合入已有的 `--oscar-config`。绕过 CLI 自行提供 `OSCAR_TARGET_CONFIG` 的部署脚本需要在目标 JSON 内显式设置这个字段。原生请求仍与长请求共用服务初始化流程，需要完整的 OSCAR 算子和旋转权重。
+也可把 `"mixed_length":true` 合入已有的 `--oscar-config`。绕过 CLI 自行提供 `OSCAR_TARGET_CONFIG` 的部署脚本需要在目标 JSON 内显式设置 `"mixed_length":true`，可同时指定 `mixed_length_threshold`。原生请求仍与长请求共用服务初始化流程，需要完整的 OSCAR 算子和旋转权重。
 
 按引擎首次收到的完整 prompt token 数判定，包含模板和多模态占位。分块预填充、命中前缀、MTP 草稿、抢占重入、输出跨界以及同一流式会话续写均保持首次格式。缺少最终长度的流式输入按首次提交的长度决定。当前没有在线迁移活跃请求的 KV。
 
@@ -71,7 +79,9 @@ python tools/verify_mixed_length.py run mixed mixed.json
 python tools/verify_mixed_length.py compare native.json oscar.json mixed.json
 ```
 
-脚本使用相同的嵌套 token ID 输入，覆盖 1024、32767、32768、32769，依次运行纯短、纯长、并发混排及重复请求。校验服务返回的实际输入长度，短请求按原生、长请求按全 OSCAR 逐 token 比对。输出不一致时报告首个差异位置并非零退出。报告中的 0、1 分别代表首次和重复运行。并发提交和分流汇总均无法证明长短请求命中同一执行批次。TTFT、TPOT 和生成吞吐是客户端观测值，包含传输开销与 MTP 成组返回影响。
+自定义门限时，三条 `run` 命令都要追加相同的门限参数，例如 `--threshold 16384`。脚本需要门限至少为 2 才能构造非空短请求。`compare` 从报告读取门限。
+
+脚本使用相同的嵌套 token ID 输入，默认覆盖 1024、32767、32768、32769，依次运行纯短、纯长、并发混排及重复请求。校验服务返回的实际输入长度，短请求按原生、长请求按全 OSCAR 逐 token 比对。输出不一致时报告首个差异位置并非零退出。报告中的 0、1 分别代表首次和重复运行。并发提交和分流汇总均无法证明长短请求命中同一执行批次。TTFT、TPOT 和生成吞吐是客户端观测值，包含传输开销与 MTP 成组返回影响。
 
 还需开展以下独立检查。
 

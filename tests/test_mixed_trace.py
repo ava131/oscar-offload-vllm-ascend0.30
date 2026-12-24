@@ -184,7 +184,7 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     for _ in range(2):
         assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
     logs = capsys.readouterr().out
-    assert "MIXED_CONFIG mixed_length=True" in logs
+    assert "MIXED_CONFIG mixed_length=True threshold=32768" in logs
     assert len(logs.splitlines()) == 1
     for line in logs.splitlines() + ["[oscar-stats] MIXED_ROUTES registered_native_bf16=1"]:
         assert _compact_should_mirror("(Worker_TP0 pid=42) " + line, {})
@@ -197,7 +197,11 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     assert "mode=all_oscar" in capsys.readouterr().out
 
 
-def test_cli_always_records_writer_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("threshold", [16384, 65536])
+def test_cli_threshold_pins_scheduler_worker_and_trace(tmp_path, monkeypatch, capsys, threshold):
+    import json
+    from oscar_ascend import plugin
+    from oscar_ascend.integration.mixed_length import log_worker_config
     from oscar_ascend import cli_bootstrap as cli
     from oscar_ascend.runtime import AscendRuntimeProvider
     from oscar_ascend.rotations import checkpoint_identity
@@ -205,7 +209,7 @@ def test_cli_always_records_writer_evidence(tmp_path, monkeypatch):
     model = _make_fake_model(tmp_path)
     rotations = tmp_path / "rotations"
     _write_complete_rotation(rotations, checkpoint_identity(model)[2])
-    cfg = {"rotation_dir": str(rotations)}
+    cfg = json.dumps({"rotation_dir": str(rotations), "mixed_length_threshold": threshold})
     args = _make_serve_args(model, enable_oscar=True, oscar_config=cfg)
     env = {"XDG_CACHE_HOME": str(tmp_path)}
     cli.bootstrap_from_cli_args(args, env=env, activate_hooks=False, validate_ops=False)
@@ -213,7 +217,47 @@ def test_cli_always_records_writer_evidence(tmp_path, monkeypatch):
     provider = AscendRuntimeProvider()
     assert provider.mixed_length
     assert "mixed_trace" not in provider.config
-    assert provider.mixed_trace is not None
+    assert provider.mixed_length_threshold == threshold
+    assert provider.mixed_trace.threshold == threshold
+
+    class Request:
+        cache_salt = "tenant"
+
+        def update_block_hashes(self):
+            return self.cache_salt
+
+    class NewRequestData:
+        @classmethod
+        def from_request(cls, request):
+            return NS(req_id=request.request_id, prompt_len=request.num_prompt_tokens)
+
+    monkeypatch.setattr(plugin, "_patches", [])
+    plugin._patch_request(NS(Request=Request))
+    plugin._patch_new_request_data(NS(NewRequestData=NewRequestData))
+    items = []
+    for rid, n in zip(("s", "l", "x"), (threshold-1, threshold, threshold+1)):
+        req = Request()
+        req.request_id, req.num_prompt_tokens = rid, n
+        salt = req.update_block_hashes()
+        assert salt == ("oscar-mixed-v1/bf16/tenant" if rid == "s" else "oscar-mixed-v1/int2/tenant")
+        items.append(NewRequestData.from_request(req))
+        req.num_prompt_tokens += 100
+        assert req.update_block_hashes() == salt
+    assert [item._oscar_native for item in items] == [True, False, False]
+    for item in items[:2]:
+        del item._oscar_native  # Also exercise workers receiving only a prompt length.
+    runner = NS(tp_rank=0, input_batch=NS(block_table=NS(block_tables=[]), req_ids=["s", "l", "x"]))
+    log_worker_config(runner, provider)
+    assert f"MIXED_CONFIG mixed_length=True threshold={threshold} " in capsys.readouterr().out
+    prepare_worker(runner, provider, NS(scheduled_new_reqs=items, finished_req_ids=set(),
+                   scheduled_cached_reqs=NS(req_ids=[]), new_block_ids_to_zero=[]))
+    assert provider.mixed_routes == {"s": True, "l": False, "x": False}
+    native, oscar = metadata(monkeypatch, [1, 2, 3])
+    masked_decode({}, native, oscar, (True, False, False))
+    writes = mixed_trace.Writes("full", {"native": "reshape_and_cache", "oscar": "store_aligned_int2_out"})
+    writes.inputs = mixed_trace._bindings(native)
+    provider.mixed_trace.report(provider, native, writes, "replay")
+    assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])

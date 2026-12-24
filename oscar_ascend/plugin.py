@@ -939,13 +939,15 @@ def _patch_compiler_cache(module):
 
 
 def _patch_request(module):
-    if not _read_target_config().get("mixed_length"):
+    config = _read_target_config()
+    if not config.get("mixed_length"):
         return
-    from .integration.mixed_length import pin_request
+    from .integration.mixed_length import mixed_length_threshold, pin_request
+    threshold = mixed_length_threshold(config)
 
     def hashing(original):
         def wrapped(request, *args, **kwargs):
-            pin_request(request)
+            pin_request(request, threshold)
             return original(request, *args, **kwargs)
         return wrapped
 

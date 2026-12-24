@@ -24,6 +24,7 @@ import re
 import warnings
 from typing import Any
 
+from .integration.mixed_length import mixed_length_threshold
 from .integration.runtime_api import OscarReadinessError
 from .lifecycle import SnapshotLayout
 from .request_window_storage import RequestWindowLayout, FixedWindowMap, INVALID_TAG
@@ -350,10 +351,11 @@ class AscendRuntimeProvider:
         self.mixed_length = self.config.get("mixed_length", False)
         if type(self.mixed_length) is not bool or (self.mixed_length and self._request_windows):
             raise OscarReadinessError("mixed_length requires boolean selection and physical snapshots")
+        self.mixed_length_threshold = mixed_length_threshold(self.config)
         self.mixed_trace = None
         if self.mixed_length:
             from .integration.mixed_trace import MixedTrace
-            self.mixed_trace = MixedTrace()
+            self.mixed_trace = MixedTrace(self.mixed_length_threshold)
         self.mixed_routes = {}
         self.mixed_batch = None
         self.capture_route = None

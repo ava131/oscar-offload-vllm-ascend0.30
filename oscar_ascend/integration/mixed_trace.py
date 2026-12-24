@@ -8,7 +8,7 @@ import json
 import torch
 
 from .dummy_context import is_native_dummy_run
-from .mixed_length import is_native
+from .mixed_length import DEFAULT_THRESHOLD, is_native
 
 
 @dataclass
@@ -77,7 +77,8 @@ def _columns(snapshot):
 class MixedTrace:
     """One worker, one sample per live request, execution mode, batch type and stage."""
 
-    def __init__(self):
+    def __init__(self, threshold=DEFAULT_THRESHOLD):
+        self.threshold = threshold
         self.prompts = {}
         self.seen = {}
         self.active = None
@@ -233,8 +234,7 @@ class MixedTrace:
         finally:
             self.capacity.release()
 
-    @staticmethod
-    def _emit(rank, signature, ids, pending, layer, writers, snapshot):
+    def _emit(self, rank, signature, ids, pending, layer, writers, snapshot):
         execution, batch, stage = signature
         columns = _columns(snapshot)
         if columns is None or len(columns[0]) < len(ids):
@@ -253,10 +253,11 @@ class MixedTrace:
             route = {(True, False): "native", (False, True): "oscar",
                      (True, True): "both", (False, False): "none"}[bool(native_slots), bool(oscar_slots)]
             writer = writers.get(route)
-            expected = "native" if is_native(tokens) else "oscar"
+            native = is_native(tokens, self.threshold)
+            expected = "native" if native else "oscar"
             if route == "none":
                 continue  # Padding or a discarded draft has no live slots.
-            if route != expected or any(selected != is_native(tokens) for selected in row_mask):
+            if route != expected or any(selected != native for selected in row_mask):
                 status = "MISMATCH"
             elif not writer:
                 status = "UNVERIFIED"

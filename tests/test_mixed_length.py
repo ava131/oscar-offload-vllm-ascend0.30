@@ -37,6 +37,7 @@ def request(length, rid="r"):
 
 
 def test_threshold_pinned_before_hash_and_after_generation():
+    assert parse_oscar_config(None)["mixed_length_threshold"] == 32768
     assert parse_oscar_config(None)["mixed_length"]
     assert not parse_oscar_config({"mixed_length": False})["mixed_length"]
     short, edge, long = request(32767), request(32768), request(32769)
@@ -51,6 +52,21 @@ def test_threshold_pinned_before_hash_and_after_generation():
     assert route(provider, NS(num_reqs=3)) == ("mixed", (True, False))
     batch.req_ids.reverse()
     assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, None, "16K"])
+def test_invalid_mixed_threshold(value):
+    from oscar_ascend.runtime import AscendRuntimeProvider
+    config = {"mixed_length": True, "mixed_length_threshold": value}
+    for load in (parse_oscar_config, AscendRuntimeProvider):
+        with pytest.raises(ValueError, match="mixed_length_threshold"):
+            load(config)
+
+
+def test_threshold_json_file(tmp_path):
+    path = tmp_path / "serve.json"
+    path.write_text('{"mixed_length_threshold": 65536}')
+    assert parse_oscar_config(str(path))["mixed_length_threshold"] == 65536
 
 
 def layer(tp, n=4):
@@ -367,7 +383,8 @@ def test_three_captures_and_native_replay_rebinding(monkeypatch):
         graph(wrapper)
 
 
-def test_mixed_probe_compares_correct_reference_and_detects_first_difference(monkeypatch, tmp_path):
+@pytest.mark.parametrize("threshold", [32768, 777])
+def test_mixed_probe_compares_correct_reference_and_detects_first_difference(monkeypatch, tmp_path, threshold):
     import json
     from tools import verify_mixed_length as probe
     reports = {}
@@ -376,18 +393,24 @@ def test_mixed_probe_compares_correct_reference_and_detects_first_difference(mon
             from io import BytesIO
             body = json.loads(req.data)
             n = len(body["prompt"])
-            short = mode == "native" or (mode == "mixed" and n < 32768)
+            short = mode == "native" or (mode == "mixed" and n < threshold)
             chunk = dict(choices=[dict(token_ids=[1, 2 if short else 3])],
                          usage=dict(prompt_tokens=n))
             return BytesIO(b"data: " + json.dumps(chunk).encode() + b"\n\ndata: [DONE]\n")
         monkeypatch.setattr(probe, "urlopen", respond)
         out = tmp_path / (mode + ".json")
         probe.run(NS(mode=mode, model="test", url="http://localhost", output=out, rounds=1,
-                     generate=2, concurrency=4, seed=19, timeout=1))
+                     generate=2, concurrency=4, seed=19, timeout=1, threshold=threshold))
         reports[mode] = json.loads(out.read_text())
+    if threshold == 32768:
+        for report in reports.values():
+            del report["threshold"]  # Reports created before configurable thresholds.
     assert probe.compare(reports)["first_token_differences"] == []
     reports["mixed"]["rows"][4]["requests"][1]["ids"][1] = 99
-    assert probe.compare(reports)["first_token_differences"] == [("mixed", 0, 0, 32768, 1)]
+    assert probe.compare(reports)["first_token_differences"] == [("mixed", 0, 0, threshold, 1)]
+    reports["native"]["threshold"] = threshold + 1
+    with pytest.raises(ValueError, match="mismatched routing thresholds"):
+        probe.compare(reports)
 
 
 def test_tp8_oversized_slab_and_native_vector_limit(monkeypatch):
