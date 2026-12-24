@@ -50,6 +50,9 @@ class OscarMetadata:
     prepare_region: Any = None
     # Immutable CPU proof for re-planning after a mixed eager partition.
     current_upper_bounds: tuple[int, ...] | None = None
+    # Only unified target decode. slot_mapping always masks the INT2 writer.
+    native_mask: Any = None
+    mixed_slots: Any = None
 
     @property
     def block_table(self):

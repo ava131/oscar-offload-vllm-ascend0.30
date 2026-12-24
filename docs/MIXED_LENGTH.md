@@ -4,7 +4,7 @@
 
 ## 启动
 
-在 `mixed-length-oscar` 分支按[安装说明](OSCAR_SERVE_GUIDE.md)安装插件，使用 [README 命令](../README.md)启动。保持一份模型、一个调度器、一套 KV 页池。每个 TP rank 管理自己对应的物理切片。
+在 `mixed-length-oscar-perf` 分支按[安装说明](OSCAR_SERVE_GUIDE.md)安装插件，使用 [README 命令](../README.md)启动。保持一份模型、一个调度器、一套 KV 页池。每个 TP rank 管理自己对应的物理切片。
 
 `mixed_length_threshold` 指定首次输入的 token 门限，默认 32768，取值为正整数。比如将门限设为 16K，在原启动命令中使用以下参数。已有 `--oscar-config` 时，把字段合入同一个 JSON 对象或配置文件。
 
@@ -39,11 +39,22 @@
 
 目标配置是主模型 `FULL_DECODE_ONLY`、MTP3 草稿 `enforce_eager=true`、单副本 TP4。草稿沿用主请求格式和虚拟块表。异步采样时含原生行的批次启用 Ascend 已有的长度修正，OSCAR 保留拒绝采样和槽位校验逻辑。实验性 request-window 存储与这个实现不兼容。
 
-每个图尺寸区分原生、OSCAR 和混合三类，多请求图才需要混合路径。混合回放更新固定地址的掩码和槽位，屏蔽另一条路径的写操作，原生 FIA 的非参与行使用空页。图内两侧均有工作量。额外图、临时激活、混排开销和 BF16 页消耗都可能影响吞吐、峰值显存及并发容量。首次验证可将 capture sizes 缩小到 `[4,8,16,32]`，验收性能时三套配置应使用相同的尺寸集合。
+每个图尺寸仍区分原生、OSCAR 和混合三类，多请求图才需要混合路径。路由比例和顺序变化复用同一混合图。Eager 和 MTP 缓存按设备、流、路由和 CPU 查询边界复用索引，连续行直接切片。每轮更新有效槽位、长度和物理页表，避免引用上轮的接受位置。
+
+### 统一解码算子
+
+主模型混合 FULL 图在 V4、D256、GQA 比例不超过 8、每请求查询长度不超过 4 时使用统一读取。其它几何仍走原有双后端混合图。纯短批、纯长批、混合预填充和 MTP 草稿沿用各自的原始 Attention 后端。
+
+1. 固定地址的掩码区分两类行。两套 KV 写入槽位互斥，填充保持负槽位。BF16 行先由原生 reshape_and_cache 写入。INT2 行在读取完旧窗口后写入。
+2. `prepare_mixed_attention_tasks_out` 按请求边界分配任务。BF16 行使用类型 3，覆盖从第一个 token 到当前查询的因果范围。INT2 行保留 V4 的压缩历史、精确窗口和当前块三种来源。
+3. `attention_cv_mixed_decode_out` 在同一轮 Cube/Vector 调度中直接读取两种格式。BF16 读取未旋转的 Q 和本行原生页，沿用 128-token 虚拟块映射。INT2 保持原旋转域。两类任务共用 FP32 累积和 LSE 合并缓冲区，无需为非参与行复制整张空页表。
+4. `copy_validate_mixed_out` 在最终校验写回时为 BF16 行取合并值，为 OSCAR 行取逆旋转结果。旋转矩阵乘法仍按静态形状运行。混合图中 BF16 行的分块及归约顺序与原生 FIA 有区别，需检查生成结果、MTP 接受率和业务精度。
+
+源代码由 `python tools/generate_mixed_decode.py` 从 V4 生成，`--check` 检查一致性。设备测试覆盖 q1、q4、跨页、重复图回放和交换路由，分别与 FP32 参考和原 V4 算子对比。当前主机仅完成 CPU 验证。
 
 ## 服务日志
 
-若已用 `pip install -e .` 安装，拉取本分支后重启服务。可在 `vllm serve` 日志中搜索 `MIXED_`，无需额外参数。
+`mixed-length-oscar-perf` 包含新算子。切换分支后在原昇腾环境执行 `pip install --no-build-isolation --no-deps -e .` 并重启。可在 `vllm serve` 日志中搜索 `MIXED_`。
 
 | 记录 | 含义 |
 | --- | --- |
@@ -53,12 +64,7 @@
 
 正常请求不打印逐请求、批次、预填充、图捕获或回放明细。`MTP_DISCARD_BRIDGE` 仅由 TP0 在首次处理 OSCAR 后续草稿丢弃掩码时打印。`requests` 表示整批请求数，可能包含原生行。
 
-各 rank 仍按请求、主模型或 MTP、执行方式和批类型采样首个 FULL 层的 KV 写入。仅以下两种情况会输出 `MIXED_KV`。
-
-- `status=MISMATCH` 表示有效槽位或输出掩码与请求路由不符。可用请求 ID 和 rank 定位。
-- `status=UNVERIFIED` 表示缺少写入算子、图绑定或槽位等核验信息。采样队列满时也会出现此提示。
-
-槽位和掩码仍异步拷贝到锁页内存，由后台线程核对。检查不读取 KV 数值，无法验证命中前缀的旧页或模型精度。
+生产路径已移除逐请求写入采样、回读和后台线程。不会输出旧版 `MIXED_KV` 采样告警。图输入地址、同一请求路由不变性和设备端错误状态仍会校验。
 
 ### 排查混合预填充
 
@@ -68,7 +74,13 @@
 
 ## 真机验收
 
-在同一组卡上依次启动上表三种服务。使用相同权重、TP、生成参数、图尺寸、最大长度和模型别名。用 `MIXED_ROUTES` 核对分流计数，并检查是否出现 `MIXED_KV` 告警。可加 `--enable-prompt-tokens-details` 查看缓存 token 数。服务 URL 默认是 `http://127.0.0.1:1144`，模型别名默认是 `qwen3.8`。
+先在已编译的目标环境运行真实设备对照测试。下面沿用仓库既有的测试环境变量和 configs/target.json 中的卡号，服务启动无需这些变量。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 OSCAR_RUN_NPU_TESTS=1 python -m pytest -q tests/test_mixed_perf.py
+```
+
+在同一组卡上依次启动上表三种服务。使用相同权重、TP、生成参数、图尺寸、最大长度和模型别名。用 `MIXED_ROUTES` 核对分流计数，确认服务没有设备端校验错误。可加 `--enable-prompt-tokens-details` 查看缓存 token 数。服务 URL 默认是 `http://127.0.0.1:1144`，模型别名默认是 `qwen3.8`。
 
 依次在对应服务运行时执行下列采集命令，最后执行 compare。
 

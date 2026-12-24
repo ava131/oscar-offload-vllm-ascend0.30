@@ -55,8 +55,6 @@ class OscarAttentionImpl(AttentionImpl):
                 num_heads, head_size, scale, self.num_kv_heads, alibi_slopes,
                 sliding_window, kv_cache_dtype, logits_soft_cap, attn_type,
                 kv_sharing_target_layer_name, **kwargs)
-            if getattr(self.provider, "mixed_trace", None) is not None:
-                self.provider.mixed_trace.instrument(self)
         self.provider.ensure_workspace(num_heads, self.num_kv_heads, head_size,
                                        torch.device("npu", torch.npu.current_device()))
 
@@ -112,7 +110,13 @@ class OscarAttentionImpl(AttentionImpl):
             raise OscarReadinessError("native slot_mapping must cover the complete padded query buffer")
         if attn_metadata.slot_mapping.dtype not in (torch.int32, torch.int64):
             raise OscarReadinessError("native slot mapping must be int32 or int64")
-        native_current = use_native_current(attn_metadata)
+        native_mask = getattr(attn_metadata, "native_mask", None)
+        unified = native_mask is not None
+        if unified and (not official_math or attn_metadata.is_draft or d != 256
+                        or attn_metadata.max_query_len > 4 or h > hk*8
+                        or attn_metadata.mixed_slots is None or native_mask.numel() != n):
+            raise OscarReadinessError("invalid unified target decode geometry")
+        native_current = not unified and use_native_current(attn_metadata)
         native_prefill_stage = native_current
         first_draft_suffix = (attn_metadata.is_draft and attn_metadata.draft_index == 0
                               and attn_metadata.first_draft_current_only)
@@ -208,7 +212,7 @@ class OscarAttentionImpl(AttentionImpl):
                    source_splits=source_splits, **timing_fields):
             q, k, v = project_inputs(
                 state, attn_metadata, query, key, value, h, hk, d,
-                allow_strided=(official_math and not native_current
+                allow_strided=(official_math and not unified and not native_current
                                and self.provider.config.get("experimental_strided_projection", False)))
             slots = attn_metadata.slot_mapping[:n] if cached_slots is None else cached_slots
             # #157: the metadata builder isolates only explicitly discarded
@@ -221,10 +225,16 @@ class OscarAttentionImpl(AttentionImpl):
             if cached_slots is None:
                 prepare_op = (ops.prepare_official_attention_tasks_out if official_math
                               else ops.prepare_attention_tasks_out)
+                # Use all live slots for task ownership. The two writers
+                # independently consume mutually exclusive slot mappings.
+                prepare_inputs = (slots,)
+                if unified:
+                    prepare_op = ops.prepare_mixed_attention_tasks_out
+                    prepare_inputs = (attn_metadata.mixed_slots, native_mask)
                 prepare_op(
                     attn_metadata.query_start_loc[:attn_metadata.num_reqs + 1],
                     attn_metadata.seq_lens[:attn_metadata.num_reqs],
-                    slots, tasks, positions, h, hk,
+                    *prepare_inputs, tasks, positions, h, hk,
                     state.snapshots.sink_tokens, state.snapshots.recent_tokens, source_splits,
                     attn_metadata.block_tables[:attn_metadata.num_reqs] if attn_metadata.draft_index > 0 else None,
                     attn_metadata.draft_index > 0)
@@ -293,6 +303,10 @@ class OscarAttentionImpl(AttentionImpl):
             rotation_v = getattr(state, "rotation_v_nz", None)
             if rotation_v is None:
                 raise OscarReadinessError("hybrid L1 decode requires its preallocated NZ V rotation")
+        if unified:
+            if cv_name != "attention_cv_official_decode_out":
+                raise OscarReadinessError("mixed reader requires V4 uniform target decode")
+            cv_name = "attention_cv_mixed_decode_out"
         window_map = request_map(state, attn_metadata)
         request_args = (window_map,) if expected_format == REQUEST_FORMAT else ()
         request_attrs = ((state.snapshots.max_num_seqs, state.snapshots.position_bits)
@@ -311,7 +325,7 @@ class OscarAttentionImpl(AttentionImpl):
                 from .aligned_math import dequant_mode
                 mode_args = (dequant_mode(attn_metadata, self.provider.config),)
             cv_op(
-                attention_q if official_math else q, qr,
+                attention_q if official_math and not unified else q, qr,
                 attention_k if official_math else k, attention_v if official_math else v,
                 rotation_v, state.raw,
                 (attn_metadata.block_tables[:attn_metadata.num_reqs] if request_args
@@ -322,7 +336,8 @@ class OscarAttentionImpl(AttentionImpl):
                 state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
                 state.snapshots.sink_tokens, state.snapshots.recent_tokens,
                 state.snapshots.speculative_tokens, source_splits, self.scale, *mode_args, g.cube_cores,
-                *request_attrs, *((cluster_optimization_mask(self.provider.config),)
+                *request_attrs, *((self.native_impl.use_bnsd_kv_cache,) if unified else ()),
+                *((cluster_optimization_mask(self.provider.config),)
                                   if cv_name in CLUSTER_PERF_CV_OPS | CLUSTER_PIPELINE_CV_OPS else ()),
                 *((self.provider.config.get("experimental_cluster_lazy_acc_init", False),)
                   if cv_name in CLUSTER_PIPELINE_CV_OPS else ()))
@@ -354,7 +369,13 @@ class OscarAttentionImpl(AttentionImpl):
                 workspace.merge_status[:n].view(n * h))
             if official_math:
                 from .official_math import finalize_output, finalize_rounded_output
-                if merged_bf16:
+                if unified:
+                    rounded = workspace.query_input[:n]
+                    if not merged_bf16:
+                        rounded.copy_(merge_output)
+                    finalize_rounded_output(ops, state, rounded, workspace.lse[:n], output,
+                                            native_mask=native_mask)
+                elif merged_bf16:
                     finalize_rounded_output(ops,state,merge_output,workspace.lse[:n],output)
                 else:
                     finalize_output(ops,state,merge_output,workspace.lse[:n],output)

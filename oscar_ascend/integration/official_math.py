@@ -153,18 +153,15 @@ def store_rotated(ops, state, key, value, slots, positions, config, *, rotated_k
         kr, vr, slots, positions = kr[:active], vr[:active], slots[:active], positions[:active]
         n = active
     extra = (flags, getattr(state, "attention_counters", None)) if flags else ()
-    writer = writer_selection(config)
-    getattr(ops, writer)(kr, vr, kr, vr, slots, positions,
+    getattr(ops, writer_selection(config))(kr, vr, kr, vr, slots, positions,
         state.raw, state.window_key, state.window_value, state.window_tags,
         state.workspace.store_status[:n], state.spec.block_size, state.num_blocks,
         state.num_blocks * state.spec.conv_bytes, state.spec.ssm_bytes,
         state.snapshots.sink_tokens, state.snapshots.ring_tokens,
         k_clip, float(config.get("v_clip_ratio", .92)), *extra)
-    if getattr(state, "mixed_trace", None) is not None:
-        state.mixed_trace.record("oscar", writer, slots)
 
 
-def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
+def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None, native_mask=None):
     """Consume the sole post-merge BF16 round without another tensor copy.
 
     Archive #145/#164 and D.4: the inverse and its validation still run in the
@@ -183,6 +180,13 @@ def finalize_rounded_output(ops, state, rounded, lse, output, *, inverse=None):
     if not _direct_inverse_input(rounded, inverse, torch):
         raise OscarReadinessError("official rounded inverse requires disjoint contiguous BF16 input")
     _rotation_out(state, "rotation_v_bf16", rounded, inverse, torch, inverse=True)
+    if native_mask is not None:
+        # Native values are already in the unrotated basis. Select them
+        # while validating the final rows, with no output-sized scratch.
+        ops.copy_validate_mixed_out(inverse, rounded, native_mask, lse.view(n, h, 1),
+                                    output.view(n, h, dim), workspace.final_lse[:n],
+                                    workspace.final_status[:n])
+        return
     ops.copy_validate_current_out(inverse, lse.view(n, h, 1), output.view(n, h, dim),
                                   workspace.final_lse[:n], workspace.final_status[:n])
 

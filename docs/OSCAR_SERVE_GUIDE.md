@@ -2,7 +2,7 @@
 
 本文介绍如何在 vLLM 和 vLLM-Ascend 0.30.0 环境中安装 OSCAR 插件，使用原生 `vllm serve` 配置单机数据并行、张量并行、MTP 和可选的 KV 卸载。插件入口独立于仓库的部署脚本。
 
-本地 `mixed-length-oscar` 分支的默认候选配置启用 `mixed_length`。请在当前分支安装，按[混合服务说明](MIXED_LENGTH.md)设置和验收。下文的发布分支用于原始版本。
+本地 `mixed-length-oscar-perf` 分支的默认候选配置启用 `mixed_length`。请在当前分支安装，按[混合服务说明](MIXED_LENGTH.md)设置和验收。下文的发布分支用于原始版本。
 
 ---
 

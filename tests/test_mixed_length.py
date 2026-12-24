@@ -242,7 +242,8 @@ def test_graph_reuse_with_reversed_routes(monkeypatch, q):
     for flags in [(True, False, True), (False, True, False)]:
         native, oscar = metadata(monkeypatch, [q, 2*q, 3*q])
         masked_decode(buffers, native, oscar, flags)
-        addresses.append([t.data_ptr() for t in next(iter(buffers.values()))])
+        buf = next(iter(buffers.values()))
+        addresses.append([t.data_ptr() for t in (buf.mask, buf.short_slots, buf.long_slots, buf.short_table)])
         for i, short in enumerate(flags):
             assert native.seq_lens_list[i] == ([18, 22, 42][i] if short else q)
             assert bool(native.block_tables[i].any()) == short

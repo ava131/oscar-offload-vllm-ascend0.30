@@ -1,4 +1,4 @@
-"""Exercise traced writer calls and graph entry reuse with CPU tensors."""
+"""Exercise uninstrumented writer calls and graph entry reuse with CPU tensors."""
 from collections import namedtuple
 import sys
 from types import SimpleNamespace as NS
@@ -6,7 +6,6 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from oscar_ascend.integration import mixed_trace, runtime_api
 from oscar_ascend.integration.cache_storage_ops import store_current
 from oscar_ascend.integration.dummy_context import native_dummy_run
 from oscar_ascend.integration.mixed_attention import compact, dispatch, graph_call, masked_decode
@@ -19,7 +18,6 @@ from test_runtime_native import definitions
 def worker(monkeypatch):
     from oscar_ascend.runtime import AscendRuntimeProvider
     provider = AscendRuntimeProvider({"mixed_length": True})
-    trace = provider.mixed_trace
     runner = NS(input_batch=NS(block_table=NS(block_tables=[]), req_ids=["s", "l", "x"]),
                 parallel_config=NS(rank=0))
     output = NS(scheduled_new_reqs=[NS(req_id=rid, prompt_len=n)
@@ -49,7 +47,7 @@ def worker(monkeypatch):
                workspace=NS(store_status=torch.zeros(8)), num_blocks=2,
                window_key=x, window_value=x, window_tags=x, raw=x.view(torch.uint8),
                spec=NS(block_size=2304, conv_bytes=30720, ssm_bytes=393216),
-               snapshots=NS(sink_tokens=64, ring_tokens=256), mixed_trace=trace)
+               snapshots=NS(sink_tokens=64, ring_tokens=256))
     ops = NS(store_aligned_int2_runs_out=lambda *args: calls.append(("int2", args[4].tolist())))
 
     class Impl:
@@ -65,7 +63,6 @@ def worker(monkeypatch):
 
     impl = Impl()
     impl.provider = provider
-    trace.instrument(impl)
 
     def run(meta):
         q = x[:meta.num_actual_tokens]
@@ -82,19 +79,15 @@ def test_eager_writer_evidence_and_discard(worker, monkeypatch, capsys):
     run(native)
     assert calls == [("bf16", [1, 7, 8]), ("int2", [2, 3, 4, 5, 6])] * 2
     assert not capsys.readouterr().out
-    native.oscar_draft = True
     native.oscar_parts[0].slot_mapping[1:] = -1
     run(native)
     assert calls[-2] == ("bf16", [1, -1, -1])
     assert not capsys.readouterr().out
-    provider.mixed_trace.update(NS(), NS(finished_req_ids={"s"}, scheduled_new_reqs=[]))
-    assert "s" not in provider.mixed_trace.seen and "s" not in provider.mixed_trace.prompts
 
 
 @pytest.mark.parametrize("route", ["native", "oscar", "mixed"])
 def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys, route):
     provider, run, calls = worker
-    monkeypatch.setattr(runtime_api, "require_runtime", lambda: provider)
     monkeypatch.setitem(sys.modules, "vllm_ascend.attention.attention_v1",
                         NS(AscendAttentionBackend=object()))
     full = NS(name="FULL")
@@ -120,8 +113,7 @@ def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys,
             raise RuntimeError("failed graph")
 
     graph = graph_call(execute, NS(get_forward_context=lambda: ctx))
-    with monkeypatch.context() as m, native_dummy_run():
-        m.setattr(mixed_trace, "_host", lambda t: pytest.fail("read during capture"))
+    with native_dummy_run():
         graph(wrapper)
     assert not capsys.readouterr().out
     with pytest.raises(RuntimeError, match="failed graph"):
@@ -132,25 +124,20 @@ def test_graph_no_capture_readback_or_false_success(worker, monkeypatch, capsys,
         provider.mixed_batch.req_ids[:] = ["l", "s", "x"]
         native, _ = metadata(monkeypatch, [1, 2, 3])
         ctx.attn_metadata["full"] = masked_decode(buffers, native, oscar, (False, True, True))
-        native.oscar_compressed.slot_mapping[2] = 3  # deliberate cross-write
+        assert native.slot_mapping.tolist() == [-1, 2, 3]
+        assert native.oscar_compressed.slot_mapping.tolist() == [1, -1, -1]
     else:
         provider.mixed_batch.req_ids[:] = ["s" if route == "native" else "l"]
     graph(wrapper)
     graph(wrapper)
-    logs = capsys.readouterr().out
-    if route == "mixed":
-        assert len(logs.splitlines()) == 1
-        assert 'req_id="x" prompt_tokens=10' in logs
-        assert "execution=replay batch=mixed route=both" in logs
-        assert "native_slots=1 oscar_slots=1 status=MISMATCH" in logs
-    else:
-        assert not logs
+    assert wrapper.attn_backend == "custom"
+    assert not capsys.readouterr().out
     assert len(calls) == (2 if route == "mixed" else 1)
 
 
 def test_no_success_log_after_eager_writer_failure(worker, monkeypatch, capsys):
     from oscar_ascend.integration import official_math
-    provider, run, _ = worker
+    provider, run, calls = worker
     native, oscar = metadata(monkeypatch, [1, 2, 3])
     compact(native, oscar, (True, False, True))
 
@@ -162,10 +149,8 @@ def test_no_success_log_after_eager_writer_failure(worker, monkeypatch, capsys):
         with pytest.raises(RuntimeError, match="writer failed"):
             run(native)
     assert not capsys.readouterr().out
-    assert provider.mixed_trace.active is None
     run(native)
     assert not capsys.readouterr().out
-    assert ("eager", "mixed", "target") in provider.mixed_trace.seen["l"]
 
 
 def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
@@ -173,7 +158,6 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     from oscar_ascend.integration.mixed_attention import route
     from oscar_ascend.runtime import AscendRuntimeProvider
     from tools.phase import _compact_should_mirror
-    monkeypatch.setattr(mixed_trace, "_host", lambda t: pytest.fail("unexpected device readback"))
     runner = NS(tp_rank=0, input_batch=NS(block_table=NS(block_tables=[]), req_ids=["l", "s"]))
     provider = AscendRuntimeProvider({"mixed_length": True})
     log_worker_config(runner, provider)
@@ -198,7 +182,7 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("threshold", [16384, 65536])
-def test_cli_threshold_pins_scheduler_worker_and_trace(tmp_path, monkeypatch, capsys, threshold):
+def test_cli_threshold_pins_scheduler_and_worker(tmp_path, monkeypatch, capsys, threshold):
     import json
     from oscar_ascend import plugin
     from oscar_ascend.integration.mixed_length import log_worker_config
@@ -218,7 +202,7 @@ def test_cli_threshold_pins_scheduler_worker_and_trace(tmp_path, monkeypatch, ca
     assert provider.mixed_length
     assert "mixed_trace" not in provider.config
     assert provider.mixed_length_threshold == threshold
-    assert provider.mixed_trace.threshold == threshold
+    assert not hasattr(provider, "mixed_trace")
 
     class Request:
         cache_salt = "tenant"
@@ -254,9 +238,6 @@ def test_cli_threshold_pins_scheduler_worker_and_trace(tmp_path, monkeypatch, ca
     assert provider.mixed_routes == {"s": True, "l": False, "x": False}
     native, oscar = metadata(monkeypatch, [1, 2, 3])
     masked_decode({}, native, oscar, (True, False, False))
-    writes = mixed_trace.Writes("full", {"native": "reshape_and_cache", "oscar": "store_aligned_int2_out"})
-    writes.inputs = mixed_trace._bindings(native)
-    provider.mixed_trace.report(provider, native, writes, "replay")
     assert not capsys.readouterr().out
 
 
@@ -269,7 +250,7 @@ def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, c
         AttentionBackend=object, AttentionMetadataBuilder=object,
         AttentionCGSupport=NS(UNIFORM_BATCH=object())))
     backend = load_our_module("oscar_ascend.integration.backend", monkeypatch)
-    provider, run, _ = worker
+    provider, run, calls = worker
     builder = object.__new__(backend.OscarMetadataBuilder)
     builder._mixed = builder._requires_native_mtp_discard = True
     builder._provider = provider
@@ -296,46 +277,13 @@ def test_issue4_mtp_bridge_first_appears_when_oscar_joins(worker, monkeypatch, c
             mixed = builder.build_for_drafting(common, 1)
             assert mixed.oscar_route == "mixed"
             run(mixed)
+    assert calls == [("bf16", [1, 3]), ("int2", [2])] * 2
     log = capsys.readouterr().out
     if tp_rank == 0:
         assert len(log.splitlines()) == 1
         assert "MTP_DISCARD_BRIDGE" in log and "requests=3" in log
     else:
         assert not log
-    assert ("eager", "mixed", "mtp") in provider.mixed_trace.seen["l"]
-
-
-def test_delayed_log_keeps_original_rows_slots_and_mask(worker, monkeypatch, capsys):
-    from contextlib import nullcontext
-    from threading import Event
-    provider, _, _ = worker
-    trace = provider.mixed_trace
-    native, oscar = metadata(monkeypatch, [1, 2, 3])
-    masked_decode({}, native, oscar, (True, False, True))
-    writes = mixed_trace.Writes("full", {"oscar": "store_aligned_int2_out"})
-    snapshot = mixed_trace._snapshot(native, writes, True, 3)
-    args = (0, ("replay", "mixed", "target"), tuple(provider.mixed_batch.req_ids),
-            dict(trace.prompts), writes.layer, writes.writers, snapshot)
-    provider.mixed_batch.req_ids.reverse()
-    trace.prompts.clear()
-    native.slot_mapping.fill_(-1)
-    native.oscar_compressed.slot_mapping.fill_(-1)
-    native.oscar_mask.zero_()
-    native.actual_seq_lengths_q[:] = [0, 0, 0]
-    monkeypatch.setattr(torch, "get_device_module", lambda device: NS(device=lambda _: nullcontext()))
-    gate = Event()
-    assert trace.capacity.acquire(blocking=False)
-    with mixed_trace.ThreadPoolExecutor(max_workers=1) as pool:
-        done = pool.submit(trace._drain, "npu", NS(synchronize=lambda: gate.wait(3)), args)
-        assert not capsys.readouterr().out
-        gate.set()
-        done.result(timeout=5)
-    logs = capsys.readouterr().out
-    assert len(logs.splitlines()) == logs.count("status=UNVERIFIED") == 2
-    assert 'req_id="l"' not in logs
-    assert 'req_id="s" prompt_tokens=32767' in logs
-    assert logs.count("native_slots=1 oscar_slots=0") == 2
-    assert 'req_id="x" prompt_tokens=10' in logs
 
 
 @pytest.mark.parametrize("history", [0, 16284])

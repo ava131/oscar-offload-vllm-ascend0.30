@@ -121,18 +121,15 @@ def test_writer_uses_loaded_head_scalar_and_preserves_exact_window(clip, expecte
 ])
 def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypatch, n, later, reader):
     from test_runtime import test_forward_dispatches_native_draft_strides_and_int32_slots_in_order as forward
-    from oscar_ascend.integration.mixed_trace import MixedTrace, Writes
-    trace = MixedTrace()
-    trace.active = Writes("mtp.layers.0.self_attn.attn")
     original = official_math.store_rotated
     seen = []
 
     def check_writer(ops, state, *args, **kwargs):
-        state.mixed_trace = trace
         state.key_clip_ratio = .945
         old_store = ops.store_aligned_int2_runs_out
 
         def check_scalar(*values):
+            assert values[4].numel() == n
             assert values[-4:] == (.945, .92, 3, None)
             seen.append(values[-4])
             return old_store(*values)
@@ -146,8 +143,6 @@ def test_actual_q1_q4_c4_c16_forward_all_pass_head_clip_to_same_writer(monkeypat
             _aligned=True, _official=True,
             _bundle={"experimental_cluster_finite_fastpath": "_finite_" in reader})
     assert seen == [.945]
-    assert trace.active.writers == {"oscar": "store_aligned_int2_runs_out"}
-    assert sum(x.numel() for x in trace.active.slots["oscar"]) == n
 
 
 def test_candidate_false_legacy_writer_keeps_explicit_config_scalar():

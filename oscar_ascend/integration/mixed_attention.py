@@ -4,7 +4,7 @@ Only FULL attention sees a partition. Residual, GDN, sampling and the draft
 proposer retain the original batch and token order. All decisions use CPU
 request IDs and the runner's CPU query boundaries.
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import torch
@@ -38,11 +38,15 @@ def _partition(native, flags, wanted):
         raise OscarReadinessError("mixed FULL expects a positive query per live request")
     cpu = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
     device = native.block_tables.device
-    row_ids = _device(torch.tensor(rows, dtype=torch.long), device)
     if rows[-1] - rows[0] + 1 == len(rows):
+        row_ids = slice(rows[0], rows[-1]+1)
         tokens = slice(starts[rows[0]], starts[rows[-1]+1])
     else:
-        tokens = _device(torch.cat([torch.arange(starts[i], starts[i+1]) for i in rows]), device)
+        row_ids = _device(torch.tensor(rows, dtype=torch.long), device)
+        if starts[len(flags)] == len(flags) and all(x == i+1 for i, x in enumerate(starts[1:len(flags)+1])):
+            tokens = row_ids
+        else:
+            tokens = _device(torch.cat([torch.arange(starts[i], starts[i+1]) for i in rows]), device)
     return rows, row_ids, tokens, cpu, _device(cpu, device), max(lengths)
 
 
@@ -50,11 +54,34 @@ def _select(tensor, ids):
     return tensor[ids] if isinstance(ids, slice) else tensor.index_select(0, ids)
 
 
-def compact(native, oscar, flags):
+def _stream_key(device):
+    if device.type == "cpu":
+        return device, None
+    return device, torch.get_device_module(device).current_stream(device)
+
+
+def _partitions(native, oscar, flags, cache):
+    # Only partition indices and offsets are invariant. Never cache KV tables,
+    # lengths, accepted positions or slots between MTP rounds or requests.
+    if cache is not None:
+        key = (_stream_key(native.block_tables.device), tuple(flags),
+               tuple(native.actual_seq_lengths_q[:len(flags)]))
+        family = "draft" if oscar.is_draft and oscar.draft_index else "main"
+        old = cache.get(family)
+        if old is not None and old[0] == key:
+            return old[1]
+    parts = tuple(_partition(native, flags, wanted) for wanted in (False, True))
+    if cache is not None:
+        cache[family] = (key, parts)
+    return parts
+
+
+def compact(native, oscar, flags, cache=None):
     """Eager prefill and MTP: gather only participating tokens, once per layer."""
     if native.actual_seq_lengths_q[len(flags)-1] != oscar.num_actual_tokens:
         raise OscarReadinessError("mixed query boundaries do not cover live tokens")
-    rows, idx, tokens, cpu, starts, longest = _partition(native, flags, False)
+    long_plan, short_plan = _partitions(native, oscar, flags, cache)
+    rows, idx, tokens, cpu, starts, longest = long_plan
     # Only from_common's qualified main prefill / first MTP has these
     # bounds. Never infer zero history from prompt length or a slot number.
     bounds = oscar.current_upper_bounds
@@ -67,34 +94,54 @@ def compact(native, oscar, flags):
     compressed = replace(oscar, query_start_loc=starts, query_start_loc_cpu=cpu,
         current_cumulative=tuple(cpu[1:].tolist()), current_only_plan=plan,
         current_upper_bounds=bounds,
-        seq_lens=oscar.seq_lens.index_select(0, idx),
-        block_tables=oscar.block_tables.index_select(0, idx),
+        seq_lens=_select(oscar.seq_lens, idx),
+        block_tables=_select(oscar.block_tables, idx),
         slot_mapping=_select(oscar.slot_mapping, tokens),
         num_actual_tokens=int(cpu[-1]), num_input_tokens=int(cpu[-1]),
         num_reqs=len(rows), max_query_len=longest)
     long_tokens = tokens
-    rows, idx, tokens, cpu, starts, longest = _partition(native, flags, True)
+    rows, idx, tokens, cpu, starts, longest = short_plan
     decodes = sum(i < native.num_decodes for i in rows)
-    lengths = native.seq_lens[rows]
+    lengths = native.seq_lens[idx if isinstance(idx, slice) else rows]
     result = replace(native, query_start_loc=starts, query_start_loc_gpu=starts,
         seq_lens=lengths, seq_lens_cpu=lengths, seq_lens_list=lengths.tolist(),
-        seq_lens_gpu=native.seq_lens_gpu.index_select(0, idx),
+        seq_lens_gpu=_select(native.seq_lens_gpu, idx),
         actual_seq_lengths_q=cpu[1:].tolist(), max_query_len=longest,
         num_actual_tokens=int(cpu[-1]), num_decodes=decodes,
         num_prefills=len(rows)-decodes, num_decode_tokens=int(cpu[decodes]),
         slot_mapping=_select(oscar.slot_mapping, tokens),
-        block_tables=native.block_tables.index_select(0, idx))
+        block_tables=_select(native.block_tables, idx))
     # Keep the original descriptor available to the native MTP proposer.
     native.oscar_parts = (result, tokens, compressed, long_tokens)
     return native
 
 
-def masked_decode(buffers, native, oscar, flags):
-    """Keep graph topology independent of request ordering and route ratio.
+@dataclass
+class DecodeBuffers:
+    mask: torch.Tensor
+    short_slots: torch.Tensor
+    long_slots: torch.Tensor
+    short_table: torch.Tensor | None
+    invalid: torch.Tensor
+    signature: tuple | None = None
+    staging: torch.Tensor | None = None
+    row_mask: torch.Tensor | None = None
 
-    Mask writers before either backend sees a slot. Native FIA reads a null
-    block for inactive rows. OSCAR's task kernel skips negative slots before
-    looking at the table. Refill persistent inputs outside graph replay.
+
+def unified_decode_supported(provider):
+    workspaces = getattr(provider, "workspaces", {})
+    config = getattr(provider, "config", {})
+    return (bool(workspaces) and config.get("experimental_official_math", False)
+            and config.get("experimental_bf16_attention", False)
+            and all(w.geometry.head_dim == 256 and w.geometry.query_heads <= 8*w.geometry.kv_heads
+                    for w in workspaces.values()))
+
+
+def masked_decode(buffers, native, oscar, flags, *, unified=False):
+    """One persistent input per graph shape, independent of route ratio.
+
+    CPU masks are immutable once submitted. The pinned allocator tracks their
+    asynchronous copies. Never overwrite a previous step's in-flight source.
     """
     n = oscar.num_input_tokens
     slots = oscar.slot_mapping[:n]
@@ -102,34 +149,52 @@ def masked_decode(buffers, native, oscar, flags):
     rows = table.shape[0]
     if len(flags) > rows or slots.numel() != n:
         raise OscarReadinessError("short mixed graph buffers")
-    if not flags:  # warmup/capture
-        flags = tuple(i % 2 == 0 for i in range(rows))
-    cpu = torch.zeros(n, dtype=torch.bool)
-    lengths = list(native.seq_lens_list)
-    begin = 0
-    for i, end in enumerate(native.actual_seq_lengths_q):
-        if i < len(flags) and flags[i]:
-            cpu[begin:end] = True
-        else:
-            lengths[i] = max(end - begin, 1)
-        begin = end
-    key = (n, rows, table.shape[1], slots.dtype)
+    ends = tuple(native.actual_seq_lengths_q)
+    if not flags:
+        flags = tuple(i % 2 == 0 for i in range(min(rows, len(ends))))
+    if len(ends) < len(flags) or not ends or ends[-1] > n:
+        raise OscarReadinessError("invalid mixed graph query boundaries")
+    key = (n, rows, table.shape[1], slots.dtype, slots.device, unified)
     if key not in buffers:
-        buffers[key] = (torch.empty(n, dtype=torch.bool, device=slots.device),
-                        torch.empty_like(slots), torch.empty_like(slots), torch.empty_like(table))
-    mask, short_slots, long_slots, short_table = buffers[key]
-    mask.copy_(cpu if slots.device.type == "cpu" else cpu.pin_memory(), non_blocking=True)
-    row_mask = _device(torch.tensor([*flags, *([False] * (rows - len(flags)))]), slots.device)
-    short_slots.copy_(slots).masked_fill_(~mask, -1)
-    long_slots.copy_(slots).masked_fill_(mask, -1)
-    short_table.copy_(table).masked_fill_(~row_mask[:, None], 0)
-    native.slot_mapping = short_slots
-    native.block_tables = short_table
-    native.seq_lens_list = lengths
-    native.seq_lens = native.seq_lens_cpu = native.seq_lens.new_tensor(lengths)
-    native.oscar_mask = mask
-    native.oscar_compressed = replace(oscar, slot_mapping=long_slots, current_only_plan=None,
-                                      mixed_decode_split=False, first_draft_current_only=False)
+        buffers[key] = DecodeBuffers(torch.empty(n, dtype=torch.bool, device=slots.device),
+            torch.empty_like(slots), torch.empty_like(slots),
+            None if unified else torch.empty_like(table), slots.new_full((1,), -1))
+    buf = buffers[key]
+    signature = (_stream_key(slots.device), tuple(flags), ends)
+    if buf.signature != signature:
+        import numpy as np
+        counts = np.diff((0, *ends[:len(flags)]))
+        if (counts < 0).any():
+            raise OscarReadinessError("decreasing mixed graph query boundaries")
+        staging = torch.zeros(n + (0 if unified else rows), dtype=torch.bool,
+                              pin_memory=slots.device.type != "cpu")
+        host = staging.numpy()
+        host[:ends[len(flags)-1]] = np.repeat(flags, counts)
+        if not unified:
+            host[n:n+len(flags)] = flags
+        buf.mask.copy_(staging[:n], non_blocking=True)
+        if not unified:
+            buf.row_mask = staging[n:].to(slots.device, non_blocking=True)
+        buf.staging = staging
+        buf.signature = signature
+    # Both outputs are address-stable. Negative padding is never reactivated.
+    torch.where(buf.mask, slots, buf.invalid, out=buf.short_slots)
+    torch.where(buf.mask, buf.invalid, slots, out=buf.long_slots)
+    native.slot_mapping = buf.short_slots
+    native.oscar_mask = buf.mask
+    native.oscar_unified = unified
+    if not unified:
+        lengths = list(native.seq_lens_list)
+        for i, end in enumerate(ends):
+            if i >= len(flags) or not flags[i]:
+                lengths[i] = max(end - (ends[i-1] if i else 0), 1)
+        buf.short_table.copy_(table).masked_fill_(~buf.row_mask[:, None], 0)
+        native.block_tables = buf.short_table
+        native.seq_lens_list = lengths
+        native.seq_lens = native.seq_lens_cpu = native.seq_lens.new_tensor(lengths)
+    native.oscar_compressed = replace(oscar, slot_mapping=buf.long_slots, current_only_plan=None,
+        mixed_decode_split=False, first_draft_current_only=False,
+        native_mask=buf.mask if unified else None, mixed_slots=slots if unified else None)
     return native
 
 
@@ -152,11 +217,16 @@ def dispatch(impl, state, layer, query, key, value, cache, metadata, output):
             if not contiguous:
                 output.index_copy_(0, ids, result)
         return output
+    if getattr(metadata, "oscar_unified", False):
+        # Write only live BF16 slots before the single reader. INT2 stores
+        # still follow attention so the previous exact ring stays readable.
+        native.reshape_and_cache(query, key, value, aliases, metadata, output)
+        return impl.forward(layer, query, key, value, cache, metadata.oscar_compressed, output=output)
     short = torch.empty_like(output)
     native.forward(layer, query, key, value, aliases, metadata, output=short)
     impl.forward(layer, query, key, value, cache, metadata.oscar_compressed, output=output)
     mask = metadata.oscar_mask.view(-1, *([1] * (output.ndim - 1)))
-    output.copy_(torch.where(mask, short, output))
+    torch.where(mask, short, output, out=output)
     return output
 
 
@@ -167,7 +237,6 @@ class RouteEntries(dict):
     def __init__(self):
         super().__init__()
         self.bindings = {}
-        self.trace_provider = None
 
     def clear(self):
         super().clear()
@@ -179,6 +248,8 @@ class RouteEntries(dict):
         ptrs = [metadata.slot_mapping.data_ptr()]
         if self.route == "mixed":
             compressed = metadata.oscar_compressed
+            if getattr(metadata, "oscar_unified", False):
+                ptrs.append(compressed.mixed_slots.data_ptr())
             ptrs.extend(t.data_ptr() for t in (metadata.oscar_mask, compressed.slot_mapping,
                         compressed.block_tables, compressed.query_start_loc, compressed.seq_lens))
         key = (self.route, descriptor)
@@ -210,24 +281,13 @@ def graph_call(original, module):
         if not isinstance(entries, RouteEntries):
             if entries:
                 raise OscarReadinessError("cannot switch a captured graph to mixed FULL")
-            from .runtime_api import require_runtime
             wrapper.concrete_aclgraph_entries = entries = RouteEntries()
-            provider = require_runtime()
-            if getattr(provider, "mixed_trace", None) is not None:
-                entries.trace_provider = provider
         metadata = context.attn_metadata or {}
         selected = next((m for m in metadata.values() if hasattr(m, "oscar_route")), None)
         entries.route = selected.oscar_route if selected is not None else "oscar"
         if selected is not None:
             entries.check_inputs(context.batch_descriptor, selected)
-        if entries.trace_provider is not None:
-            provider = entries.trace_provider
-            return provider.mixed_trace.graph(lambda: execute(wrapper, entries, *args, **kwargs),
-                                              entries, context, provider)
-        return execute(wrapper, entries, *args, **kwargs)
-
-    def execute(wrapper, entries, *args, **kwargs):
-        if entries.route == "oscar":
+        if entries.route == "oscar" or getattr(selected, "oscar_unified", False):
             return original(wrapper, *args, **kwargs)
         # v0.30 uses issubclass(attn_backend, AscendAttentionBackend) to
         # enable FIA/PA parameter refresh. Direct OSCAR ops need no updates.

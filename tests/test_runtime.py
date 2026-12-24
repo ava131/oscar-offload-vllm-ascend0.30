@@ -328,7 +328,7 @@ def test_online_forward_contains_no_host_request_loop_or_tensor_readback():
     (4, True, False, False), (16, True, True, False),
     (16, True, True, True)])
 @pytest.mark.parametrize("later_draft", [False, True])
-def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capacity, cube_cores, expected_splits, n, cluster_size, later_draft, fast_unpack, mixed_cv, striped_cache, _rotation_variant=None, _member_pipeline=False, _mdl_variant=None, _mdl_target=False, _c16_l1=False, _bf16_expected=None, _bf16_rv="valid", _aligned=False, _c16_tuned=None, _official=False, _bundle=None):
+def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capacity, cube_cores, expected_splits, n, cluster_size, later_draft, fast_unpack, mixed_cv, striped_cache, _rotation_variant=None, _member_pipeline=False, _mdl_variant=None, _mdl_target=False, _c16_l1=False, _bf16_expected=None, _bf16_rv="valid", _aligned=False, _c16_tuned=None, _official=False, _bundle=None, _mixed=False):
     """Host ABI exercise only: fake ops establish ordering, never accuracy."""
     if n == 8192 and (cluster_size != 16 or later_draft):
         pytest.skip("large FULL host route is needed once for C16")
@@ -389,6 +389,11 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
             assert tasks.shape == (n * hk * 3 * expected_splits, 16)
             positions.copy_(torch.arange(4, n + 4))
             tasks.zero_()
+
+        def prepare_mixed_attention_tasks_out(self, starts, lengths, slots, mask, *args):
+            assert _mixed and slots.tolist() == list(range(n))
+            assert torch.equal(mask, native_mask)
+            self.prepare_official_attention_tasks_out(starts, lengths, slots.long(), *args)
 
         def prepare_official_attention_tasks_out(self,*args):
             assert _official
@@ -561,6 +566,13 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
             assert args[3].data_ptr()==w.value_rot_bf16.data_ptr()
             self._aligned_attention(name,clustered,args)
 
+        def attention_cv_mixed_decode_out(self, *args):
+            assert _mixed and args[-1] is False
+            assert args[0].data_ptr() == q.data_ptr() != args[1].data_ptr()
+            assert args[1].data_ptr() == w.query_rot.data_ptr()
+            self._aligned_attention("attention_cv_mixed_decode_out", False, args[:-1])
+            args[11][:n//2].fill_(3)
+
         def attention_cv_official_decode_out(self,*args):self._official_attention("attention_cv_official_decode_out",False,args)
         def attention_cv_official_decode_q1_out(self,*args):self._official_attention("attention_cv_official_decode_q1_out",False,args)
         def attention_cv_official_cluster4_out(self,*args):self._official_attention("attention_cv_official_cluster4_out",True,args)
@@ -584,6 +596,11 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
         def attention_cv_official_pipeline_cluster16_out(self,*args):self._pipeline_attention("attention_cv_official_pipeline_cluster16_out",args)
         def attention_cv_official_resident_cluster4_out(self,*args):self._pipeline_attention("attention_cv_official_resident_cluster4_out",args)
 
+        def copy_validate_mixed_out(self, inverse, rounded, mask, lse, out, out_lse, status):
+            assert _mixed and torch.equal(mask, native_mask)
+            self.copy_validate_current_out(inverse, lse, out, out_lse, status)
+            out[mask] = rounded[mask]
+
         def copy_validate_current_out(self,values,lse,out,out_lse,status):
             assert _official and values.data_ptr()==w.query_rot_bf16.data_ptr()
             assert lse.data_ptr()==w.lse.data_ptr() and out_lse.data_ptr()==w.final_lse.data_ptr()
@@ -591,6 +608,8 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
             calls.append("final_copy");out.copy_(values);out_lse.copy_(lse.squeeze(-1));status.zero_()
 
         def store_aligned_int2_out(self,*args):
+            if _mixed:
+                assert args[4].tolist() == [-1]*(n//2) + list(range(n//2, n))
             assert all(t.dtype==torch.bfloat16 for t in args[:4])
             assert args[0].data_ptr()==w.key_rot_bf16.data_ptr()
             assert args[1].data_ptr()==w.value_rot_bf16.data_ptr()
@@ -787,14 +806,24 @@ def test_forward_dispatches_native_draft_strides_and_int32_slots_in_order(capaci
                 calls.append("native_bf16_inverse");out.fill_(7);return out
             assert matrix is state.rotation_k_bf16 or matrix is state.rotation_v_bf16
             calls.append("native_bf16_matmul");out.fill_(0.25);return out
+        metadata = replace(from_common(common),is_draft=True,draft_index=1 if later_draft else 0)
+        if _mixed:
+            native_mask = torch.arange(n) < n//2
+            slots = common.slot_mapping[:n]
+            metadata = replace(metadata, is_draft=False, native_mask=native_mask, mixed_slots=slots,
+                               slot_mapping=slots.masked_fill(native_mask, -1))
+            impl.native_impl = SimpleNamespace(use_bnsd_kv_cache=False)
         with patch.object(torch,"matmul",native_matmul):
             result=impl.forward(SimpleNamespace(layer_name="mtp.layers.0.self_attn.attn"),q,k,value,packed,
-                replace(from_common(common),is_draft=True,draft_index=1 if later_draft else 0),output)
+                                metadata,output)
     else:
         result = impl.forward(SimpleNamespace(layer_name="mtp.layers.0.self_attn.attn"),
                               q, k, value, packed, replace(from_common(common), is_draft=True,
                               draft_index=1 if later_draft else 0), output)
-    assert result is output and bool(torch.all(result == 7))
+    if _mixed:
+        assert result is output and torch.all(result[:n//2] == 3) and torch.all(result[n//2:] == 7)
+    else:
+        assert result is output and bool(torch.all(result == 7))
     if _official:
         assert calls==["official_prepare","native_bf16_matmul","bf16_copy",
             "native_bf16_matmul","native_bf16_matmul",_bf16_expected,"merge",

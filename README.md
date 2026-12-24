@@ -2,9 +2,11 @@
 
 `oscar_ascend` 是面向昇腾 NPU（Ascend 910B 系列）与 `vLLM / vLLM-Ascend v0.30.0` 的 **OSCAR INT2 KV Cache 压缩 + MemCache 分层卸载（DDR / SSD）** 插件，无需修改上游 `vllm` 或 `vllm-ascend` 源码即可通过标准 `vllm serve` 命令按需启用或关闭。
 
+**性能开发分支 `mixed-length-oscar-perf`** 引入了新的 AscendC 算子，需要重新编译安装。纯短批沿用原生 FIA。主模型混合解码图在支持的配置下使用同一个算子读取原生 BF16 和 OSCAR INT2 页，数值与速度待真机验证。
+
 本分支的 `vllm serve --enable-oscar` 默认启用[按输入长度混合服务](docs/MIXED_LENGTH.md)。默认门限为 32768 tokens。首次输入低于门限使用昇腾原生 BF16，达到或超过门限使用 OSCAR INT2。使用 `--oscar-config '{"mixed_length_threshold":16384}'` 可将门限改为 16K。两种请求共享物理 KV 池。使用 `--oscar-config '{"mixed_length":false}'` 可复现全 OSCAR 路径。真机性能与精度尚待验收。
 
-在 [服务日志](docs/MIXED_LENGTH.md#服务日志) 中搜索 `MIXED_ROUTES` 查看原生 BF16 和 OSCAR INT2 的累计请求数，搜索 `MIXED_LATENCY` 查看分路延迟。KV 写入检查仅在发现异常或无法核实时输出明细，无需额外参数。
+在 [服务日志](docs/MIXED_LENGTH.md#服务日志) 中搜索 `MIXED_ROUTES` 查看原生 BF16 和 OSCAR INT2 的累计请求数，搜索 `MIXED_LATENCY` 查看分路延迟。本分支移除了逐请求 KV 采样，仍保留设备端状态校验。
 
 ---
 
@@ -25,10 +27,10 @@
 在已安装 `torch`、`torch_npu`、CANN、`vllm`、`vllm-ascend v0.30.0`（以及开启卸载时所需的 `memcache` / `pyzmq`）的昇腾环境中：
 
 ```bash
-git clone --single-branch --depth 1 https://github.com/ava131/oscar-offload-vllm-ascend0.30.git
+git clone --branch mixed-length-oscar-perf --single-branch --depth 1 https://github.com/ava131/oscar-offload-vllm-ascend0.30.git
 cd oscar-offload-vllm-ascend0.30
 
-# 编译 AscendC 算子并安装插件（推荐 -e 可编辑模式，后续 git pull 即生效）
+# 编译 AscendC 算子并安装插件（原生算子有变更时，即使使用 -e 也要重新安装）
 pip install --no-build-isolation --no-deps -e .
 ```
 

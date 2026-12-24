@@ -120,18 +120,20 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         else:
             native = self._native.build(0, common)
         native.oscar_route = mode
-        native.oscar_draft = draft_index is not None
         return native, flags
 
     def _finish(self, native, flags, metadata):
         metadata = self._bind(metadata)
         if native is None:
             return metadata
-        from .mixed_attention import compact, masked_decode
+        from .mixed_attention import compact, masked_decode, unified_decode_supported
         if (metadata.capture_origin or metadata.dummy_origin
                 or (not metadata.is_draft and getattr(self._provider, "in_full_graph", False))):
-            return masked_decode(self._decode_buffers, native, metadata, flags)
-        return compact(native, metadata, flags)
+            unified = (not metadata.is_draft and metadata.max_query_len <= 4
+                       and unified_decode_supported(self._provider))
+            return masked_decode(self._decode_buffers, native, metadata, flags, unified=unified)
+        cache = getattr(self._provider, "mixed_partitions", None)
+        return compact(native, metadata, flags, cache)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         # Native llm_base_proposer.py:913 calls first draft with its model as
@@ -140,10 +142,8 @@ class OscarMetadataBuilder(AttentionMetadataBuilder):
         # qualification never enables native-current for the MTP prefix.
         first_draft = type(fast_build) is not bool
         native, flags = self._native_metadata(common_attn_metadata)
-        if native is not None:
-            native.oscar_draft = first_draft
-            if native.oscar_route == "native":
-                return native
+        if native is not None and native.oscar_route == "native":
+            return native
         metadata = from_common(common_attn_metadata, capacity=self.capacity,
                                is_draft=first_draft, current_only=self.current_only,
                                first_draft_current_only=(

@@ -208,9 +208,6 @@ def log_worker_config(runner, provider):
 
 def prepare_worker(runner, provider, output):
     """Install before add_request/append_row. Keep worker state IDs physical."""
-    trace = getattr(provider, "mixed_trace", None)
-    if trace is not None:
-        trace.update(runner, output)
     threshold = getattr(provider, "mixed_length_threshold", DEFAULT_THRESHOLD)
     routes = provider.mixed_routes
     for rid in output.finished_req_ids:

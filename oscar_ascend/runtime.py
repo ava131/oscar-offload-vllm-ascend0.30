@@ -327,7 +327,6 @@ class LayerState:
     key_clip_ratio: float | None = None
     attention_counters: Any = None
     native_kv: Any = None
-    mixed_trace: Any = None
 
 
 @dataclass(frozen=True)
@@ -352,10 +351,7 @@ class AscendRuntimeProvider:
         if type(self.mixed_length) is not bool or (self.mixed_length and self._request_windows):
             raise OscarReadinessError("mixed_length requires boolean selection and physical snapshots")
         self.mixed_length_threshold = mixed_length_threshold(self.config)
-        self.mixed_trace = None
-        if self.mixed_length:
-            from .integration.mixed_trace import MixedTrace
-            self.mixed_trace = MixedTrace(self.mixed_length_threshold)
+        self.mixed_partitions = {}
         self.mixed_routes = {}
         self.mixed_batch = None
         self.capture_route = None
@@ -521,6 +517,9 @@ class AscendRuntimeProvider:
             from .ops.cv_dispatch import OFFICIAL_CV_OPS
             from .attention_options import writer_selection
             require_capabilities({writer_selection(self.config)})
+            if self.mixed_length:
+                require_capabilities({"prepare_mixed_attention_tasks_out",
+                                      "attention_cv_mixed_decode_out", "copy_validate_mixed_out"})
             require_capabilities(OFFICIAL_CV_OPS | {"prepare_official_attention_tasks_out", "copy_validate_current_out"})
         if self.config.get("experimental_aligned_math", False):
             from .ops.cv_dispatch import ALIGNED_CV_OPS
@@ -1005,8 +1004,7 @@ class AscendRuntimeProvider:
             if getattr(self, "mixed_length", False):
                 from .integration.mixed_length import native_views
                 state = self.layers[name]
-                self.layers[name] = replace(state, native_kv=native_views(state),
-                                            mixed_trace=getattr(self, "mixed_trace", None))
+                self.layers[name] = replace(state, native_kv=native_views(state))
             views[name] = packed
             from .telemetry import emit_once
             emit_once("cache_layout", key=name, layer=name, physical_blocks=blocks,
