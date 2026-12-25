@@ -280,15 +280,16 @@ def test_connector_native_plans_and_restore_segments(connector_module, tp, priva
     assert tuple(o.key for o in objects) == expected_keys("ns", 1, plan, geometry)
     assert stats["bytes_total"] == 6*state.spec.layout.ssm_bytes
     assert stats["window_bytes"] == 0
-    restored, _ = connector._objects_with_stats(
-        replace(plan, block_ids=((1, 3, 2),), local_tokens=width), loading=True)
+    partial = replace(plan, block_ids=((1, 3, 2),), local_tokens=width)
+    restored, _ = connector._objects_with_stats(partial, loading=True)
     assert [o.key for o in restored] == [o.key for o in objects[1:]]
     assert restored[0].segments == objects[0].segments
     # Drive actual transport scatter/gather and verify the untouched local
     # prefix alongside remapped K and V. The store is an in-process SDK double.
     from test_offload_native_bridge import PointerStore
     from oscar_ascend.offload.transport import ByteSegment, StrictMemcacheTransport
-    transport = StrictMemcacheTransport(PointerStore(), scheduler=False,
+    store = PointerStore()
+    transport = StrictMemcacheTransport(store, scheduler=False,
         registration_alignment=1, _watchdog=NS(run=lambda operation, call: call(), close=lambda: None))
     transport.register_buffers([ByteSegment(state.raw.data_ptr(), state.raw.nbytes)], owners=[state.raw])
     geo = Geometry.from_spec(state.spec)
@@ -301,7 +302,12 @@ def test_connector_native_plans_and_restore_segments(connector_module, tp, priva
     for kv in state.native_kv:
         page(kv, 3).zero_()
         page(kv, 2).zero_()
-    transport.get(restored)
+    # A synchronous preflight must agree with the actual scatter list.
+    connector.dp_index, connector.world_size = 0, 1
+    connector.transport, connector.load_async = transport, False
+    store.objects.pop(objects[0].key)
+    connector._load_payload(partial)
+    assert expected_keys("ns", 1, partial, geometry) == tuple(o.key for o in objects)
     for stream, kv in enumerate(state.native_kv):
         assert (page(kv, 1) == 10*stream+1).all()
         assert (page(kv, 3) == 10*stream+2).all()

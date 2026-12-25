@@ -152,37 +152,57 @@ def object_key(namespace: str, rank: int, plan: PayloadPlan, layer_index: int,
     return _digest_key(namespace, rank, tail)
 
 
-def expected_keys(namespace: str, world_size: int, plan: PayloadPlan, geometry) -> tuple[str, ...]:
+def first_load_page(plan: PayloadPlan, block_size: int) -> int:
+    """A restore may only write the suffix after complete, shared HBM pages."""
+    if not 0 <= plan.local_tokens < plan.committed_tokens or plan.local_tokens % block_size:
+        raise ValueError("restore requires an aligned local prefix and a nonempty suffix")
+    return plan.local_tokens // block_size
+
+
+def payload_key_sets(namespace: str, world_size: int, plan: PayloadPlan, geometry
+                     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive the full inventory and all-rank read set in one hashing pass."""
     geometry = tuple(geometry)
     for layer in geometry:
         if layer["cache_family"] not in ("oscar_full", "gdn"):
             raise ValueError(f"unrecognized offload cache family {layer['cache_family']!r}")
     full_groups = full_layer_groups(geometry, native=plan.native)
     gdn_chunks = gdn_layer_chunks(geometry)
-    result = []
+    kind = "native_bf16" if plan.native else ("swap_full" if plan.version else "packed")
+    inventory = []
+    reads = []
     for rank in range(world_size):
         for group_index, block_size, layers in full_groups:
             count = ceil(plan.committed_tokens / block_size)
-            if plan.native:
-                for page in range(count):
-                    result.append(packed_full_key(
-                        namespace, rank, plan, group_index, block_size, layers, "native_bf16", page))
-            elif plan.version == 0:
-                for page in range(count):
-                    result.append(packed_full_key(
-                        namespace, rank, plan, group_index, block_size, layers, "packed", page))
+            start = first_load_page(plan, block_size) if plan.local_tokens else 0
+            first = len(inventory)
+            for page in range(count):
+                inventory.append(packed_full_key(
+                    namespace, rank, plan, group_index, block_size, layers, kind, page))
+            if start:
+                reads.extend(inventory[first + start:])
+            if not plan.native and plan.version == 0:
                 if group_sink_tokens(layers) > 0:
-                    result.append(packed_full_key(
+                    inventory.append(packed_full_key(
                         namespace, rank, plan, group_index, block_size, layers, "sink", 0))
-                result.append(packed_full_key(
+                inventory.append(packed_full_key(
                     namespace, rank, plan, group_index, block_size, layers, "recent", count - 1))
-            else:
-                for page in range(count):
-                    result.append(packed_full_key(
-                        namespace, rank, plan, group_index, block_size, layers, "swap_full", page))
+                if start:
+                    # The local first page owns the sink. The tail is external.
+                    reads.append(inventory[-1])
         for chunk_index, _, _, _ in gdn_chunks:
-            result.append(packed_gdn_key(namespace, rank, plan, chunk_index))
-    return tuple(result)
+            key = packed_gdn_key(namespace, rank, plan, chunk_index)
+            inventory.append(key)
+            if plan.local_tokens:
+                reads.append(key)
+    keys = tuple(inventory)
+    return keys, tuple(reads) if plan.local_tokens else keys
+
+
+def expected_keys(namespace: str, world_size: int, plan: PayloadPlan, geometry,
+                  *, loading: bool = False) -> tuple[str, ...]:
+    inventory, reads = payload_key_sets(namespace, world_size, plan, geometry)
+    return reads if loading else inventory
 
 
 def snapshot_key(session: str, snapshot, committed: int) -> str:

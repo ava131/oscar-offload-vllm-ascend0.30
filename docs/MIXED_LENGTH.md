@@ -33,6 +33,8 @@
 - 哈希从第一个块就区分格式，保留原有租户盐。相同内容跨格式不共享 FULL 或 GDN 状态。独立 APC 按各自的完整页边界命中。连接卸载时保留统一调度边界，TP4 为 2304 tokens。短前缀外部命中率可能下降。
 - `OscarAscendStoreConnector` 复用原有 DDR/SSD transport 和 GDN 处理。原生 FULL 按物理页传两段 BF16，每个对象最多 16 层。OSCAR 继续使用 packed_v2。交换、恢复、TP 完整性检查及私有对象删除均保留格式。保持原有 `kv_both`、`kv_load_failure_policy=fail` 约束。
 
+外存前缀发布时要求所有 TP rank 的完整数据就绪。回迁时先核对完整清单和前缀身份，再检查实际要读的对象。例如 TP4 本地已命中 2304 tokens，外存检查点为 4608 tokens，只需补齐后 2304 tokens 对应的 3 个 BF16 页或 1 个 INT2 页、INT2 路径的末端精确窗口，以及两条路径都需要的 4608 位置 GDN 状态。本地页的外存副本被淘汰不影响此次命中。任何 rank 缺少必要对象时，查找会继续尝试更短的检查点。已选中后才发生的必要对象丢失仍按 `kv_load_failure_policy=fail` 处理。
+
 ## 计算、图与 MTP
 
 [Attention 分发](../oscar_ascend/integration/mixed_attention.py)在 FULL 层内部进行。纯短批调用 AscendAttentionBackendImpl，纯长批调用原有 OSCAR 算子。混合 eager 批次按完整请求拆分，连续部分使用切片，离散部分收集后写回原顺序。GDN、残差和采样顺序保持不变。

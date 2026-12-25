@@ -30,12 +30,14 @@ from .identity import build_namespace_identity
 from .plans import (
     PayloadPlan,
     expected_keys,
+    first_load_page,
     full_layer_groups,
     gdn_layer_chunks,
     group_sink_tokens,
     object_key,
     packed_full_key,
     packed_gdn_key,
+    payload_key_sets,
     prefix_identity,
     prefix_plan,
     snapshot_key,
@@ -489,14 +491,15 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 or manifest.get("prefix_view") != self._prefix_view
                 or manifest.get("index_key") != index_key
                 or manifest.get("committed_tokens") != plan.committed_tokens
-                or not isinstance(manifest.get("base_key"), str)
-                or not manifest["base_key"].startswith("prefix/data/")):
+                or manifest.get("base_key") != f"prefix/data/{plan.base_key}"):
             raise TransferError("published prefix manifest has an incompatible identity")
         plan = replace(plan, base_key=manifest["base_key"])
-        keys = expected_keys(self.namespace, self.world_size, plan, self.geometry)
+        keys, reads = payload_key_sets(self.namespace, self.world_size, plan, self.geometry)
         if manifest.get("keys") != list(keys):
             raise TransferError("published prefix manifest has incomplete/mixed payload keys")
-        if all(self.transport.exists(keys)):
+        # Validate the entire immutable manifest, but do not require a remote
+        # replica of pages already supplied by this request's local APC hit.
+        if all(self.transport.exists(reads)):
             return (plan, "hit") if return_status else plan
         return (None, "payload_missing") if return_status else None
 
@@ -527,8 +530,8 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if limit <= 0:
             self._record_lookup_outcome(request, "terminal_zero", local_tokens=num_computed_tokens, terminal=limit)
             return 0, False
-        # All FULL pages, all GDN components, all TP ranks must exist for the
-        # SAME checkpoint. A missing object is a miss; SDK failures propagate.
+        # The FULL suffix and GDN endpoint must exist on every TP rank at
+        # the same checkpoint. A missing object is a miss; SDK failures propagate.
         counts = range(limit, num_computed_tokens, -policy.alignment_tokens)
         if not counts:
             self._record_lookup_outcome(request, "local_covered", local_tokens=num_computed_tokens, terminal=limit)
@@ -772,7 +775,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         gdn_bytes = 0
         for group_index, block_size, layers in full_layer_groups(self.geometry, native=plan.native):
             count = math.ceil(plan.committed_tokens / block_size)
-            start = plan.local_tokens // block_size if loading else 0
+            start = first_load_page(plan, block_size) if loading else 0
             full_pages += count - start
             for layer in layers:
                 ids = plan.block_ids[self._group_for_layer[layer["layer_name"]]]
@@ -996,7 +999,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             producer_event.synchronize()
         if not self.load_async:
             # The explicit synchronous mode has no deferred all-TP admission.
-            keys = expected_keys(self.namespace, self.world_size, plan, self.geometry)
+            keys = expected_keys(self.namespace, self.world_size, plan, self.geometry, loading=True)
             if not all(self.transport.exists(keys)):
                 raise TransferError("advertised joint checkpoint was evicted before restore")
         # Async: every rank must size-check and finish its own required data;
@@ -1073,7 +1076,7 @@ class OscarAscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         for plan in metadata.prefixes:
             snapshot = RequestSnapshot(plan.request_id, plan.generation, 0, plan.epoch,
                 plan.block_ids, plan.committed_tokens, plan.committed_tokens + 1,
-                0, token_digest(()), runner.cache_config.mamba_cache_mode)
+                0, token_digest(()), runner.cache_config.mamba_cache_mode, native=plan.native)
             resolved = self.tracker.resolve(runner, snapshot, clone=False)
             index_key = self._prefix_index_key(plan.base_key, metadata.prefix_view)
             # Content-addressed deterministic prefix payload identity:
