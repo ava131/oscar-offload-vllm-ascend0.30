@@ -27,7 +27,7 @@ def pinned_context(monkeypatch):
     class CUDAGraphMode(Enum):
         NONE = 0
         def is_valid_runtime_mode(self): return True
-    native = definitions('references/vllm/vllm/forward_context.py', 'vllm.forward_context',
+    native = definitions('references/vllm-v0.30.0/vllm/forward_context.py', 'vllm.forward_context',
         {'ForwardContext', 'override_forward_context', 'get_forward_context'},
         {'dataclass': dataclass, 'field': field, 'contextmanager': contextmanager,
          'CUDAGraphMode': CUDAGraphMode,
@@ -224,6 +224,7 @@ def test_legacy_v3_16k_mixed_forward_selects_aligned_decode_and_c16_with_prepare
     f = _fixture(monkeypatch, True, tokens=probe.TOKENS, dim=256, data_device='meta')
     config = variant_config(json.loads((probe.ROOT/'configs/target.json').read_text()), 'candidate')
     config['experimental_official_math'] = False  # This regression pins the retained v3 route.
+    config['oscar_dequant_policy'] = 'native_phase'
     f.impl.provider.config = config
     f.workspace.geometry = WorkspaceGeometry(probe.TOKENS, 6, 1, 256, cube_cores=20,
                                              history_cluster_size=16, c16_l1_reuse=True)
@@ -320,7 +321,8 @@ def test_observe_gate_binds_sources_and_artifact_keeps_reports_separate(monkeypa
         assert 'mixed_prepare_reuse_gate' not in status
 
 
-def test_prepare_gate_failure_blocks_managed_service_and_preserves_rc(monkeypatch, tmp_path):
+@pytest.mark.parametrize('prefix_caching', [False, True])
+def test_prepare_gate_failure_blocks_managed_service_and_preserves_rc(monkeypatch, tmp_path, prefix_caching):
     from tools import observe_serve
     for name in ('_preflight', '_aligned_attention_gate', '_official_attention_gate'):
         monkeypatch.setattr(observe_serve, name, lambda *args: None)
@@ -333,13 +335,14 @@ def test_prepare_gate_failure_blocks_managed_service_and_preserves_rc(monkeypatc
     model=tmp_path/'model';model.mkdir()
     (model/'config.json').write_text('{"architectures":["Qwen3_5ForConditionalGeneration"]}')
     source=json.loads((probe.ROOT/'configs/target.json').read_text());source['model']=str(model)
+    source['enable_prefix_caching'] = prefix_caching
     config_path=tmp_path/'target.json';config_path.write_text(json.dumps(source))
     assert observe_serve.run(config_path, tmp_path, 'candidate') == 2
     status = json.loads((tmp_path/'status.json').read_text())
     assert status['failed_phase'] == 'mixed-prepare-reuse' and status['returncode'] == 2
     effective = json.loads((tmp_path/'effective-target.json').read_text())
     assert effective['experimental_prepare_reuse'] is True
-    assert effective['max_num_batched_tokens'] == 16384 and effective['enable_prefix_caching'] is False
+    assert effective['max_num_batched_tokens'] == 16384 and effective['enable_prefix_caching'] is prefix_caching
 
 
 @pytest.mark.parametrize('fault', ['none', 'wrong_mode', 'timing_present', 'missing_error', 'missing_consumer'])
