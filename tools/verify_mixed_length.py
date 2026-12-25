@@ -11,7 +11,8 @@ import time
 from urllib.request import Request, urlopen
 
 # Keep this HTTP client runnable outside the server environment.
-DEFAULT_THRESHOLD = 32 * 1024
+DEFAULT_THRESHOLD = 16 * 1024
+LEGACY_REPORT_THRESHOLD = 32 * 1024  # Reports predating the threshold field.
 
 
 def complete(args, length, seed):
@@ -80,9 +81,9 @@ def run(args):
 
 
 def compare(reports):
-    threshold = reports["mixed"].get("threshold", DEFAULT_THRESHOLD)
+    threshold = reports["mixed"].get("threshold", LEGACY_REPORT_THRESHOLD)
     for mode, report in reports.items():
-        if report.get("threshold", DEFAULT_THRESHOLD) != threshold:
+        if report.get("threshold", LEGACY_REPORT_THRESHOLD) != threshold:
             raise ValueError("mismatched routing thresholds")
         if report["mode"] != mode or report["concurrency"] != reports["mixed"]["concurrency"]:
             raise ValueError("mismatched configuration or concurrency")

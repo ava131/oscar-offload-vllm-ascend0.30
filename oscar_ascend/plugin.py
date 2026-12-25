@@ -374,7 +374,11 @@ def _read_target_config():
     # Cache planning and scheduler hooks can run before NPU workers start.
     path = Path(os.environ.get("OSCAR_TARGET_CONFIG",
                 Path(__file__).resolve().parents[1] / "configs/target.json"))
-    return json.loads(path.read_text())
+    from .integration.mixed_length import mixed_length_threshold
+    config = json.loads(path.read_text())
+    config["mixed_length_threshold"] = mixed_length_threshold(config)
+    config["mixed_length"] = config["mixed_length_threshold"] is not None
+    return config
 
 
 def _request_windows_configured():
@@ -942,8 +946,8 @@ def _patch_request(module):
     config = _read_target_config()
     if not config.get("mixed_length"):
         return
-    from .integration.mixed_length import mixed_length_threshold, pin_request
-    threshold = mixed_length_threshold(config)
+    from .integration.mixed_length import pin_request
+    threshold = config["mixed_length_threshold"]
 
     def hashing(original):
         def wrapped(request, *args, **kwargs):

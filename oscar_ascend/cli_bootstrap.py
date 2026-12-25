@@ -28,7 +28,7 @@ import uuid
 
 from tools.device_config import resolve_visible_devices
 
-from .integration.mixed_length import DEFAULT_THRESHOLD
+from .integration.mixed_length import DEFAULT_THRESHOLD, mixed_length_threshold
 from .offload.config import CONNECTOR as OSCAR_CONNECTOR
 from .offload.config import MODULE as OSCAR_CONNECTOR_MODULE
 from .offload.config import offload_options, validate_transfer_config
@@ -38,7 +38,7 @@ V_FILENAME = "v_rotation_sst_r_h_pbr.pt"
 
 DEFAULT_OSCAR_CONFIG: dict[str, Any] = {
     "variant": "candidate",
-    "mixed_length": True,
+    "mixed_length": True,  # Derived below. Accept the legacy opt-out for old launch scripts.
     "mixed_length_threshold": DEFAULT_THRESHOLD,
     "attention_opts": None,
     "current_fia_mode": None,
@@ -106,7 +106,7 @@ def add_oscar_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         help=(
             "OSCAR plugin configuration as a JSON string or path to a JSON file "
             "(default: '{}'). Controls rotation paths/auto-generation, variant, "
-            f"mixed_length_threshold (default {DEFAULT_THRESHOLD} prompt tokens), "
+            f"mixed_length_threshold (default {DEFAULT_THRESHOLD} prompt tokens, null for all OSCAR), "
             "sink/recent window sizes, and clipping ratios."
         ),
     )
@@ -237,9 +237,12 @@ def parse_oscar_config(raw: str | Mapping[str, Any] | None) -> dict[str, Any]:
     config["v_clip_ratio"] = _parse_ratio(config["v_clip_ratio"], "v_clip_ratio")
     config["auto_prepare_rotations"] = _parse_bool(config["auto_prepare_rotations"], "auto_prepare_rotations")
     config["mixed_length"] = _parse_bool(config["mixed_length"], "mixed_length")
-    config["mixed_length_threshold"] = _parse_positive_int(
-        config["mixed_length_threshold"], "mixed_length_threshold"
-    )
+    if config["mixed_length_threshold"] is not None:
+        config["mixed_length_threshold"] = _parse_positive_int(
+            config["mixed_length_threshold"], "mixed_length_threshold"
+        )
+    config["mixed_length_threshold"] = mixed_length_threshold(config)
+    config["mixed_length"] = config["mixed_length_threshold"] is not None
     config["diagnose_guard"] = _parse_bool(config["diagnose_guard"], "diagnose_guard")
     config["phase_timeout_seconds"] = _parse_positive_int(
         config["phase_timeout_seconds"], "phase_timeout_seconds"
@@ -603,8 +606,9 @@ def synthesize_oscar_config(
         current_fia=oscar_cfg["current_fia_mode"],
     )
 
-    effective["mixed_length"] = oscar_cfg["mixed_length"] and oscar_cfg["variant"] == "candidate"
-    effective["mixed_length_threshold"] = oscar_cfg["mixed_length_threshold"]
+    threshold = mixed_length_threshold(oscar_cfg) if oscar_cfg["variant"] == "candidate" else None
+    effective["mixed_length"] = threshold is not None
+    effective["mixed_length_threshold"] = threshold
     # Preserve an explicit rotation_variant override from --oscar-config.
     if oscar_cfg.get("rotation_variant") is not None:
         effective["rotation_variant"] = oscar_cfg["rotation_variant"]

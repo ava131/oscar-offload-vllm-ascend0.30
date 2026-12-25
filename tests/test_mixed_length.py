@@ -37,10 +37,10 @@ def request(length, rid="r"):
 
 
 def test_threshold_pinned_before_hash_and_after_generation():
-    assert parse_oscar_config(None)["mixed_length_threshold"] == 32768
+    assert parse_oscar_config(None)["mixed_length_threshold"] == 16384
     assert parse_oscar_config(None)["mixed_length"]
     assert not parse_oscar_config({"mixed_length": False})["mixed_length"]
-    short, edge, long = request(32767), request(32768), request(32769)
+    short, edge, long = request(16383), request(16384), request(16385)
     assert short._oscar_native and not edge._oscar_native and not long._oscar_native
     assert short.cache_salt != edge.cache_salt == long.cache_salt
     salt = short.cache_salt
@@ -54,7 +54,7 @@ def test_threshold_pinned_before_hash_and_after_generation():
     assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
 
 
-@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, None, "16K"])
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "disable", "null", "16K"])
 def test_invalid_mixed_threshold(value):
     from oscar_ascend.runtime import AscendRuntimeProvider
     config = {"mixed_length": True, "mixed_length_threshold": value}
@@ -67,6 +67,28 @@ def test_threshold_json_file(tmp_path):
     path = tmp_path / "serve.json"
     path.write_text('{"mixed_length_threshold": 65536}')
     assert parse_oscar_config(str(path))["mixed_length_threshold"] == 65536
+    path.write_text('{"mixed_length_threshold": null}')
+    assert not parse_oscar_config(str(path))["mixed_length"]
+
+
+@pytest.mark.parametrize("config, expected", [
+    ({}, None),  # Old raw target files did not enable routing.
+    ({"mixed_length_threshold": 12345}, 12345),
+    ({"mixed_length": True}, 16384),
+    ({"mixed_length": True, "mixed_length_threshold": None}, None),
+    ({"mixed_length": False, "mixed_length_threshold": 32768}, None),
+])
+def test_direct_target_scheduler_and_worker_agree(tmp_path, monkeypatch, config, expected):
+    import json
+    from oscar_ascend import plugin
+    from oscar_ascend.runtime import AscendRuntimeProvider
+    path = tmp_path / "target.json"
+    path.write_text(json.dumps(config))
+    monkeypatch.setenv("OSCAR_TARGET_CONFIG", str(path))
+    target = plugin._read_target_config()
+    provider = AscendRuntimeProvider()
+    assert target["mixed_length"] == provider.mixed_length == (expected is not None)
+    assert target["mixed_length_threshold"] == provider.mixed_length_threshold == expected
 
 
 def layer(tp, n=4):
@@ -390,10 +412,11 @@ def test_three_captures_and_native_replay_rebinding(monkeypatch):
         graph(wrapper)
 
 
-@pytest.mark.parametrize("threshold", [32768, 777])
+@pytest.mark.parametrize("threshold", [16384, 32768, 777])
 def test_mixed_probe_compares_correct_reference_and_detects_first_difference(monkeypatch, tmp_path, threshold):
     import json
     from tools import verify_mixed_length as probe
+    assert probe.DEFAULT_THRESHOLD == 16384
     reports = {}
     for mode in ("native", "oscar", "mixed"):
         def respond(req, timeout):

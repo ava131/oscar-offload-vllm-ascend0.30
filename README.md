@@ -4,7 +4,7 @@
 
 **性能开发分支 `mixed-length-oscar-perf`** 引入了新的 AscendC 算子，需要重新编译安装。纯短批沿用原生 FIA。主模型混合解码图在支持的配置下使用同一个算子读取原生 BF16 和 OSCAR INT2 页，数值与速度待真机验证。
 
-本分支的 `vllm serve --enable-oscar` 默认启用[按输入长度混合服务](docs/MIXED_LENGTH.md)。默认门限为 32768 tokens。首次输入低于门限使用昇腾原生 BF16，达到或超过门限使用 OSCAR INT2。使用 `--oscar-config '{"mixed_length_threshold":16384}'` 可将门限改为 16K。两种请求共享物理 KV 池。使用 `--oscar-config '{"mixed_length":false}'` 可复现全 OSCAR 路径。真机性能与精度尚待验收。
+本分支的 `vllm serve --enable-oscar` 默认启用[按输入长度混合服务](docs/MIXED_LENGTH.md)。首次输入少于 16384 tokens 时走原生 BF16，达到 16384 tokens 起走 OSCAR INT2。两种请求共享物理 KV 池。使用 `--oscar-config '{"mixed_length_threshold":null}'` 让所有请求走 OSCAR，或传 `{"mixed_length_threshold":32768}` 恢复原来的 32K 门限。不加 `--enable-oscar` 时保持原生服务。真机性能与精度尚待验收。
 
 在 [服务日志](docs/MIXED_LENGTH.md#服务日志) 中搜索 `MIXED_ROUTES` 查看原生 BF16 和 OSCAR INT2 的累计请求数，搜索 `MIXED_LATENCY` 查看分路延迟。本分支移除了逐请求 KV 采样，仍保留设备端状态校验。
 

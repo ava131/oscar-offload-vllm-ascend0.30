@@ -11,22 +11,29 @@ from functools import wraps
 from math import lcm
 import os
 
-DEFAULT_THRESHOLD = 32 * 1024
+DEFAULT_THRESHOLD = 16 * 1024
 KERNEL = 128
 
 
-def mixed_length_threshold(config):
-    """Read once per scheduler/worker, including direct OSCAR_TARGET_CONFIG deployments."""
+def mixed_length_threshold(config) -> int | None:
+    """Resolve CLI and direct target configs identically on scheduler and worker.
+
+    The CLI supplies the default threshold. Legacy raw target files with
+    neither field retain their all-OSCAR behavior.
+    """
+    enabled = config.get("mixed_length", "mixed_length_threshold" in config)
+    if type(enabled) is not bool:
+        raise ValueError("mixed_length must be a boolean")
     threshold = config.get("mixed_length_threshold", DEFAULT_THRESHOLD)
-    if type(threshold) is not int or threshold <= 0:
-        raise ValueError("mixed_length_threshold must be a positive integer in tokens")
-    return threshold
+    if threshold is not None and (type(threshold) is not int or threshold <= 0):
+        raise ValueError("mixed_length_threshold must be a positive integer in tokens or null")
+    return threshold if enabled else None
 
 
 def is_native(prompt_tokens, threshold=DEFAULT_THRESHOLD):
     if prompt_tokens < 0:
         raise ValueError("negative prompt length")
-    return prompt_tokens < threshold
+    return threshold is not None and prompt_tokens < threshold
 
 
 def pin_request(request, threshold=DEFAULT_THRESHOLD):

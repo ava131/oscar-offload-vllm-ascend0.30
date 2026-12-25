@@ -21,7 +21,7 @@ def worker(monkeypatch):
     runner = NS(input_batch=NS(block_table=NS(block_tables=[]), req_ids=["s", "l", "x"]),
                 parallel_config=NS(rank=0))
     output = NS(scheduled_new_reqs=[NS(req_id=rid, prompt_len=n)
-                for rid, n in zip(runner.input_batch.req_ids, (32767, 32768, 10))],
+                for rid, n in zip(runner.input_batch.req_ids, (16383, 16384, 10))],
                 scheduled_cached_reqs=NS(req_ids=[], new_block_ids=[]),
                 finished_req_ids=set(), new_block_ids_to_zero=[])
     prepare_worker(runner, provider, output)
@@ -161,14 +161,14 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     runner = NS(tp_rank=0, input_batch=NS(block_table=NS(block_tables=[]), req_ids=["l", "s"]))
     provider = AscendRuntimeProvider({"mixed_length": True})
     log_worker_config(runner, provider)
-    output = NS(scheduled_new_reqs=[NS(req_id="s", prompt_len=32767), NS(req_id="l", prompt_len=32768)],
+    output = NS(scheduled_new_reqs=[NS(req_id="s", prompt_len=16383), NS(req_id="l", prompt_len=16384)],
                 scheduled_cached_reqs=NS(req_ids=[], new_block_ids=[]),
                 finished_req_ids=set(), new_block_ids_to_zero=[])
     prepare_worker(runner, provider, output)
     for _ in range(2):
         assert route(provider, NS(num_reqs=2)) == ("mixed", (False, True))
     logs = capsys.readouterr().out
-    assert "MIXED_CONFIG mixed_length=True threshold=32768" in logs
+    assert "MIXED_CONFIG mixed_length=True threshold=16384" in logs
     assert len(logs.splitlines()) == 1
     for line in logs.splitlines() + ["[oscar-stats] MIXED_ROUTES registered_native_bf16=1"]:
         assert _compact_should_mirror("(Worker_TP0 pid=42) " + line, {})
@@ -181,8 +181,14 @@ def test_default_mixed_route_logs_without_slot_readback(monkeypatch, capsys):
     assert "mode=all_oscar" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("threshold", [16384, 65536])
-def test_cli_threshold_pins_scheduler_and_worker(tmp_path, monkeypatch, capsys, threshold):
+@pytest.mark.parametrize("config, threshold", [
+    (None, 16384),
+    ({"mixed_length_threshold": 32768}, 32768),
+    ({"mixed_length_threshold": 65536}, 65536),
+    ({"mixed_length_threshold": None}, None),
+    ({"mixed_length": False}, None),
+])
+def test_cli_threshold_pins_scheduler_and_worker(tmp_path, monkeypatch, capsys, config, threshold):
     import json
     from oscar_ascend import plugin
     from oscar_ascend.integration.mixed_length import log_worker_config
@@ -191,15 +197,19 @@ def test_cli_threshold_pins_scheduler_and_worker(tmp_path, monkeypatch, capsys, 
     from oscar_ascend.rotations import checkpoint_identity
     from test_serve_plugin_cli import _make_fake_model, _make_serve_args, _write_complete_rotation
     model = _make_fake_model(tmp_path)
-    rotations = tmp_path / "rotations"
-    _write_complete_rotation(rotations, checkpoint_identity(model)[2])
-    cfg = json.dumps({"rotation_dir": str(rotations), "mixed_length_threshold": threshold})
-    args = _make_serve_args(model, enable_oscar=True, oscar_config=cfg)
+    def fake_prepare(cmd, *, env):
+        from pathlib import Path
+        out = Path(cmd[cmd.index("--output") + 1])
+        _write_complete_rotation(out.parent, checkpoint_identity(model)[2], name=out.name)
+
+    args = _make_serve_args(model, enable_oscar=True,
+                            oscar_config=None if config is None else json.dumps(config))
     env = {"XDG_CACHE_HOME": str(tmp_path)}
-    cli.bootstrap_from_cli_args(args, env=env, activate_hooks=False, validate_ops=False)
+    cli.bootstrap_from_cli_args(args, env=env, prepare_runner=fake_prepare,
+                                activate_hooks=False, validate_ops=False)
     monkeypatch.setenv("OSCAR_TARGET_CONFIG", env["OSCAR_TARGET_CONFIG"])
     provider = AscendRuntimeProvider()
-    assert provider.mixed_length
+    assert provider.mixed_length == (threshold is not None)
     assert "mixed_trace" not in provider.config
     assert provider.mixed_length_threshold == threshold
     assert not hasattr(provider, "mixed_trace")
@@ -218,6 +228,12 @@ def test_cli_threshold_pins_scheduler_and_worker(tmp_path, monkeypatch, capsys, 
     monkeypatch.setattr(plugin, "_patches", [])
     plugin._patch_request(NS(Request=Request))
     plugin._patch_new_request_data(NS(NewRequestData=NewRequestData))
+    if threshold is None:
+        assert plugin._patches == []
+        assert Request().update_block_hashes() == "tenant"
+        log_worker_config(NS(tp_rank=0), provider)
+        assert "MIXED_CONFIG mixed_length=False threshold=None mode=all_oscar" in capsys.readouterr().out
+        return
     items = []
     for rid, n in zip(("s", "l", "x"), (threshold-1, threshold, threshold+1)):
         req = Request()

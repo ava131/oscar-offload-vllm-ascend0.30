@@ -2,7 +2,7 @@
 
 本文介绍如何在 vLLM 和 vLLM-Ascend 0.30.0 环境中安装 OSCAR 插件，使用原生 `vllm serve` 配置单机数据并行、张量并行、MTP 和可选的 KV 卸载。插件入口独立于仓库的部署脚本。
 
-本地 `mixed-length-oscar-perf` 分支的默认候选配置启用 `mixed_length`。请在当前分支安装，按[混合服务说明](MIXED_LENGTH.md)设置和验收。下文的发布分支用于原始版本。
+本地 `mixed-length-oscar-perf` 分支的默认候选配置按 16K 输入长度分流。请在当前分支安装，按[混合服务说明](MIXED_LENGTH.md)设置和验收。下文的发布分支用于原始版本。
 
 ---
 
@@ -63,13 +63,12 @@ pip install --no-build-isolation -e .
 
 ### `--oscar-config` 完整字段与默认值
 
-不传 `--oscar-config` 或传入 `--oscar-config '{}'` 时，全部使用下表默认值（与线上已验证的 `candidate` 配方完全一致）：
+不传 `--oscar-config` 或传入 `--oscar-config '{}'` 时，使用下表默认值。
 
 | 字段名 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `variant` | `"candidate" \| "baseline"` | `"candidate"` | 运行档位。`candidate` 启用完整的 BF16 对齐 + official math + striped cache + C4/C16 加速组合；`baseline` 为历史 FP32 路线（不支持 offload）。 |
-| `mixed_length` | `bool` | `true` | candidate 按首次输入长度分流。设为 `false` 时全部使用 OSCAR。 |
-| `mixed_length_threshold` | 正整数 | `32768` | 混合服务门限，单位为 token。低于门限走原生 BF16，达到或超过门限走 OSCAR INT2。例 `--oscar-config '{"mixed_length_threshold":16384}'`。 |
+| `mixed_length_threshold` | 正整数或 `null` | `16384` | candidate 按首次输入 token 数分流。低于门限走原生 BF16，达到或超过门限走 OSCAR INT2。使用 `--oscar-config '{"mixed_length_threshold":null}'` 让所有请求走 OSCAR。 |
 | `attention_opts` | `string \| null` | `null`（candidate 下默认全开 `2,3,4`） | candidate 注意力优化项，如 `"2,3,4"`、`"2,4"` 或 `"none"`。 |
 | `rotation_dir` | `string \| null` | `null` | 旋转矩阵所在目录（与 `rotation_artifact` 互斥）。见下方“旋转矩阵行为规则”。 |
 | `rotation_artifact` | `string \| null` | `null` | 旋转矩阵 `.pt` 文件精确路径（如 `/path/to/calibrated.pt`，与 `rotation_dir` 互斥）。 |

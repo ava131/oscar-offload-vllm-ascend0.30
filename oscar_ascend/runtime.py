@@ -347,10 +347,10 @@ class AscendRuntimeProvider:
         self._request_windows = self.config.get("experimental_request_windows", False)
         if type(self._request_windows) is not bool:
             raise OscarReadinessError("experimental_request_windows must be an explicit boolean")
-        self.mixed_length = self.config.get("mixed_length", False)
-        if type(self.mixed_length) is not bool or (self.mixed_length and self._request_windows):
-            raise OscarReadinessError("mixed_length requires boolean selection and physical snapshots")
         self.mixed_length_threshold = mixed_length_threshold(self.config)
+        self.mixed_length = self.mixed_length_threshold is not None
+        if self.mixed_length and self._request_windows:
+            raise OscarReadinessError("mixed_length requires physical snapshots")
         self.mixed_partitions = {}
         self.mixed_routes = {}
         self.mixed_batch = None
